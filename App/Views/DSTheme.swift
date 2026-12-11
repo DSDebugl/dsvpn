@@ -1,0 +1,43 @@
+import SwiftUI
+import UIKit
+
+enum DSTheme {
+    /// Adapts automatically: #007AFF in Light Mode, brighter #0A84FF in Dark Mode for crisp OLED contrast.
+    static let sapphire = Color(UIColor.systemBlue)
+    static let cyan = Color(UIColor.systemCyan)
+    static let emerald = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.18, green: 0.83, blue: 0.58, alpha: 1)
+            : UIColor(red: 0.06, green: 0.73, blue: 0.51, alpha: 1)
+    })
+
+    static let connectedGradient = LinearGradient(
+        colors: [sapphire, cyan, emerald],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    static let disconnectedGradient = LinearGradient(
+        colors: [Color(.systemGray4), Color(.systemGray3)],
+        startPoint: .top,
+        endPoint: .bottom
+    )
+
+    static func latencyColor(_ ms: Int?) -> Color {
+        guard let ms else { return .secondary }
+        if ms < 0 { return .red }
+        if ms < 120 { return emerald }
+        if ms < 250 { return .orange }
+        return .red
+    }
+}
+
+extension UserSettings.Theme {
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}

@@ -1,0 +1,597 @@
+import SwiftUI
+import UIKit
+
+extension ContentView {
+    // MARK: - Helper: Frosted Icon Badge & Account Pill
+
+    private func glassIconBadge(systemName: String, tint: Color) -> some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(tint.opacity(isDark ? 0.22 : 0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(tint.opacity(isDark ? 0.42 : 0.24), lineWidth: 0.75)
+                )
+                .frame(width: 28, height: 28)
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(isDark ? tint.opacity(0.95) : tint)
+        }
+    }
+
+    private var accountBadgeMeta: (label: String, tint: Color) {
+        if model.settings.accountMode == .personal {
+            if let acct = model.personalAccount, acct.isRegistered {
+                return ("个人账号", DSTheme.sapphire)
+            }
+            return ("未登录", .orange)
+        }
+        return ("免费账号", DSTheme.sapphire)
+    }
+
+    // MARK: - Card 2: Full-Width Current Node Card
+
+    var currentNodeCard: some View {
+        let activeEndpoint = model.displayAutomatic ? model.automaticEndpoint : model.displaySelected
+        let knownLoc = model.location(for: activeEndpoint)
+        let badge = accountBadgeMeta
+
+        return Button {
+            showingNodePicker = true
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    Text(t("当前线路"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                        Text(t(LocalizedText(badge.label)))
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isDark ? badge.tint.opacity(0.95) : badge.tint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule()
+                            .fill(badge.tint.opacity(isDark ? 0.18 : 0.10))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(badge.tint.opacity(isDark ? 0.35 : 0.20), lineWidth: 0.75)
+                            )
+                    )
+
+                    Spacer(minLength: 4)
+                    if model.displayAutomatic {
+                        Text(t("自动优选"))
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(DSTheme.sapphire)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(DSTheme.sapphire.opacity(isDark ? 0.18 : 0.12))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.36 : 0.20), lineWidth: 0.75)
+                            )
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "globe")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(DSTheme.sapphire)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(
+                                model.endpoints.isEmpty
+                                    ? t("暂无可用线路")
+                                    : model.nodeName(activeEndpoint)
+                            )
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+
+                            if let loc = knownLoc {
+                                Text(loc.regionTitle(in: model.settings.language))
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(DSTheme.sapphire)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule()
+                                            .fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12))
+                                            .overlay(
+                                                Capsule()
+                                                    .strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.34 : 0.18), lineWidth: 0.6)
+                                            )
+                                    )
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if model.endpoints.isEmpty {
+                            Text(t(model.scanning ? "正在准备优选节点…" : "点击查看或刷新节点"))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else if let ip = knownLoc?.ip, !ip.isEmpty {
+                            Text(verbatim: ip)
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            Text(t("连接后获取 IP"))
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 6)
+
+                    HStack(spacing: 4) {
+                        Text(t("切换线路"))
+                            .font(.caption.weight(.medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(isDark ? Color.white.opacity(0.86) : .primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.07) : Color(.tertiarySystemFill))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.06), lineWidth: 0.75)
+                            )
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+            .background(cardSurface(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("nodePickerButton")
+    }
+
+    // MARK: - Card 3: Unified Protocol Segmented Track Card
+
+    var protocolBentoCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text(t("连接协议"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text(protocolTraitText(model.settings.protocolPreference))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.04), lineWidth: 0.75)
+                            )
+                    )
+            }
+
+            HStack(spacing: 2) {
+                ForEach(UserSettings.ProtocolPreference.allCases) { pref in
+                    let isSelected = model.settings.protocolPreference == pref
+                    Button {
+                        guard !isSelected, model.canChangeProtocol else { return }
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                            model.selectProtocolPreference(pref)
+                        }
+                    } label: {
+                        Text(protocolShortLabel(pref))
+                            .font(.caption.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(
+                                            isDark
+                                                ? LinearGradient(
+                                                    colors: [DSTheme.sapphire.opacity(0.85), DSTheme.sapphire.opacity(0.55)],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                                : LinearGradient(
+                                                    colors: [DSTheme.sapphire, DSTheme.sapphire],
+                                                    startPoint: .top,
+                                                    endPoint: .bottom
+                                                )
+                                        )
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(
+                                                    isDark ? Color.white.opacity(0.32) : Color.clear,
+                                                    lineWidth: 0.75
+                                                )
+                                        )
+                                        .shadow(color: DSTheme.sapphire.opacity(0.24), radius: 4, y: 1)
+                                        .matchedGeometryEffect(id: "protocolActivePill", in: protocolSwitchNamespace)
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canChangeProtocol)
+                }
+            }
+            .padding(3)
+            .background(
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
+                    )
+            )
+            .opacity(model.canChangeProtocol ? 1.0 : 0.65)
+            .accessibilityIdentifier("protocolPreferencePicker")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    // MARK: - Card 4A: Routing Mode Bento Card
+
+    var routingModeBentoCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                glassIconBadge(systemName: "line.3.horizontal.decrease.circle.fill", tint: DSTheme.sapphire)
+                Text(t("路由模式"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 2) {
+                routingSegment(mode: .split, title: t("分流"))
+                routingSegment(mode: .global, title: t("全局"))
+            }
+            .padding(3)
+            .background(
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.06) : Color(.tertiarySystemFill))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.04), lineWidth: 0.75)
+                    )
+            )
+            .accessibilityIdentifier("routingModeButton")
+
+            Text(t(model.settings.routing.mode == .split ? "国内直连 · 海外加速" : "全流量加密转发"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    func routingSegment(mode: RoutingMode, title: String) -> some View {
+        let isSelected = model.settings.routing.mode == mode
+        return Button {
+            guard !isSelected else { return }
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                model.selectRoutingMode(mode)
+            }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? (isDark ? .white : .primary) : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background {
+                    if isSelected {
+                        Capsule()
+                            .fill(
+                                isDark
+                                    ? LinearGradient(
+                                        colors: [DSTheme.sapphire.opacity(0.85), DSTheme.sapphire.opacity(0.55)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    : LinearGradient(
+                                        colors: [Color(.systemBackground), Color(.systemBackground)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        isDark ? Color.white.opacity(0.32) : Color.black.opacity(0.05),
+                                        lineWidth: 0.75
+                                    )
+                            )
+                            .shadow(color: Color.black.opacity(isDark ? 0.20 : 0.10), radius: 3, y: 1)
+                            .matchedGeometryEffect(id: "routingActivePill", in: routingSwitchNamespace)
+                    }
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: model.settings.routing.mode)
+    }
+
+    // MARK: - Card 4B: Auto Failover Bento Card (Strictly Aligned with Routing Card)
+
+    var autoFailoverBentoCard: some View {
+        let binding = Binding<Bool>(
+            get: { model.settings.autoFailover },
+            set: { enabled in
+                var value = model.settings
+                value.autoFailover = enabled
+                try? model.applySettings(value)
+            }
+        )
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                glassIconBadge(
+                    systemName: "checkmark.shield.fill",
+                    tint: model.settings.autoFailover ? DSTheme.emerald : Color(.systemGray3)
+                )
+                Text(t("断流自切"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 6) {
+                Text(t(model.settings.autoFailover ? "自动护航" : "已关闭"))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(model.settings.autoFailover ? .primary : .secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Spacer(minLength: 4)
+                Toggle("", isOn: binding)
+                    .labelsHidden()
+                    .tint(DSTheme.emerald)
+                    .accessibilityIdentifier("autoFailoverSwitch")
+            }
+
+            Text(t(model.settings.autoFailover ? "断线自动切换节点" : "固定当前所选线路"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    // MARK: - Telemetry Cell & Bottom 2-Column Cards
+
+    var todayUpDownTelemetryCell: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 3) {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(DSTheme.emerald)
+                Text(t("上传 / 下载"))
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if model.settings.trafficStatsEnabled {
+                HStack(spacing: 6) {
+                    HStack(spacing: 2) {
+                        Text("↑")
+                            .foregroundStyle(DSTheme.emerald)
+                        Text(VPNModel.formatCompactTraffic(model.todayTxBytes))
+                            .foregroundStyle(.primary)
+                    }
+                    HStack(spacing: 2) {
+                        Text("↓")
+                            .foregroundStyle(DSTheme.sapphire)
+                        Text(VPNModel.formatCompactTraffic(model.todayRxBytes))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .font(.footnote.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            } else {
+                Text("--")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Color(.secondaryLabel))
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    var trafficStatsBentoCard: some View {
+        let summary = model.configuredTrafficSummary
+        let periodLabel = t(LocalizedText(model.settings.trafficDisplayPeriod.label))
+        let enabled = model.settings.trafficStatsEnabled
+
+        return NavigationLink {
+            TrafficStatsView(model: model)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    glassIconBadge(systemName: "chart.bar.fill", tint: DSTheme.sapphire)
+                    Text(t("流量统计"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color(.tertiaryLabel))
+                }
+
+                Spacer(minLength: 0)
+
+                if enabled {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(VPNModel.formatTraffic(summary.totalBytes))
+                            .font(.subheadline.weight(.bold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Text(periodLabel)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule()
+                                    .fill(isDark ? Color.white.opacity(0.07) : Color(.systemGray5))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.clear, lineWidth: 0.6)
+                                    )
+                            )
+                            .lineLimit(1)
+                    }
+
+                    TrafficRatioBar(
+                        downloadRatio: summary.downloadRatio,
+                        hasData: summary.totalBytes > 0,
+                        height: 4,
+                        isDark: isDark
+                    )
+
+                    Text("↓ \(VPNModel.formatTraffic(summary.rxBytes)) · ↑ \(VPNModel.formatTraffic(summary.txBytes))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                } else {
+                    Text(t("已暂停统计"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(t("点击查看或开启"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(.tertiaryLabel))
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+            .padding(14)
+            .background(cardSurface(cornerRadius: 20))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("trafficStatsCard")
+    }
+
+    var nodeCacheBentoCard: some View {
+        TimelineView(.everyMinute) { context in
+            let ratio = model.cacheRemainingRatio(at: context.date)
+            let expiringSoon = model.isCacheExpiringSoon(at: context.date)
+            let barTint: Color = expiringSoon ? .orange : Color.purple
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    glassIconBadge(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90", tint: .purple)
+                    Text(t("节点缓存"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Button {
+                        model.refreshFromHomeCard()
+                    } label: {
+                        Text(t(model.scanning ? "优选中" : "重选"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(model.scanning ? DSTheme.sapphire : (isDark ? Color.white.opacity(0.82) : DSTheme.sapphire))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule()
+                                    .fill(model.scanning
+                                          ? DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)
+                                          : (isDark ? Color.white.opacity(0.07) : DSTheme.sapphire.opacity(0.10)))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                model.scanning
+                                                    ? DSTheme.sapphire.opacity(0.40)
+                                                    : (isDark ? Color.white.opacity(0.12) : DSTheme.sapphire.opacity(0.20)),
+                                                lineWidth: 0.75
+                                            )
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.canOptimize || model.scanning)
+                }
+
+                Spacer(minLength: 0)
+
+                Text("\(model.endpoints.count) \(t("条可用节点"))")
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                GeometryReader { geo in
+                    let width = max(0, geo.size.width)
+                    let fillWidth = ratio > 0 ? max(6, width * CGFloat(ratio)) : 0
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(isDark ? Color.white.opacity(0.10) : Color(.tertiarySystemFill))
+                        if fillWidth > 0 {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: expiringSoon
+                                            ? [Color.orange.opacity(0.90), Color.yellow.opacity(0.80)]
+                                            : [Color.purple.opacity(0.95), Color(red: 0.74, green: 0.44, blue: 1.0)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: fillWidth)
+                        }
+                    }
+                }
+                .frame(height: 4)
+
+                Text(t(LocalizedText(model.cacheExpiryShortText(at: context.date))))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(expiringSoon ? barTint : .secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 112, alignment: .leading)
+            .padding(14)
+            .background(cardSurface(cornerRadius: 20))
+        }
+    }
+
+    func protocolShortLabel(_ pref: UserSettings.ProtocolPreference) -> String {
+        switch pref {
+        case .auto: return t("自动")
+        case .awg: return "AWG"
+        case .wg: return "WG"
+        }
+    }
+
+    func protocolTraitText(_ pref: UserSettings.ProtocolPreference) -> String {
+        switch pref {
+        case .auto: return t("双协议择优")
+        case .awg: return t("抗干扰混淆")
+        case .wg: return t("标准轻量")
+        }
+    }
+}
