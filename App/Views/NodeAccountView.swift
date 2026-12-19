@@ -597,7 +597,7 @@ private struct ManualCredentialSheet: View {
     }
 }
 
-// MARK: - Resolver Settings Sub-Page (Read-Only Built-In Presets + Managed Custom Entries)
+// MARK: - Resolver Settings Sub-Page (Unified Summary + 2-Section Native Layout)
 
 struct ResolverSettingsView: View {
     var model: VPNModel
@@ -605,6 +605,7 @@ struct ResolverSettingsView: View {
     private struct Preset: Identifiable {
         let id: String
         let title: LocalizedText
+        let shortTitle: LocalizedText
         let subtitle: LocalizedText
         let icon: String
         let tint: Color
@@ -614,38 +615,49 @@ struct ResolverSettingsView: View {
     private enum EditorTarget: Identifiable {
         case create
         case edit(UserSettings.CustomDNSEntry)
+        case directDNS
 
         var id: String {
             switch self {
             case .create: return "create"
             case .edit(let entry): return entry.id.uuidString
+            case .directDNS: return "directDNS"
             }
         }
     }
 
     private static let presets: [Preset] = [
-        Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", subtitle: "瑞士无日志加密解析，默认推荐", icon: "shield.fill", tint: DSTheme.sapphire, value: ""),
-        Preset(id: "adguard", title: "AdGuard 去广告加密", subtitle: "https://dns.adguard-dns.com/dns-query", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
-        Preset(id: "google", title: "Google 加密解析", subtitle: "https://dns.google/dns-query", icon: "network", tint: .teal, value: "https://dns.google/dns-query")
+        Preset(id: "quad9", title: "自动推荐 · Quad9 无日志", shortTitle: "Quad9 无日志", subtitle: "瑞士无日志加密解析", icon: "shield.fill", tint: DSTheme.sapphire, value: ""),
+        Preset(id: "adguard", title: "AdGuard 去广告加密", shortTitle: "AdGuard 去广告", subtitle: "dns.adguard-dns.com", icon: "checkmark.shield.fill", tint: DSTheme.emerald, value: "https://dns.adguard-dns.com/dns-query"),
+        Preset(id: "google", title: "Google 加密解析", shortTitle: "Google 加密解析", subtitle: "dns.google", icon: "network", tint: .teal, value: "https://dns.google/dns-query")
     ]
 
     @State private var editorTarget: EditorTarget?
     @State private var errorMessage: String?
     @State private var pendingDeleteEntry: UserSettings.CustomDNSEntry?
-    @State private var directDNSDraft: String = ""
-    @State private var isEditingCustomDirectDNS: Bool = false
-    @State private var directDNSFeedback: (text: String, isError: Bool)?
-    @FocusState private var isDirectDNSFocused: Bool
+    @State private var toastMessage: String?
+    @State private var toastDismissTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
     private var rowBackgroundColor: Color {
         isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
     }
+    private var selectedRowBackgroundColor: Color {
+        DSTheme.sapphire.opacity(isDark ? 0.10 : 0.055)
+    }
     private var isDirectDNSActive: Bool {
         model.settings.routing.mode == .split && model.settings.privacyMode != .strict
     }
-    private var isCustomDirectDNSMode: Bool {
-        isEditingCustomDirectDNS || !model.settings.customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var parsedCustomDirectDNSList: [String] {
+        let trimmed = model.settings.customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return trimmed
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+    }
+    private var hasCustomDirectDNS: Bool {
+        !parsedCustomDirectDNSList.isEmpty
     }
 
     init(model: VPNModel) {
@@ -664,25 +676,60 @@ struct ResolverSettingsView: View {
         return "quad9"
     }
 
+    private var activeProxySummary: String {
+        if model.settings.doNotSetDNS {
+            return t("跟随系统")
+        }
+        if let selectedID = activeSelectedID {
+            if let preset = Self.presets.first(where: { $0.id == selectedID }) {
+                return t(preset.shortTitle)
+            }
+            if let entry = model.settings.customDNSEntries.first(where: { $0.id.uuidString == selectedID }) {
+                return entry.name
+            }
+        }
+        return t("Quad9 无日志")
+    }
+
+    private var activeDirectSummary: String {
+        guard isDirectDNSActive else {
+            return t("已自动禁用")
+        }
+        let customIPs = parsedCustomDirectDNSList
+        if let first = customIPs.first {
+            if customIPs.count > 1 {
+                return "\(first) +\(customIPs.count - 1)"
+            }
+            return first
+        }
+        return t(model.settings.directDNSPort53Escape ? "自动 · 逃生已开" : "自动 · 仅直连")
+    }
+
+    private var directServerValueLabel: String {
+        let customIPs = parsedCustomDirectDNSList
+        guard let first = customIPs.first else {
+            return t("自动")
+        }
+        if customIPs.count > 1 {
+            return "\(first) +\(customIPs.count - 1)"
+        }
+        return first
+    }
+
     var body: some View {
         ZStack {
             SettingsBentoBackground()
 
             List {
-                if model.settings.doNotSetDNS {
-                    Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "info.circle.fill")
-                                .foregroundStyle(DSTheme.sapphire)
-                            Text(t("当前已启用「跟随系统 DNS」，以下预设与自定义 DNS 暂未接管；点选任一配置将自动恢复接管。"))
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                        }
-                        .padding(.vertical, 4)
-                        .listRowBackground(rowBackgroundColor)
-                    }
+                // Section 0: Active DNS Overview Summary Card
+                Section {
+                    activeSummaryCard
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
-                // Section 1: Read-only built-in presets
+
+                // Section 1: Unified Proxy Encrypted DNS (Built-in + Custom + Inline Add)
                 Section {
                     ForEach(Self.presets) { preset in
                         let isSelected = activeSelectedID == preset.id
@@ -707,20 +754,9 @@ struct ResolverSettingsView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(
-                            isSelected
-                                ? DSTheme.sapphire.opacity(isDark ? 0.14 : 0.07)
-                                : (isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
-                        )
+                        .listRowBackground(isSelected ? selectedRowBackgroundColor : rowBackgroundColor)
                     }
-                } header: {
-                    Text(t("常用无日志加密服务"))
-                        .font(.footnote.weight(.medium))
-                        .textCase(nil)
-                }
 
-                // Section 2: Custom DNS entries with swipe & long-press edit/delete
-                Section {
                     ForEach(model.settings.customDNSEntries) { entry in
                         let isSelected = activeSelectedID == entry.id.uuidString
                         Button {
@@ -745,11 +781,7 @@ struct ResolverSettingsView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .listRowBackground(
-                            isSelected
-                                ? DSTheme.sapphire.opacity(isDark ? 0.14 : 0.07)
-                                : (isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
-                        )
+                        .listRowBackground(isSelected ? selectedRowBackgroundColor : rowBackgroundColor)
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 pendingDeleteEntry = entry
@@ -780,22 +812,24 @@ struct ResolverSettingsView: View {
                     Button {
                         editorTarget = .create
                     } label: {
-                        HStack(spacing: 6) {
-                            Spacer()
-                            Image(systemName: "plus.circle.fill")
+                        HStack(spacing: 12) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(DSTheme.sapphire)
+                                .frame(width: 28, height: 28)
                             Text(t("添加自定义地址"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(DSTheme.sapphire)
                             Spacer()
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(DSTheme.sapphire)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 4)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .listRowBackground(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                    .listRowBackground(rowBackgroundColor)
                     .accessibilityIdentifier("addCustomDNSButton")
                 } header: {
-                    Text(t("自定义解析服务"))
+                    Text(t("代理加密解析"))
                         .font(.footnote.weight(.medium))
                         .textCase(nil)
                 } footer: {
@@ -811,96 +845,41 @@ struct ResolverSettingsView: View {
                     }
                 }
 
-                // Section 3: Split-mode direct DNS & port-53 DoH escape
+                // Section 2: Split-mode Direct DNS & Port-53 DoH Escape
                 Section {
-                    HStack(spacing: 12) {
-                        SettingsGlassBadge(systemName: "arrow.triangle.branch", tint: DSTheme.emerald)
-                        Text(t("直连解析"))
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(Color(.label))
-                        Spacer(minLength: 10)
-                        HStack(spacing: 2) {
-                            Button {
-                                switchDirectDNSMode(custom: false)
-                            } label: {
-                                Text(t("自动"))
+                    Button {
+                        editorTarget = .directDNS
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsGlassBadge(systemName: "arrow.triangle.branch", tint: DSTheme.cyan)
+                            Text(t("直连服务器"))
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(Color(.label))
+                            Spacer(minLength: 10)
+                            HStack(spacing: 6) {
+                                Text(directServerValueLabel)
+                                    .font(.subheadline)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(!isCustomDirectDNSMode ? Color.white : Color(.secondaryLabel))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                            .fill(!isCustomDirectDNSMode ? DSTheme.sapphire : Color.clear)
-                                    )
+                                    .foregroundStyle(Color(.tertiaryLabel))
                             }
-                            .buttonStyle(.plain)
-                            Button {
-                                switchDirectDNSMode(custom: true)
-                            } label: {
-                                Text(t("自定义"))
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(isCustomDirectDNSMode ? Color.white : Color(.secondaryLabel))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
-                                            .fill(isCustomDirectDNSMode ? DSTheme.sapphire : Color.clear)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(2)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
-                                .fill(Color(.tertiarySystemFill))
-                        )
-                    }
-                    .padding(.vertical, 3)
-                    .listRowBackground(rowBackgroundColor)
-
-                    if isCustomDirectDNSMode {
-                        HStack(spacing: 10) {
-                            TextField("192.168.1.1, 223.5.5.5", text: $directDNSDraft)
-                                .focused($isDirectDNSFocused)
-                                .font(.footnote.monospaced())
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.numbersAndPunctuation)
-                                .submitLabel(.done)
-                                .onSubmit { applyCustomDirectDNS() }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(Color(.tertiarySystemFill))
-                                )
-                            Button {
-                                applyCustomDirectDNS()
-                            } label: {
-                                Text(t("应用"))
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(DSTheme.sapphire)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("applyCustomDirectDNSButton")
                         }
                         .padding(.vertical, 4)
-                        .listRowBackground(rowBackgroundColor)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .listRowBackground(rowBackgroundColor)
+                    .accessibilityIdentifier("directDNSServerButton")
 
                     HStack(spacing: 12) {
-                        SettingsGlassBadge(systemName: "bolt.shield.fill", tint: .indigo)
+                        SettingsGlassBadge(systemName: "bolt.shield.fill", tint: DSTheme.sapphire)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(t("53 端口受限自动逃生"))
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Color(.label))
-                            Text(t(isCustomDirectDNSMode ? "自定义直连 DNS 时默认仅走指定地址" : "连续超时自动切至 DoH 443"))
+                            Text(t(hasCustomDirectDNS ? "自定义直连 DNS 时默认仅走指定地址" : "连续超时自动切至 DoH 443"))
                                 .font(.caption)
                                 .foregroundStyle(Color(.secondaryLabel))
                                 .lineLimit(1)
@@ -919,47 +898,55 @@ struct ResolverSettingsView: View {
                         )
                         .labelsHidden()
                         .tint(DSTheme.emerald)
-                        .disabled(isCustomDirectDNSMode)
+                        .disabled(hasCustomDirectDNS)
                     }
-                    .opacity(isCustomDirectDNSMode ? 0.58 : 1.0)
+                    .opacity(hasCustomDirectDNS ? 0.58 : 1.0)
                     .padding(.vertical, 4)
                     .listRowBackground(rowBackgroundColor)
                 } header: {
                     HStack {
-                        Text(t("分流直连 DNS"))
+                        Text(t("分流直连解析"))
                             .font(.footnote.weight(.medium))
                             .textCase(nil)
                         Spacer()
                         Text(t(isDirectDNSActive ? "已生效" : "已自动禁用"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isDirectDNSActive ? DSTheme.emerald : Color(.secondaryLabel))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(
+                                Capsule()
+                                    .fill((isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.16 : 0.12))
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                (isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.28 : 0.18),
+                                                lineWidth: 0.6
+                                            )
+                                    )
+                            )
                             .textCase(nil)
                     }
                 } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let feedback = directDNSFeedback {
-                            Text(feedback.text)
-                                .font(.caption)
-                                .foregroundStyle(feedback.isError ? Color.red : DSTheme.emerald)
-                        }
-                        Text(t("仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。"))
-                            .font(.footnote)
-                            .foregroundStyle(Color(.secondaryLabel))
-                    }
+                    Text(t("仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。"))
+                        .font(.footnote)
+                        .foregroundStyle(Color(.secondaryLabel))
                 }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
+            .overlay(alignment: .bottom) {
+                if let toastMessage {
+                    DSFloatingToast(text: toastMessage)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
         }
-        .onAppear {
-            directDNSDraft = model.settings.customDirectDNS
-            isEditingCustomDirectDNS = !model.settings.customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        .onChange(of: model.settings.customDirectDNS) { _, newValue in
-            guard !isDirectDNSFocused else { return }
-            directDNSDraft = newValue
-            isEditingCustomDirectDNS = !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
         }
         .navigationTitle(t("解析服务器"))
         .navigationBarTitleDisplayMode(.inline)
@@ -991,19 +978,114 @@ struct ResolverSettingsView: View {
             Text(pendingDeleteEntry.map { "「\($0.name)」\(t("将被删除；如当前正在使用，将自动切回默认解析服务。"))" } ?? "")
         }
         .sheet(item: $editorTarget) { target in
-            CustomDNSEditorSheet(
-                language: model.settings.language,
-                existingEntry: {
-                    if case .edit(let entry) = target { return entry }
-                    return nil
-                }()
-            ) { savedEntry in
-                try upsertCustomEntry(savedEntry, isNew: {
-                    if case .create = target { return true }
-                    return false
-                }())
+            switch target {
+            case .create:
+                CustomDNSEditorSheet(
+                    language: model.settings.language,
+                    existingEntry: nil
+                ) { savedEntry in
+                    try upsertCustomEntry(savedEntry, isNew: true)
+                }
+            case .edit(let entry):
+                CustomDNSEditorSheet(
+                    language: model.settings.language,
+                    existingEntry: entry
+                ) { savedEntry in
+                    try upsertCustomEntry(savedEntry, isNew: false)
+                }
+            case .directDNS:
+                DirectDNSEditorSheet(
+                    language: model.settings.language,
+                    initialValue: model.settings.customDirectDNS,
+                    proxyV4Servers: TunnelNetworkSettings.effectiveDNSServers(for: model.settings)
+                        .filter { IPAddressFamily.ipv4.contains($0) }
+                ) { normalizedValue, hadRejected in
+                    try saveCustomDirectDNS(normalizedValue, hadRejected: hadRejected)
+                }
             }
         }
+    }
+
+    private var activeSummaryCard: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(model.settings.doNotSetDNS ? Color.orange : Color(.tertiaryLabel))
+                    .frame(width: 6, height: 6)
+                Text(t(model.settings.doNotSetDNS ? "跟随系统 DNS" : "当前生效"))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color(.secondaryLabel))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+                .frame(height: 0.5)
+
+            HStack(spacing: 0) {
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "shield.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(DSTheme.sapphire)
+                        Text(t("代理通道"))
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Text(activeProxySummary)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(.label))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+
+                Rectangle()
+                    .fill(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
+                    .frame(width: 0.5, height: 34)
+
+                VStack(spacing: 5) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel))
+                            .frame(width: 7, height: 7)
+                        Text(t("分流直连"))
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    }
+                    Text(activeDirectSummary)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isDirectDNSActive ? Color(.label) : Color(.secondaryLabel))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+            }
+            .padding(.vertical, 14)
+
+            if model.settings.doNotSetDNS {
+                Rectangle()
+                    .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
+                    .frame(height: 0.5)
+
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DSTheme.sapphire)
+                    Text(t("当前已启用「跟随系统 DNS」，以下预设与自定义 DNS 暂未接管；点选任一配置将自动恢复接管。"))
+                        .font(.caption)
+                        .foregroundStyle(Color(.secondaryLabel))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+        }
+        .background(SettingsBentoCardSurface())
+        .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
     }
 
     private func entrySubtitle(_ entry: UserSettings.CustomDNSEntry) -> String {
@@ -1061,64 +1143,39 @@ struct ResolverSettingsView: View {
         apply(next)
     }
 
+    private func saveCustomDirectDNS(_ normalizedValue: String, hadRejected: Bool) throws {
+        var next = model.settings
+        next.customDirectDNS = normalizedValue
+        if next != model.settings {
+            try applyThrowing(next)
+        }
+        if normalizedValue.isEmpty {
+            showToast(t("已切换为自动直连解析"))
+        } else if hadRejected {
+            showToast(t("已应用有效地址，已自动过滤无效或冲突项。"))
+        } else {
+            showToast(t("已应用自定义直连 DNS"))
+        }
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            toastMessage = message
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                toastMessage = nil
+            }
+        }
+    }
+
     private func applyThrowing(_ next: UserSettings) throws {
         _ = try next.dnsServers()
         try model.applySettings(next)
         errorMessage = nil
-    }
-
-    private func switchDirectDNSMode(custom: Bool) {
-        isDirectDNSFocused = false
-        directDNSFeedback = nil
-        if !custom {
-            if !model.settings.customDirectDNS.isEmpty {
-                var next = model.settings
-                next.customDirectDNS = ""
-                apply(next)
-                guard errorMessage == nil else { return }
-            }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isEditingCustomDirectDNS = false
-                directDNSDraft = ""
-            }
-        } else {
-            if directDNSDraft.isEmpty {
-                directDNSDraft = model.settings.customDirectDNS
-            }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                isEditingCustomDirectDNS = true
-            }
-        }
-    }
-
-    private func applyCustomDirectDNS() {
-        isDirectDNSFocused = false
-        let trimmed = directDNSDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            switchDirectDNSMode(custom: false)
-            return
-        }
-        let proxyV4 = TunnelNetworkSettings.effectiveDNSServers(for: model.settings)
-            .filter { IPAddressFamily.ipv4.contains($0) }
-        let parsed = UserSettings.parseCustomDirectDNS(trimmed, excludingProxyV4: proxyV4)
-        guard !parsed.valid.isEmpty else {
-            directDNSFeedback = (t("请输入 1–4 个有效 IPv4 地址（不可与代理 DNS 或回环/保留段冲突）。"), true)
-            return
-        }
-        let normalized = parsed.valid.joined(separator: ", ")
-        var next = model.settings
-        next.customDirectDNS = normalized
-        apply(next)
-        if errorMessage == nil {
-            directDNSDraft = normalized
-            if parsed.rejected.isEmpty {
-                directDNSFeedback = (t("已应用自定义直连 DNS"), false)
-            } else {
-                directDNSFeedback = (t("已应用有效地址，已自动过滤无效或冲突项。"), false)
-            }
-        } else {
-            directDNSFeedback = nil
-        }
     }
 
     private func apply(_ next: UserSettings) {
@@ -1371,6 +1428,260 @@ private struct CustomDNSEditorSheet: View {
                 return
             }
             try onSave(entry)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private struct DirectDNSEditorSheet: View {
+    let language: AppLanguage
+    let initialValue: String
+    let proxyV4Servers: [String]
+    let onSave: (String, Bool) throws -> Void
+
+    private static let quickPresets: [(label: String, ip: String)] = [
+        ("223.5.5.5", "223.5.5.5"),
+        ("119.29.29.29", "119.29.29.29"),
+        ("114.114.114.114", "114.114.114.114")
+    ]
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var useCustom: Bool
+    @State private var draft: String
+    @State private var errorMessage: String?
+    @FocusState private var isInputFocused: Bool
+
+    private var isDark: Bool { colorScheme == .dark }
+    private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
+
+    init(
+        language: AppLanguage,
+        initialValue: String,
+        proxyV4Servers: [String],
+        onSave: @escaping (String, Bool) throws -> Void
+    ) {
+        self.language = language
+        self.initialValue = initialValue
+        self.proxyV4Servers = proxyV4Servers
+        self.onSave = onSave
+        let trimmed = initialValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        _useCustom = State(initialValue: !trimmed.isEmpty)
+        _draft = State(initialValue: trimmed)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                SettingsBentoBackground()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        SettingsBentoSection(title: t("分流直连解析")) {
+                            Button {
+                                isInputFocused = false
+                                errorMessage = nil
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    useCustom = false
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SettingsGlassBadge(systemName: "sparkles", tint: DSTheme.cyan)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(t("自动（跟随系统）"))
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(Color(.label))
+                                        Text(t("连续超时自动切至 DoH 443"))
+                                            .font(.caption)
+                                            .foregroundStyle(Color(.secondaryLabel))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 10)
+                                    SettingsCheckCircle(selected: !useCustom)
+                                }
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            SettingsHairlineDivider()
+
+                            Button {
+                                errorMessage = nil
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    useCustom = true
+                                }
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SettingsGlassBadge(systemName: "arrow.triangle.branch", tint: DSTheme.sapphire)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(t("自定义 IPv4 地址"))
+                                            .font(.body.weight(.medium))
+                                            .foregroundStyle(Color(.label))
+                                        Text(t("自定义直连 DNS 时默认仅走指定地址"))
+                                            .font(.caption)
+                                            .foregroundStyle(Color(.secondaryLabel))
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 10)
+                                    SettingsCheckCircle(selected: useCustom)
+                                }
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if useCustom {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text(t("直连 IPv4 地址"))
+                                    .font(.footnote.weight(.medium))
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .padding(.horizontal, 4)
+
+                                TextField("192.168.1.1, 223.5.5.5", text: $draft)
+                                    .focused($isInputFocused)
+                                    .font(.system(.callout, design: .monospaced))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .keyboardType(.numbersAndPunctuation)
+                                    .environment(\.layoutDirection, .leftToRight)
+                                    .submitLabel(.done)
+                                    .onSubmit { save() }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .background(inputBackground(invalid: errorMessage != nil))
+                                    .accessibilityIdentifier("customDirectDNSField")
+
+                                Text(t("常用直连地址（点击填入）"))
+                                    .font(.caption)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                                    .padding(.horizontal, 4)
+
+                                HStack(spacing: 8) {
+                                    ForEach(Self.quickPresets, id: \.ip) { item in
+                                        Button {
+                                            appendQuickIP(item.ip)
+                                        } label: {
+                                            Text(item.label)
+                                                .font(.caption.monospaced().weight(.medium))
+                                                .foregroundStyle(DSTheme.sapphire)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    Capsule()
+                                                        .fill(DSTheme.sapphire.opacity(isDark ? 0.16 : 0.10))
+                                                        .overlay(
+                                                            Capsule()
+                                                                .strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.30 : 0.18), lineWidth: 0.6)
+                                                        )
+                                                )
+                                        }
+                                        .buttonStyle(DSTactileButtonStyle())
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
+
+                        if let errorMessage {
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .padding(.horizontal, 4)
+                        }
+
+                        Text(t("仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。"))
+                            .font(.caption)
+                            .foregroundStyle(Color(.secondaryLabel))
+                            .padding(.horizontal, 4)
+                    }
+                    .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                    .padding(.vertical, 16)
+                }
+                .scrollDismissesKeyboard(.interactively)
+            }
+            .navigationTitle(t("直连服务器"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(t("取消")) {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(t("保存")) {
+                        save()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("applyCustomDirectDNSButton")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func inputBackground(invalid: Bool) -> some View {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .fill(isDark ? Color(white: 0.12).opacity(0.95) : Color(.secondarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(
+                        invalid
+                            ? Color.red.opacity(0.75)
+                            : (isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.08)),
+                        lineWidth: invalid ? 1.2 : 0.8
+                    )
+            )
+    }
+
+    private func appendQuickIP(_ ip: String) {
+        errorMessage = nil
+        var existing = draft
+            .split(whereSeparator: { $0 == "," || $0 == "，" || $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        if !existing.contains(ip) && existing.count < 4 {
+            existing.append(ip)
+        }
+        draft = existing.joined(separator: ", ")
+    }
+
+    private func save() {
+        isInputFocused = false
+        if !useCustom {
+            do {
+                try onSave("", false)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            do {
+                try onSave("", false)
+                dismiss()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            return
+        }
+        let parsed = UserSettings.parseCustomDirectDNS(trimmed, excludingProxyV4: proxyV4Servers)
+        guard !parsed.valid.isEmpty else {
+            errorMessage = t("请输入 1–4 个有效 IPv4 地址（不可与代理 DNS 或回环/保留段冲突）。")
+            return
+        }
+        let normalized = parsed.valid.joined(separator: ", ")
+        do {
+            try onSave(normalized, !parsed.rejected.isEmpty)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

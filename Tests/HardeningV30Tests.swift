@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.30")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.31")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
