@@ -10,8 +10,8 @@ final class ProviderRoutingTests: XCTestCase {
         return try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
     }
 
-    private func settings(_ policy: ProviderRoutingPolicy, keepDNS: Bool = false, ipv6: String = "2001:db8::1") throws -> NEPacketTunnelNetworkSettings {
-        var prefs = UserSettings(); prefs.routing.mode = .split; prefs.addressFamily = .ipv4
+    private func settings(_ policy: ProviderRoutingPolicy, keepDNS: Bool = false, ipv6: String = "2001:db8::1", family: IPAddressFamily = .ipv4) throws -> NEPacketTunnelNetworkSettings {
+        var prefs = UserSettings(); prefs.routing.mode = .split; prefs.addressFamily = family
         prefs.doNotSetDNS = keepDNS; prefs.customDNS = "192.0.2.53"
         var account = WARPAccount.make(kind: .wg); account.ipv4 = "172.16.0.2"; account.ipv6 = ipv6
         return try TunnelNetworkSettings.makeNativeL3(endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280, preferences: prefs, policy: policy)
@@ -35,9 +35,12 @@ final class ProviderRoutingTests: XCTestCase {
         let plan = try settings(.split(index(.reject)), keepDNS: true)
         XCTAssertTrue(plan.ipv4Settings?.excludedRoutes?.isEmpty ?? true)
         XCTAssertTrue(plan.ipv6Settings?.excludedRoutes?.isEmpty ?? true)
-        XCTAssertEqual(plan.ipv4Settings?.includedRoutes?.first?.destinationSubnetMask, "0.0.0.0")
-        XCTAssertEqual(plan.ipv6Settings?.includedRoutes?.first?.destinationNetworkPrefixLength, 0)
-        XCTAssertThrowsError(try settings(.split(index(.reject)), ipv6: ""))
+        XCTAssertEqual(plan.ipv4Settings?.includedRoutes?.map(\.destinationSubnetMask), ["0.0.0.0"])
+        XCTAssertEqual(plan.ipv6Settings?.includedRoutes?.map(\.destinationNetworkPrefixLength), [0])
+        let fallbackPlan = try settings(.split(index(.reject)), ipv6: "")
+        XCTAssertEqual(fallbackPlan.ipv6Settings?.addresses, ["fd00::1"])
+        XCTAssertEqual(fallbackPlan.ipv6Settings?.includedRoutes?.map(\.destinationNetworkPrefixLength), [0])
+        XCTAssertThrowsError(try settings(.split(index(.reject)), ipv6: "", family: .ipv6))
     }
 
     func testStaticDirectSubsetSkipsNestedRejectProxyAndResolverConflicts() throws {
@@ -150,7 +153,7 @@ final class ProviderRoutingTests: XCTestCase {
             preferences: prefs, policy: .split(index(.direct, proxy: proxy1600)), useL4FakeIP: true
         )
         XCTAssertEqual(planFull.mode, .fullCapture(reason: "proxy-cidr-overflow"))
-        XCTAssertEqual(planFull.settings.ipv4Settings?.includedRoutes?.first?.destinationSubnetMask, "0.0.0.0")
+        XCTAssertEqual(planFull.settings.ipv4Settings?.includedRoutes?.map(\.destinationSubnetMask), ["0.0.0.0"])
     }
 
     func testFinalProxyStrictModeDisablesCNBypassAndNonStrictProtectsEndpointAndOverlaps() throws {
@@ -185,7 +188,7 @@ final class ProviderRoutingTests: XCTestCase {
         XCTAssertFalse(stdExcluded.contains(firstCN.destinationAddress))
 
         // TC-08: IPv4-only keeps ::/0 included and v6Excludes empty even with CN bypass
-        XCTAssertEqual(stdPlan.settings.ipv6Settings?.includedRoutes?.first?.destinationNetworkPrefixLength, 0)
+        XCTAssertEqual(stdPlan.settings.ipv6Settings?.includedRoutes?.map(\.destinationNetworkPrefixLength), [0])
         XCTAssertTrue(stdPlan.settings.ipv6Settings?.excludedRoutes?.isEmpty ?? true)
     }
 }

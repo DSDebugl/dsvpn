@@ -4,6 +4,7 @@ import UIKit
 struct SplitRuleLogView: View {
     var model: VPNModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
     enum ActionFilter: String, CaseIterable, Identifiable {
         case all, proxy, direct, reject
@@ -38,6 +39,13 @@ struct SplitRuleLogView: View {
     @State private var paused = false
     @State private var selectedEntry: SplitRuleLogEntry?
     @State private var copiedToast: String?
+    @State private var toastTask: Task<Void, Never>?
+    @State private var clearEpoch = 0
+    @State private var clearingLogs = false
+    @State private var clearTaskToken = UUID()
+    @State private var clearTask: Task<Void, Never>?
+    @State private var actionTask: Task<Void, Never>?
+    @State private var confirmClearLogs = false
 
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -90,19 +98,17 @@ struct SplitRuleLogView: View {
                             }
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(Color(.secondarySystemGroupedBackground))
-                            .shadow(color: Color.black.opacity(isDark ? 0 : 0.04), radius: 8, y: 2)
-                    )
+                    .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+                    .overlay(SettingsBentoCardBorder())
+                    .background(SettingsBentoCardSurface(showsBorder: false))
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 28)
                 }
                 .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
         }
-        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .background(SettingsBentoBackground())
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
@@ -121,6 +127,7 @@ struct SplitRuleLogView: View {
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 Button {
+                    DSHaptics.tap()
                     paused.toggle()
                 } label: {
                     Image(systemName: paused ? "play.fill" : "pause")
@@ -128,14 +135,12 @@ struct SplitRuleLogView: View {
                 }
                 .accessibilityLabel(t(paused ? "继续记录" : "暂停记录"))
 
-                Button {
-                    Task {
-                        await model.clearSplitRuleLogs()
-                        snapshot = .empty
-                    }
+                Button(role: .destructive) {
+                    confirmClearLogs = true
                 } label: {
                     Image(systemName: "trash")
                         .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(snapshot.entries.isEmpty ? Color(.tertiaryLabel) : Color.red)
                 }
                 .accessibilityLabel(t("清空日志"))
                 .disabled(snapshot.entries.isEmpty)
@@ -143,21 +148,54 @@ struct SplitRuleLogView: View {
         }
         .overlay(alignment: .bottom) {
             if let toast = copiedToast {
-                Text(toast)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.black.opacity(0.78)))
+                DSFloatingToast(text: toast)
                     .padding(.bottom, 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .onDisappear {
+            toastTask?.cancel()
+            toastTask = nil
+            clearTask?.cancel()
+                clearTask = nil
+                actionTask?.cancel()
+            actionTask = nil
+        }
+        .alert(
+            t("清空全部分流日志？"),
+            isPresented: $confirmClearLogs
+        ) {
+            Button(t("取消"), role: .cancel) {}
+            Button(t("清空日志"), role: .destructive) {
+                let token = UUID()
+                clearTaskToken = token
+                clearingLogs = true
+                clearEpoch &+= 1
+                snapshot = .empty
+                clearTask?.cancel()
+                clearTask = Task {
+                    defer {
+                        if clearTaskToken == token {
+                            clearEpoch &+= 1
+                            clearingLogs = false
+                            clearTask = nil
+                        }
+                    }
+                    DSHaptics.warning()
+                    await model.clearSplitRuleLogs()
+                    guard !Task.isCancelled, clearTaskToken == token else { return }
+                    showToast(t("已清空分流日志"))
+                }
+            }
+        } message: {
+            Text(t("将清空当前记录的域名与 IP 分流命中日志，不影响分流规则配置。"))
         }
         .sheet(item: $selectedEntry) { entry in
             SplitRuleLogDetailSheet(
                 entry: entry,
                 language: model.settings.language,
                 onCopy: { text, label in
+                    DSHaptics.success()
                     UIPasteboard.general.string = text
                     showToast(label)
                 },
@@ -166,26 +204,35 @@ struct SplitRuleLogView: View {
                     selectedEntry = nil
                 },
                 onQuickAddRule: { pattern, matchType, action in
-                    Task {
+                    actionTask?.cancel()
+                    actionTask = Task {
                         let res = await model.addRuleFromSplitLog(pattern: pattern, matchType: matchType, action: action, originalAction: entry.action, originalDetail: entry.ruleDetail)
+                        guard !Task.isCancelled else { return }
                         selectedEntry = nil
-                        showToast(res.message)
+                        showToast(t(res.message))
                     }
                 }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-            .preferredColorScheme(model.settings.theme.colorScheme)
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
-        .task {
+        .task(id: "\(model.connected)-\(paused)-\(scenePhase == .active)") {
+            let initialEpoch = clearEpoch
             let initial = await Task.detached(priority: .userInitiated) {
                 SplitRuleLogStore.shared.loadSnapshot()
             }.value
-            if !Task.isCancelled { snapshot = initial }
+            if !Task.isCancelled && !clearingLogs && initialEpoch == clearEpoch {
+                snapshot = initial
+            }
+            guard scenePhase == .active && !paused && model.connected else { return }
             while !Task.isCancelled {
-                if !paused, model.connected {
-                    if let latest = await model.fetchSplitRuleLogs(), latest != snapshot {
+                if !clearingLogs {
+                    let epochBefore = clearEpoch
+                    if let latest = await model.fetchSplitRuleLogs(),
+                       !Task.isCancelled,
+                       !clearingLogs,
+                       epochBefore == clearEpoch,
+                       latest != snapshot {
                         snapshot = latest
                     }
                 }
@@ -222,14 +269,18 @@ struct SplitRuleLogView: View {
                             .fill(selected ? filterAccentColor(item) : Color.clear)
                     )
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DSTactileButtonStyle())
             }
         }
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
-                .shadow(color: Color.black.opacity(isDark ? 0 : 0.04), radius: 6, y: 2)
+                .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.06), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.04), radius: 8, y: 3)
         )
     }
 
@@ -254,7 +305,8 @@ struct SplitRuleLogView: View {
                         .font(.footnote)
                         .foregroundStyle(.tertiary)
                 }
-                .buttonStyle(.plain)
+                .accessibilityLabel(t("清除"))
+                .buttonStyle(DSTactileButtonStyle())
             }
 
             Menu {
@@ -289,8 +341,12 @@ struct SplitRuleLogView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(.secondarySystemGroupedBackground))
-                .shadow(color: Color.black.opacity(isDark ? 0 : 0.03), radius: 5, y: 1)
+                .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.05), lineWidth: 0.75)
+                )
+                .shadow(color: Color.black.opacity(isDark ? 0.20 : 0.03), radius: 6, y: 2)
         )
     }
 
@@ -358,54 +414,70 @@ struct SplitRuleLogView: View {
             .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DSTactileButtonStyle())
         .contextMenu {
             if let quickTarget = Self.defaultQuickRuleTarget(for: entry) {
                 Section {
                     Button {
-                        Task {
+                        actionTask?.cancel()
+                        DSHaptics.success()
+                        actionTask = Task {
                             let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .proxy, originalAction: entry.action, originalDetail: entry.ruleDetail)
-                            showToast(res.message)
+                            guard !Task.isCancelled else { return }
+                            showToast(t(res.message))
                         }
                     } label: {
                         Label(t("设为代理"), systemImage: "globe")
                     }
                     Button {
-                        Task {
+                        actionTask?.cancel()
+                        DSHaptics.success()
+                        actionTask = Task {
                             let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .direct, originalAction: entry.action, originalDetail: entry.ruleDetail)
-                            showToast(res.message)
+                            guard !Task.isCancelled else { return }
+                            showToast(t(res.message))
                         }
                     } label: {
                         Label(t("设为直连"), systemImage: "arrow.forward.circle")
                     }
                     Button(role: .destructive) {
-                        Task {
+                        actionTask?.cancel()
+                        DSHaptics.warning()
+                        actionTask = Task {
                             let res = await model.addRuleFromSplitLog(pattern: quickTarget.pattern, matchType: quickTarget.matchType, action: .reject, originalAction: entry.action, originalDetail: entry.ruleDetail)
-                            showToast(res.message)
+                            guard !Task.isCancelled else { return }
+                            showToast(t(res.message))
                         }
                     } label: {
                         Label(t("设为拒绝"), systemImage: "hand.raised")
                     }
                 }
             }
-            Button {
-                UIPasteboard.general.string = entry.host
-                showToast("已复制域名")
-            } label: {
-                Label(t("复制域名"), systemImage: "doc.on.doc")
+            if !entry.host.isEmpty {
+                Button {
+                    DSHaptics.success()
+                    UIPasteboard.general.string = entry.host
+                    showToast(t("已复制域名"))
+                } label: {
+                    Label(t("复制域名"), systemImage: "doc.on.doc")
+                }
             }
             if !entry.resolvedIP.isEmpty {
                 Button {
+                    DSHaptics.success()
                     UIPasteboard.general.string = entry.resolvedIP
-                    showToast("已复制 IP")
+                    showToast(t("已复制 IP"))
                 } label: {
                     Label(t("复制 IP"), systemImage: "network")
                 }
             }
-            Button {
-                searchText = entry.host
-            } label: {
-                Label(t("仅看此域名"), systemImage: "line.3.horizontal.decrease.circle")
+            let filterTarget = !entry.host.isEmpty ? entry.host : entry.resolvedIP
+            if !filterTarget.isEmpty {
+                Button {
+                    searchText = filterTarget
+                } label: {
+                    Label(t(entry.host.isEmpty ? "仅看此 IP" : "仅看此域名"), systemImage: "line.3.horizontal.decrease.circle")
+                }
             }
         }
     }
@@ -490,12 +562,14 @@ struct SplitRuleLogView: View {
     }
 
     private func showToast(_ text: String) {
+        toastTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) { copiedToast = text }
-        Task {
+        toastTask = Task {
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             await MainActor.run {
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    if copiedToast == text { copiedToast = nil }
+                    copiedToast = nil
                 }
             }
         }
@@ -503,6 +577,7 @@ struct SplitRuleLogView: View {
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "HH:mm:ss"
         return f
     }()
@@ -516,7 +591,9 @@ struct SplitRuleLogView: View {
         let kb = Double(bytes) / 1024.0
         if kb < 1024 { return String(format: "%.1fKB", kb) }
         let mb = kb / 1024.0
-        return String(format: "%.1fMB", mb)
+        if mb < 1024 { return String(format: "%.1fMB", mb) }
+        let gb = mb / 1024.0
+        return String(format: "%.2fGB", gb)
     }
 
     static func defaultQuickRuleTarget(for entry: SplitRuleLogEntry) -> (pattern: String, matchType: CustomRuleMatchType)? {
@@ -563,6 +640,7 @@ private struct SplitRuleLogDetailSheet: View {
 
     private static let fullTimeFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MM/dd HH:mm:ss"
         return f
     }()
@@ -620,21 +698,23 @@ private struct SplitRuleLogDetailSheet: View {
 
                 // Quick action buttons
                 HStack(spacing: 10) {
-                    Button {
-                        onCopy(entry.host, "已复制域名")
-                    } label: {
-                        Text(t("复制域名"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
+                    if !entry.host.isEmpty {
+                        Button {
+                            onCopy(entry.host, t("已复制域名"))
+                        } label: {
+                            Text(t("复制域名"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
+                        }
+                        .buttonStyle(DSTactileButtonStyle())
                     }
-                    .buttonStyle(.plain)
 
                     if !entry.resolvedIP.isEmpty {
                         Button {
-                            onCopy(entry.resolvedIP, "已复制 IP")
+                            onCopy(entry.resolvedIP, t("已复制 IP"))
                         } label: {
                             Text(t("复制 IP"))
                                 .font(.subheadline.weight(.semibold))
@@ -643,20 +723,23 @@ private struct SplitRuleLogDetailSheet: View {
                                 .padding(.vertical, 11)
                                 .background(Capsule().fill(Color(.secondarySystemGroupedBackground)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DSTactileButtonStyle())
                     }
 
-                    Button {
-                        onFilterHost(entry.host)
-                    } label: {
-                        Text(t("仅看此域名"))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DSTheme.sapphire)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 11)
-                            .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)))
+                    let filterTarget = !entry.host.isEmpty ? entry.host : entry.resolvedIP
+                    if !filterTarget.isEmpty {
+                        Button {
+                            onFilterHost(filterTarget)
+                        } label: {
+                            Text(t(entry.host.isEmpty ? "仅看此 IP" : "仅看此域名"))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DSTheme.sapphire)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)))
+                        }
+                        .buttonStyle(DSTactileButtonStyle())
                     }
-                    .buttonStyle(.plain)
                 }
 
                 }
@@ -664,7 +747,7 @@ private struct SplitRuleLogDetailSheet: View {
                 .padding(.top, 10)
                 .padding(.bottom, 20)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(SettingsBentoBackground())
             .navigationTitle(t("请求详情"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -676,6 +759,7 @@ private struct SplitRuleLogDetailSheet: View {
                             .font(.footnote.weight(.bold))
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityLabel(t("关闭"))
                 }
             }
         }
@@ -717,7 +801,7 @@ private struct SplitRuleLogDetailSheet: View {
                                 Capsule().fill(useRootDomain ? (isDark ? Color(white: 0.24) : Color.white) : Color.clear)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DSTactileButtonStyle())
 
                     Button {
                         withAnimation(.snappy(duration: 0.18)) { useRootDomain = false }
@@ -734,7 +818,7 @@ private struct SplitRuleLogDetailSheet: View {
                                 Capsule().fill(!useRootDomain ? (isDark ? Color(white: 0.24) : Color.white) : Color.clear)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DSTactileButtonStyle())
                 }
                 .padding(3)
                 .background(Capsule().fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray5)))
@@ -778,7 +862,7 @@ private struct SplitRuleLogDetailSheet: View {
                 .padding(.vertical, 11)
                 .background(Capsule().fill(color))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(DSTactileButtonStyle())
     }
 
     private func detailRow(_ label: String, value: String, valueColor: Color = .primary) -> some View {

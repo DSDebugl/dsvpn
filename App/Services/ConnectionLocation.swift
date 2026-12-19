@@ -71,13 +71,13 @@ struct ConnectionLocation: Equatable, Sendable {
         self.ip = ip
     }
 
-    init?(trace: Data) {
+    init?(trace: Data, requireWARP: Bool = true) {
         let fields = Dictionary(String(decoding: trace, as: UTF8.self).split(whereSeparator: \.isNewline).compactMap { line -> (String, String)? in
             let pair = line.split(separator: "=", maxSplits: 1)
             guard pair.count == 2 else { return nil }
             return (String(pair[0]), String(pair[1]).trimmingCharacters(in: .whitespaces))
         }, uniquingKeysWith: { _, last in last })
-        guard ["on", "plus"].contains(fields["warp"] ?? ""),
+        guard (!requireWARP || ["on", "plus"].contains(fields["warp"] ?? "")),
               let country = fields["loc"]?.uppercased(), country.utf8.count == 2,
               country.utf8.allSatisfy({ (65...90).contains($0) }),
               Self.isISORegion(country),
@@ -98,10 +98,6 @@ struct ConnectionLocation: Equatable, Sendable {
         Self.coloTable[colo]?.countryCode ?? country
     }
 
-    var flag: String {
-        String(String.UnicodeScalarView(effectiveCountryCode.unicodeScalars.compactMap { UnicodeScalar(127397 + $0.value) }))
-    }
-
     func localizedCountryName(in language: AppLanguage) -> String {
         language.locale.localizedString(forRegionCode: effectiveCountryCode) ?? effectiveCountryCode
     }
@@ -118,8 +114,8 @@ struct ConnectionLocation: Equatable, Sendable {
         return "\(localizedCountryName(in: language)) · \(colo)"
     }
 
-    var label: String { "地区: \(flag) \(regionTitle(in: .simplifiedChinese))" }
+    var label: String { "地区: \(regionTitle(in: .simplifiedChinese))" }
     func localizedLabel(in language: AppLanguage) -> String {
-        "\(flag) \(regionTitle(in: language))"
+        regionTitle(in: language)
     }
 }

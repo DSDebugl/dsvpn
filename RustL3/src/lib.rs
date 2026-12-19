@@ -1,3 +1,12 @@
+pub mod icmp;
+pub mod lru_table;
+pub mod outbound;
+pub mod anytls;
+pub mod anytls_probe;
+pub mod v4_rules;
+pub mod v4_engine;
+pub mod v4_dns;
+pub mod v4_doh;
 pub mod l4_stack;
 pub mod dnat;
 pub mod quic_sni;

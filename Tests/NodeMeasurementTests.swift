@@ -61,6 +61,21 @@ final class NodeMeasurementTests: XCTestCase {
         XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[1])
     }
 
+    func testHighMeasuredLatencyDoesNotOutrankFasterUnmeasuredCacheNode() throws {
+        let identity = account(), now = Date()
+        let nodes = Array(WARPEndpoint.fixtures.prefix(3))
+        let rows = [
+            ProbeResult(endpoint: nodes[0], samples: [210, 210, 210], testedAt: now),
+            ProbeResult(endpoint: nodes[1], samples: [170, 170, 170], testedAt: now),
+            ProbeResult(endpoint: nodes[2], samples: [250, 250, 250], testedAt: now)
+        ]
+        let cached = try NodeCache(account: identity, results: rows, now: now)
+        // Only nodes[0] has a live measurement, and it spiked to 1227ms; unmeasured nodes[1] (170ms) must rank #1.
+        let values = [nodes[0].id: NodeMeasurement(latencyMS: 1227)]
+        XCTAssertEqual(CachedNodeChoice.rankedEndpoints(in: cached, measurements: values), [nodes[1], nodes[2], nodes[0]])
+        XCTAssertEqual(CachedNodeChoice.resolve(cached, stored: "auto", measurements: values)?.endpoint, nodes[1])
+    }
+
 
     func testPlanChangesWithRegistrationAndReadyHasNoCounter() {
         let full = PreparationProgress.plan(existing: nil)

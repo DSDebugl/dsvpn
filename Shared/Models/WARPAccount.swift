@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Network
 import Security
 
 enum AccountSlot: String, Codable, Equatable, Sendable {
@@ -121,9 +120,14 @@ struct WARPAccount: Codable, Equatable, Sendable {
         let value = "\(kind.rawValue):\(origin.rawValue):\(id):\(publicKey)"
         return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
+    /// Protocol-agnostic account identity across cloned AWG/WG slots.
+    var identityFingerprint: String {
+        let value = "\(origin.rawValue):\(id):\(publicKey)"
+        return SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
     var hasDeviceRegistration: Bool {
-        guard state == .registered, !peerPublicKey.isEmpty, !ipv4.isEmpty else { return false }
-        if origin == .imported { return !privateKey.isEmpty }
+        guard state == .registered, !privateKey.isEmpty, !peerPublicKey.isEmpty, IPAddressFamily.ipv4.contains(ipv4) else { return false }
+        if origin == .imported { return true }
         return !id.isEmpty && !token.isEmpty
     }
     var isRegistered: Bool { hasDeviceRegistration }
@@ -146,7 +150,7 @@ struct WARPAccount: Codable, Equatable, Sendable {
     func cloned(for newKind: WARPProtocol) -> WARPAccount {
         var copy = self
         copy.kind = newKind
-        copy.endpoints = []
+        copy.endpoints = endpoints.map { WARPEndpoint(host: $0.host, port: $0.port, kind: newKind) }
         return copy
     }
 }
@@ -175,14 +179,21 @@ struct KeychainAccountStore: AccountStoring {
         slot == .anonymous ? "\(kind.rawValue).json" : "personal-\(kind.rawValue).json"
     }
 
-    private func keychainQuery(_ kind: WARPProtocol) -> [String: Any]? {
-        guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
-        return [
+    private func keychainQueries(_ kind: WARPProtocol) -> [[String: Any]] {
+        var queries: [[String: Any]] = AppIdentity.effectiveKeychainGroupCandidates.map { group in
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: AppIdentity.keychainService,
+                kSecAttrAccount as String: storageKey(kind),
+                kSecAttrAccessGroup as String: group
+            ]
+        }
+        queries.append([
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: AppIdentity.keychainService,
-            kSecAttrAccount as String: storageKey(kind),
-            kSecAttrAccessGroup as String: group
-        ]
+            kSecAttrAccount as String: storageKey(kind)
+        ])
+        return queries
     }
 
     private func fallbackDirectory() throws -> URL {
@@ -216,24 +227,33 @@ struct KeychainAccountStore: AccountStoring {
         let url = try fallbackURL(account.kind)
         let lockURL = try fallbackLockURL()
         let data = try JSONEncoder().encode(account)
-        try CrossProcessFileLock.withRMWLock(at: lockURL) {
+        try CrossProcessFileLock.withRMWLockStrict(at: lockURL) {
             try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
     }
 
     private func healKeychainIfNeeded(_ account: WARPAccount) {
-        guard let request = keychainQuery(account.kind),
-              let encoded = try? JSONEncoder().encode(account) else { return }
+        guard let encoded = try? JSONEncoder().encode(account) else { return }
+        let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
         let attributes: [String: Any] = [
             kSecValueData as String: encoded,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         ]
-        var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+        for request in keychainQueries(account.kind) {
+            // P1-4: Never heal into an extension's private (accessGroup == nil) keychain,
+            // which would become unreachable from the host app after p12 resigning.
+            if isExtension && request[kSecAttrAccessGroup as String] == nil {
+                continue
+            }
+            var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
+            if status == errSecItemNotFound {
+                status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
+            }
+            if status == errSecSuccess {
+                return
+            }
         }
-        _ = status
     }
 
     func loadSafe(_ kind: WARPProtocol) -> WARPAccount? {
@@ -242,34 +262,44 @@ struct KeychainAccountStore: AccountStoring {
 
     func load(_ kind: WARPProtocol) throws -> WARPAccount? {
         let mirrored = try? loadFromFallback(kind)
-        if var request = keychainQuery(kind) {
+        var firstFatalStatus: OSStatus?
+        var lastDecodeData: Data?
+        for baseRequest in keychainQueries(kind) {
+            var request = baseRequest
             request[kSecReturnData as String] = true
             request[kSecMatchLimit as String] = kSecMatchLimitOne
             var item: CFTypeRef?
             let status = SecItemCopyMatching(request as CFDictionary, &item)
             if status == errSecSuccess, let data = item as? Data {
-                let account = try JSONDecoder().decode(WARPAccount.self, from: data)
-                guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
-                if let mirrored {
-                    let kcStamp = account.updatedAt ?? account.createdAt
-                    let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
-                    if mirrorStamp > kcStamp {
-                        healKeychainIfNeeded(mirrored)
-                        return mirrored
+                if let account = try? JSONDecoder().decode(WARPAccount.self, from: data), account.kind == kind {
+                    if let mirrored {
+                        let kcStamp = account.updatedAt ?? account.createdAt
+                        let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
+                        if mirrorStamp > kcStamp {
+                            healKeychainIfNeeded(mirrored)
+                            return mirrored
+                        }
                     }
+                    return account
                 }
-                return account
-            }
-            if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                if let mirrored {
-                    return mirrored
+                lastDecodeData = data
+            } else if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
+                if firstFatalStatus == nil {
+                    firstFatalStatus = status
                 }
-                throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
             }
         }
         if let mirrored {
             healKeychainIfNeeded(mirrored)
             return mirrored
+        }
+        if let data = lastDecodeData {
+            let account = try JSONDecoder().decode(WARPAccount.self, from: data)
+            guard account.kind == kind else { throw WARPError.message("注册身份的协议不匹配。") }
+            return account
+        }
+        if let status = firstFatalStatus {
+            throw WARPError.message("无法读取注册身份（钥匙串 \(status)）。")
         }
         return try loadFromFallback(kind)
     }
@@ -278,37 +308,61 @@ struct KeychainAccountStore: AccountStoring {
         var stamped = account
         stamped.updatedAt = Date()
         let encoded = try JSONEncoder().encode(stamped)
-        if let request = keychainQuery(account.kind) {
-            let attributes: [String: Any] = [
-                kSecValueData as String: encoded,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: encoded,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
+        for request in keychainQueries(account.kind) {
+            if isExtension && request[kSecAttrAccessGroup as String] == nil {
+                continue
+            }
             var status = SecItemUpdate(request as CFDictionary, attributes as CFDictionary)
             if status == errSecItemNotFound {
                 status = SecItemAdd(request.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
             }
             if status == errSecSuccess {
-                // Mirror-write to App Group container so p12 certificate/Team ID rotation never loses accounts.
-                try? saveToFallback(stamped)
+                // P1-4: Mirror-write to App Group container is mandatory when only private keychain
+                // (accessGroup == nil) succeeded so the extension can always read the account under p12 resigning.
+                if request[kSecAttrAccessGroup as String] == nil {
+                    try saveToFallback(stamped)
+                } else {
+                    do {
+                        try saveToFallback(stamped)
+                    } catch {
+                        let proc = Bundle.main.bundleURL.pathExtension == "appex" ? "tunnel" : "app"
+                        Diagnostics.record("WARPAccount mirror fallback write failed: \(error.localizedDescription)", process: proc)
+                    }
+                }
                 return
             }
-            // Any Keychain error under p12 resigning or background lock falls back to App Group mirror.
+            // Any Keychain error under p12 resigning or background lock continues to next candidate or App Group mirror.
         }
         // Self-signed IPA without matching keychain-access-groups: persist safely in App Group container.
         try saveToFallback(stamped)
     }
 
     func deleteSlot() throws {
+        var firstKeychainError: OSStatus?
         for kind in WARPProtocol.allCases {
-            if let request = keychainQuery(kind) {
-                let status = SecItemDelete(request as CFDictionary)
-                if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                    throw WARPError.message("无法清除注册身份（钥匙串 \(status)）。")
+            if let url = try? fallbackURL(kind) {
+                if let lurl = try? fallbackLockURL() {
+                    CrossProcessFileLock.withRMWLock(at: lurl) {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                } else {
+                    try? FileManager.default.removeItem(at: url)
                 }
             }
-            if let url = try? fallbackURL(kind) {
-                try? FileManager.default.removeItem(at: url)
+            for request in keychainQueries(kind) {
+                let status = SecItemDelete(request as CFDictionary)
+                if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
+                    if firstKeychainError == nil { firstKeychainError = status }
+                }
             }
+        }
+        if let err = firstKeychainError {
+            throw WARPError.message("无法清除注册身份（钥匙串 \(err)）。")
         }
     }
 
@@ -337,14 +391,21 @@ struct PersonalAccountLibraryStore: Sendable {
         return dir.appendingPathComponent(".personal-library.lock")
     }
 
-    private func keychainQuery() -> [String: Any]? {
-        guard let group = AppIdentity.effectiveKeychainGroup else { return nil }
-        return [
+    private func keychainQueries() -> [[String: Any]] {
+        var queries: [[String: Any]] = AppIdentity.effectiveKeychainGroupCandidates.map { group in
+            [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: AppIdentity.keychainService,
+                kSecAttrAccount as String: storageKey,
+                kSecAttrAccessGroup as String: group
+            ]
+        }
+        queries.append([
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: AppIdentity.keychainService,
-            kSecAttrAccount as String: storageKey,
-            kSecAttrAccessGroup as String: group
-        ]
+            kSecAttrAccount as String: storageKey
+        ])
+        return queries
     }
 
     private func fallbackURL() throws -> URL {
@@ -377,15 +438,26 @@ struct PersonalAccountLibraryStore: Sendable {
     func loadAll() throws -> [WARPAccount] {
         var kcEnvelope: StoredLibraryEnvelope?
         var kcFatalStatus: OSStatus?
-        if var request = keychainQuery() {
+        for baseRequest in keychainQueries() {
+            var request = baseRequest
             request[kSecReturnData as String] = true
             request[kSecMatchLimit as String] = kSecMatchLimitOne
             var item: CFTypeRef?
             let status = SecItemCopyMatching(request as CFDictionary, &item)
             if status == errSecSuccess, let data = item as? Data {
-                kcEnvelope = try? Self.decodeLibrary(data)
+                if let decoded = try? Self.decodeLibrary(data) {
+                    if let existing = kcEnvelope {
+                        if decoded.updatedAt > existing.updatedAt {
+                            kcEnvelope = decoded
+                        }
+                    } else {
+                        kcEnvelope = decoded
+                    }
+                }
             } else if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                kcFatalStatus = status
+                if kcFatalStatus == nil {
+                    kcFatalStatus = status
+                }
             }
         }
 
@@ -407,33 +479,38 @@ struct PersonalAccountLibraryStore: Sendable {
         return []
     }
 
-    private func saveAll(_ accounts: [WARPAccount]) throws {
+    private func saveAllLocked(_ accounts: [WARPAccount]) throws {
         let envelope = StoredLibraryEnvelope(updatedAt: Date().timeIntervalSince1970, accounts: accounts)
         let data = try JSONEncoder().encode(envelope)
-        func writeFallback() throws {
+        func writeFallbackLocked() throws {
             let url = try fallbackURL()
-            let lurl = try lockURL()
-            try CrossProcessFileLock.withRMWLock(at: lurl) {
-                try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            }
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
-        if let query = keychainQuery() {
-            let attributes: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let isExtension = Bundle.main.bundleURL.pathExtension == "appex"
+        for query in keychainQueries() {
+            if isExtension && query[kSecAttrAccessGroup as String] == nil {
+                continue
+            }
             var status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
             if status == errSecItemNotFound {
                 status = SecItemAdd(query.merging(attributes, uniquingKeysWith: { _, new in new }) as CFDictionary, nil)
             }
             if status == errSecSuccess {
-                try? writeFallback()
+                if query[kSecAttrAccessGroup as String] == nil {
+                    try writeFallbackLocked()
+                } else {
+                    try? writeFallbackLocked()
+                }
                 return
             }
-            // Fall back to App Group mirror on any Keychain write failure (e.g. p12 Team ID rotation).
+            // Continue to next candidate group or App Group mirror on Keychain write failure.
         }
-        try writeFallback()
+        try writeFallbackLocked()
     }
 
     @discardableResult
@@ -441,42 +518,54 @@ struct PersonalAccountLibraryStore: Sendable {
         Self.processLock.lock()
         defer { Self.processLock.unlock() }
         let lurl = try lockURL()
-        return try CrossProcessFileLock.withRMWLock(at: lurl) {
-        var list = (try? loadAll()) ?? []
-        list.removeAll { existing in
-            if existing.fingerprint == account.fingerprint { return true }
-            if !account.id.isEmpty && existing.id == account.id { return true }
-            if existing.privateKey == account.privateKey && existing.origin == account.origin { return true }
-            return false
-        }
-        list.insert(account, at: 0)
-        try saveAll(list)
-        return list
+        return try CrossProcessFileLock.withRMWLockStrict(at: lurl) {
+            var list = try loadAll()
+            list.removeAll { existing in
+                if existing.identityFingerprint == account.identityFingerprint { return true }
+                if !account.id.isEmpty && existing.id == account.id { return true }
+                if existing.privateKey == account.privateKey && existing.origin == account.origin { return true }
+                return false
+            }
+            list.insert(account, at: 0)
+            try saveAllLocked(list)
+            return list
         }
     }
 
     @discardableResult
-    func remove(fingerprint: String) throws -> [WARPAccount] {
+    func remove(identityFingerprint: String) throws -> [WARPAccount] {
         Self.processLock.lock()
         defer { Self.processLock.unlock() }
         let lurl = try lockURL()
-        return try CrossProcessFileLock.withRMWLock(at: lurl) {
-            var list = (try? loadAll()) ?? []
-            list.removeAll { $0.fingerprint == fingerprint }
-            try saveAll(list)
+        return try CrossProcessFileLock.withRMWLockStrict(at: lurl) {
+            var list = try loadAll()
+            list.removeAll { $0.identityFingerprint == identityFingerprint || $0.fingerprint == identityFingerprint }
+            try saveAllLocked(list)
             return list
         }
     }
 
     func clear() throws {
-        if let query = keychainQuery() {
+        Self.processLock.lock()
+        defer { Self.processLock.unlock() }
+        var firstFatal: OSStatus?
+        for query in keychainQueries() {
             let status = SecItemDelete(query as CFDictionary)
             if status != errSecSuccess && status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
-                throw WARPError.message("无法清除个人账号列表（钥匙串 \(status)）。")
+                if firstFatal == nil { firstFatal = status }
             }
         }
         if let url = try? fallbackURL() {
-            try? FileManager.default.removeItem(at: url)
+            if let lurl = try? lockURL() {
+                CrossProcessFileLock.withRMWLock(at: lurl) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        if let err = firstFatal {
+            throw WARPError.message("无法清除个人账号列表（钥匙串 \(err)）。")
         }
     }
 }

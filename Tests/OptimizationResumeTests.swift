@@ -57,20 +57,21 @@ final class OptimizationResumeTests: XCTestCase {
     func testIdentityAndMeasurementChangesRejectOldProgressButThemeDoesNot() {
         let identity = account(); let state = initial(identity, settings: settings)
         XCTAssertFalse(state.isValid(account: account(), settings: settings, now: start))
-        for field in 0..<6 {
+        for field in 0..<5 {
             var changed = settings
             switch field {
             case 0: changed.mtu = 1400
             case 1: changed.addressFamily = .ipv6
             case 2: changed.strength = .high
             case 3: changed.probeTimeout = 8
-            case 4: changed.customDNS = "8.8.8.8"
             default: changed.tunnelProtocol = .awg
             }
             XCTAssertFalse(state.isValid(account: identity, settings: changed, now: start))
         }
         var theme = settings; theme.theme = .dark
         XCTAssertTrue(state.isValid(account: identity, settings: theme, now: start))
+        var dnsChanged = settings; dnsChanged.customDNS = "8.8.8.8"
+        XCTAssertTrue(state.isValid(account: identity, settings: dnsChanged, now: start))
     }
 
     func testMalformedOrCrossEndpointMeasurementsCannotBeResumed() throws {

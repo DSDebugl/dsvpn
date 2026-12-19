@@ -7,9 +7,16 @@ final class RegistrationURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
+        guard let handler = Self.handler, let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+            return
+        }
         do {
-            let (code, data) = try Self.handler!(request)
-            let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+            let (code, data) = try handler(request)
+            guard let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"]) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
@@ -46,6 +53,7 @@ final class WARPRegistrationTests: XCTestCase {
     override func tearDown() {
         RegistrationURLProtocol.handler = nil
         WARPRegistration.resetRateLimitCooldownForTesting()
+        super.tearDown()
     }
 
     func testFailedEnrollmentResumesPatchWithoutAnotherPostOrKeyRotation() async throws {

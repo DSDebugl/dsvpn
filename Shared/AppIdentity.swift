@@ -5,26 +5,31 @@ import os
 enum AppIdentity {
     static let displayName = "DSVPN"
     static let author = "DS"
-    static let fallbackVersion = "3.1.0"
+    static let fallbackVersion = "7.9.21"
     static let bundleID = "com.DSVPN.app"
     static let providerID = "com.DSVPN.app.PacketTunnel"
     static let appGroup = "group.com.DSVPN.app"
-    static let widgetKind = "DSVPNConnection"
     static let keychainService = "com.DSVPN.app.warp.account.v1"
     static var diagnosticsSubsystem: String { effectiveBundleID }
     static var tunnelQueueLabel: String { "\(effectiveBundleID).tunnel" }
-    static var physicalPathQueueLabel: String { "\(effectiveBundleID).physical-path" }
+    static var controlNotificationName: String { "\(effectiveBundleID).control.updated" }
     static let traceQueueLabel = "DSVPN.trace"
     static let vpnDisplayDescription = "DSVPN · WARP"
-    static let rulePrefix = "dsvpn"
-    static let simulatorRuntimePrefix = "dsvpn"
     static let sharedKeychainSuffix = ".com.DSVPN.app.shared"
     static var effectiveSharedKeychainSuffix: String { ".\(effectiveBundleID).shared" }
 
-    /// Resolves the actual main app Bundle ID at runtime (stripping the extension suffix when inside any `.appex`).
+    /// Resolves the actual main app Bundle ID at runtime (inspecting the host `.app` bundle first when inside any `.appex`).
     static var effectiveBundleID: String {
         guard let raw = Bundle.main.bundleIdentifier, !raw.isEmpty, !raw.contains("xctest") else {
             return bundleID
+        }
+        if Bundle.main.bundleURL.pathExtension == "appex" {
+            let hostAppURL = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+            if hostAppURL.pathExtension == "app",
+               let hostID = Bundle(url: hostAppURL)?.bundleIdentifier,
+               !hostID.isEmpty, !hostID.contains("xctest") {
+                return hostID
+            }
         }
         if raw.hasSuffix(".PacketTunnel") {
             return String(raw.dropLast(".PacketTunnel".count))
@@ -39,10 +44,18 @@ enum AppIdentity {
     /// Resolves the actual signed PacketTunnel extension Bundle ID (inspecting PlugIns/*.appex when in main app).
     static var effectiveProviderID: String {
         if Bundle.main.bundleURL.pathExtension == "appex",
+           let ext = Bundle.main.object(forInfoDictionaryKey: "NSExtension") as? [String: Any],
+           ext["NSExtensionPointIdentifier"] as? String == "com.apple.networkextension.packet-tunnel",
            let id = Bundle.main.bundleIdentifier, !id.isEmpty {
             return id
         }
-        if let pluginsURL = Bundle.main.builtInPlugInsURL,
+        let pluginsURL: URL? = {
+            if Bundle.main.bundleURL.pathExtension == "appex" {
+                return Bundle.main.bundleURL.deletingLastPathComponent()
+            }
+            return Bundle.main.builtInPlugInsURL
+        }()
+        if let pluginsURL,
            let items = try? FileManager.default.contentsOfDirectory(at: pluginsURL, includingPropertiesForKeys: nil) {
             for item in items where item.pathExtension == "appex" {
                 if let bundle = Bundle(url: item),
@@ -56,13 +69,24 @@ enum AppIdentity {
         return "\(effectiveBundleID).PacketTunnel"
     }
 
-    private static let appGroupStateLock = OSAllocatedUnfairLock<(adopted: String?, cachedDefault: String?)>(initialState: (nil, nil))
+    private static let appGroupStateLock = OSAllocatedUnfairLock<(adopted: String?, cachedDefault: String?, mismatch: Bool)>(initialState: (nil, nil, false))
+
+    /// True if PacketTunnel received a host App Group candidate that is inaccessible in the extension's sandbox.
+    static var appGroupMismatchDetected: Bool {
+        appGroupStateLock.withLock { $0.mismatch }
+    }
 
     /// Adopts the host app's verified App Group inside PacketTunnel to eliminate p12 re-signing split-brain.
     static func adoptProviderAppGroup(_ candidate: String?) {
-        guard let candidate, !candidate.isEmpty,
-              FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil else { return }
-        appGroupStateLock.withLock { $0.adopted = candidate }
+        guard let candidate, !candidate.isEmpty else { return }
+        guard FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: candidate) != nil else {
+            appGroupStateLock.withLock { $0.mismatch = true }
+            return
+        }
+        appGroupStateLock.withLock { st in
+            st.adopted = candidate
+            st.mismatch = false
+        }
     }
 
     static var effectiveAppGroup: String {
@@ -104,33 +128,41 @@ enum AppIdentity {
         return provisioningGroups.first ?? appGroup
     }
 
-    /// Resolves a valid Keychain Access Group matching the signed P12 Team ID and entitlements.
-    static var effectiveKeychainGroup: String? {
+    /// All App Group identifiers declared in the embedded mobileprovision profile.
+    static var provisioningAppGroups: [String] {
+        EmbeddedProvisioning.current.appGroups
+    }
+
+    /// Ordered candidate Keychain Access Groups matching the signed P12 Team ID and entitlements.
+    /// Probing candidates in order avoids `-34018` lockouts on wildcard p12 + renamed Bundle ID builds.
+    static var effectiveKeychainGroupCandidates: [String] {
         let prov = EmbeddedProvisioning.current
+        var result: [String] = []
+        func appendUnique(_ g: String) {
+            if !g.isEmpty && !result.contains(g) { result.append(g) }
+        }
         if let team = prov.teamID, !team.isEmpty {
             let preferred = "\(team)\(effectiveSharedKeychainSuffix)"
             let legacy = "\(team)\(sharedKeychainSuffix)"
-            if prov.keychainGroups.contains("\(team).*") || prov.keychainGroups.contains(preferred) {
-                return preferred
+            let hasWildcard = prov.keychainGroups.contains("\(team).*")
+            if hasWildcard || prov.keychainGroups.contains(preferred) {
+                appendUnique(preferred)
             }
-            if prov.keychainGroups.contains(legacy) {
-                return legacy
+            if hasWildcard || prov.keychainGroups.contains(legacy) {
+                appendUnique(legacy)
             }
-            if let explicit = prov.keychainGroups.first(where: { $0.hasPrefix("\(team).") && !$0.hasSuffix("*") }) {
-                return explicit
+            for explicit in prov.keychainGroups where explicit.hasPrefix("\(team).") && !explicit.hasSuffix("*") {
+                appendUnique(explicit)
             }
         }
         if let group = Bundle.main.object(forInfoDictionaryKey: "WARPKeychainGroup") as? String,
            !group.contains("$("), !group.isEmpty {
-            if let team = prov.teamID, !team.isEmpty, !group.hasPrefix("\(team).") {
-                return nil
+            let teamMatches = prov.teamID.flatMap { $0.isEmpty ? nil : $0 }.map { group.hasPrefix("\($0).") } ?? true
+            if teamMatches && group.hasSuffix(effectiveSharedKeychainSuffix) {
+                appendUnique(group)
             }
-            // Reject stale Info.plist keychain group if the bundle ID was renamed by a p12 re-signing tool.
-            if !group.hasSuffix(effectiveSharedKeychainSuffix) {
-                return nil
-            }
-            return group
         }
-        return nil
+        return result
     }
+
 }

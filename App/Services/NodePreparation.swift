@@ -26,14 +26,17 @@ extension NodeOptimizing {
 
 actor MihomoOptimizer: NodeOptimizing {
     private let checkpoints: any OptimizationCheckpointStoring
+    private let caches: NodeCacheStore
     private let userInitiated: Bool
     private let bindInterface: String?
     let configuration: UserSettings
     init(family: IPAddressFamily = .ipv4, settings: UserSettings? = nil,
-        checkpoints: any OptimizationCheckpointStoring = OptimizationCheckpointStore(), userInitiated: Bool = false,
+        checkpoints: any OptimizationCheckpointStoring = OptimizationCheckpointStore(),
+        caches: NodeCacheStore = NodeCacheStore(), userInitiated: Bool = false,
         bindInterface: String? = nil) {
         var value = settings ?? UserSettings(); value.addressFamily = family; configuration = value
         self.checkpoints = checkpoints
+        self.caches = caches
         self.userInitiated = userInitiated
         self.bindInterface = bindInterface
     }
@@ -64,7 +67,8 @@ actor MihomoOptimizer: NodeOptimizing {
         guard !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()
-        let seen = Set(state.candidates.prefix(state.cursor).map(\.id))
+        var seen = Set(state.candidates.prefix(state.cursor).map(\.id))
+        seen.formUnion(measured.map(\.endpoint.id))
         let history = previous.results.filter {
             !seen.contains($0.endpoint.id) && $0.qualifies(settings: config)
                 && NodeCache.isRecentHistory($0, now: Date())
@@ -75,8 +79,7 @@ actor MihomoOptimizer: NodeOptimizing {
     }
 
     private func makeCheckpoint(account: WARPAccount, settings: UserSettings, previous: NodeCache?) throws -> OptimizationCheckpoint {
-        let history = NodeCacheStore()
-        let hints = history.optimizationHints(for: account, family: settings.addressFamily, strength: settings.strength,
+        let hints = caches.optimizationHints(for: account, family: settings.addressFamily, strength: settings.strength,
             previous: previous)
         let candidates = EndpointCatalog.candidates(account: account, history: hints,
             family: settings.addressFamily, strength: settings.strength)
@@ -150,6 +153,10 @@ struct NodePreparation: Sendable {
         await progress(.progress(.init(stage: .ranking, fraction: 0.96, title: "整理优选结果", detail: "按成功率、抖动和延迟排序")))
         guard results.contains(where: { $0.qualifies(settings: config) }) else {
             try checkpoints?.remove(for: config)
+            if config.accountMode == .personal {
+                Diagnostics.record("personal warp probe failed origin=\(account.origin.rawValue) endpoints=\(account.endpoints.count) reservedBytes=\(account.reserved.count)", process: "app")
+                throw WARPError.message("没有节点通过 WARP 出口验证，注册身份已保留。若使用 Zero Trust / 个人账号，请确认组织未强制仅用 MASQUE 协议或手动导入的 Reserved/公钥正确。")
+            }
             throw WARPError.message("没有节点通过 WARP 出口验证，注册身份已保留。")
         }
         let cache = try NodeCache(account: account, results: results, now: now(), family: family, settings: config, previous: previous)

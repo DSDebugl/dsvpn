@@ -2,38 +2,17 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct AdvancedSettingsView: View {
+struct NetworkAndResolverView: View {
     var model: VPNModel
 
-    private enum ActiveAlert {
-        case validation(String)
-
-        func title(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation: return t("设置提示")
-            }
-        }
-
-        func message(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation(let text): return text
-            }
-        }
-
-        func buttonLabel(_ t: (LocalizedText) -> String) -> String {
-            switch self {
-            case .validation: return t("好")
-            }
-        }
-    }
-
-    @State private var activeAlert: ActiveAlert?
+    @State private var validationError: String?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
     private var resolverSubtitle: String {
+        if model.settings.doNotSetDNS { return t("保留系统 DNS") }
         let selectedID = model.settings.selectedDNSID
         if selectedID == "adguard" { return t("AdGuard 去广告加密") }
         if selectedID == "google" { return t("Google 加密解析") }
@@ -53,7 +32,7 @@ struct AdvancedSettingsView: View {
     }
 
     private var isDefaultResolver: Bool {
-        model.settings.selectedDNSID == "quad9" && model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !model.settings.doNotSetDNS && model.settings.selectedDNSID == "quad9" && model.settings.customDNS.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -62,39 +41,7 @@ struct AdvancedSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
-                    // Section 1: 账号与节点
-                    SettingsBentoSection(title: t("账号与节点")) {
-                        NavigationLink {
-                            NodeAccountView(model: model)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "person.crop.circle.fill", tint: DSTheme.sapphire)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("节点账号"))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(t(LocalizedText(model.activeAccountSummary)))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                softPill(
-                                    text: t(LocalizedText(model.settings.accountMode.label)),
-                                    tint: model.settings.accountMode == .personal ? DSTheme.sapphire : Color(red: 0.35, green: 0.62, blue: 1.0)
-                                )
-                                chevronIcon
-                            }
-                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("nodeAccountRow")
-                    }
-
-                    // Section 2: 网络设置
-                    SettingsBentoSection(title: t("网络设置")) {
+                    SettingsBentoSection(title: t("DNS 与网络")) {
                         NavigationLink {
                             ResolverSettingsView(model: model)
                         } label: {
@@ -110,32 +57,41 @@ struct AdvancedSettingsView: View {
                                         .lineLimit(1)
                                 }
                                 Spacer(minLength: 8)
-                                Text(t(isDefaultResolver ? "默认" : "自定义"))
+                                Text(t(model.settings.doNotSetDNS ? "系统" : (isDefaultResolver ? "默认" : "自定义")))
                                     .font(.subheadline)
                                     .foregroundStyle(Color(.secondaryLabel))
-                                chevronIcon
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color(.tertiaryLabel))
                             }
                             .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
                             .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DSTactileButtonStyle())
                         .accessibilityIdentifier("resolverRow")
 
                         SettingsHairlineDivider()
 
                         HStack(spacing: 12) {
                             SettingsGlassBadge(systemName: "globe", tint: .pink)
-                            Text(t("网络类型"))
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Color(.label))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(t("网络类型"))
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(Color(.label))
+                                if model.active && model.settings.addressFamily != model.effectiveSettings.addressFamily {
+                                    Text(t("将于断开重连后生效"))
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                             Spacer(minLength: 8)
                             HStack(spacing: 2) {
                                 ForEach(IPAddressFamily.allCases) { family in
                                     let selected = model.settings.addressFamily == family
                                     Button {
                                         guard model.canChangeProtocol, model.settings.addressFamily != family else { return }
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        DSHaptics.selection()
                                         var value = model.settings
                                         value.addressFamily = family
                                         apply(value)
@@ -151,7 +107,7 @@ struct AdvancedSettingsView: View {
                                             )
                                             .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DSTactileButtonStyle())
                                     .disabled(!model.canChangeProtocol)
                                 }
                             }
@@ -180,7 +136,7 @@ struct AdvancedSettingsView: View {
                                     .lineLimit(2)
                             }
                             Spacer(minLength: 8)
-                            Toggle("", isOn: Binding(
+                            Toggle(t("断网自动重连"), isOn: Binding(
                                 get: { model.settings.onDemandEnabled },
                                 set: { enabled in
                                     var value = model.settings
@@ -195,6 +151,61 @@ struct AdvancedSettingsView: View {
                         .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
                         .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
                     }
+
+                    SettingsBentoSection(title: t("AnyTLS 转发策略")) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "waveform.path.ecg", tint: .indigo)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t("视频与 UDP 转发方式"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Text(t("切换后立即生效，无需重新连接"))
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                }
+                                Spacer(minLength: 4)
+                            }
+
+                            HStack(spacing: 2) {
+                                ForEach(UserSettings.AnyTLSQUICPolicy.allCases) { policy in
+                                    let isSelected = model.settings.anytlsQUICPolicy == policy
+                                    Button {
+                                        guard model.settings.anytlsQUICPolicy != policy else { return }
+                                        DSHaptics.selection()
+                                        var value = model.settings
+                                        value.anytlsQUICPolicy = policy
+                                        apply(value)
+                                    } label: {
+                                        Text(t(LocalizedText(policy.shortLabel)))
+                                            .font(.caption.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? .white : Color(.secondaryLabel))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 7)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                    .fill(isSelected ? DSTheme.sapphire : Color.clear)
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(DSTactileButtonStyle())
+                                }
+                            }
+                            .padding(3)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
+                            )
+                            .accessibilityIdentifier("anytlsQUICPolicyPicker")
+
+                            Text(t(LocalizedText(model.settings.anytlsQUICPolicy.detailDescription)))
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                        .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                    }
                 }
                 .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
                 .padding(.top, SettingsBentoMetrics.topPadding)
@@ -202,47 +213,31 @@ struct AdvancedSettingsView: View {
             }
             .scrollIndicators(.hidden)
         }
-        .navigationTitle(t("高级选项"))
+        .navigationTitle(t("网络与解析"))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.refreshPersonalAccount() }
         .alert(
-            activeAlert?.title(t) ?? "",
+            t("设置提示"),
             isPresented: Binding(
-                get: { activeAlert != nil },
-                set: { if !$0 { activeAlert = nil } }
+                get: { validationError != nil },
+                set: { if !$0 { validationError = nil } }
             )
         ) {
-            Button(activeAlert?.buttonLabel(t) ?? t("知道了")) { activeAlert = nil }
+            Button(t("好")) { validationError = nil }
         } message: {
-            Text(activeAlert?.message(t) ?? "")
+            Text(validationError.map { t(LocalizedText($0)) } ?? "")
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
-    }
-
-    private var chevronIcon: some View {
-        Image(systemName: "chevron.right")
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Color(.tertiaryLabel))
-    }
-
-    private func softPill(text: String, tint: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(Capsule().fill(tint.opacity(isDark ? 0.20 : 0.14)))
     }
 
     private func apply(_ value: UserSettings) {
         guard value != model.settings else { return }
-        do { try model.applySettings(value) } catch { activeAlert = .validation(error.localizedDescription) }
+        do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
     }
 }
 
 struct DiagnosticsView: View {
     var model: VPNModel
     @State private var report: String?
+    @State private var attributedReport: NSAttributedString?
     @State private var document: DiagnosticsDocument?
     @State private var exporting = false
     @State private var exportError: String?
@@ -252,8 +247,14 @@ struct DiagnosticsView: View {
     @State private var clearing = false
     @State private var cleared = false
     @State private var confirmClearLogs = false
+    @State private var clearTask: Task<Void, Never>?
     @State private var clearResetTask: Task<Void, Never>?
+    @State private var clearEpoch = 0
+    @State private var clearCompletedNonce = 0
+    @State private var scrollToBottomNonce = 0
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private var isDark: Bool { colorScheme == .dark }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -270,169 +271,227 @@ struct DiagnosticsView: View {
         return Color(.secondaryLabel)
     }
 
+    private var scrollButtonBackground: Color {
+        DSTheme.sapphire.opacity(isDark ? 0.14 : 0.10)
+    }
+
+    private var clearButtonForeground: Color {
+        if cleared { return DSTheme.emerald }
+        return hasLogs ? .red : Color(.tertiaryLabel)
+    }
+
+    private var clearButtonBackground: Color {
+        let base: Color = cleared ? DSTheme.emerald : (hasLogs ? .red : Color(.secondaryLabel))
+        let alpha: Double
+        if isDark {
+            alpha = (hasLogs || cleared) ? 0.14 : 0.08
+        } else {
+            alpha = (hasLogs || cleared) ? 0.10 : 0.06
+        }
+        return base.opacity(alpha)
+    }
+
+    private var copyButtonForeground: Color {
+        copied ? DSTheme.emerald : DSTheme.sapphire
+    }
+
+    private var copyButtonBackground: Color {
+        copyButtonForeground.opacity(isDark ? 0.14 : 0.10)
+    }
+
+    private var logHeaderBackground: Color {
+        isDark ? Color.white.opacity(0.035) : Color.black.opacity(0.025)
+    }
+
+    private var logDividerColor: Color {
+        isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+    }
+
+    private var overviewSection: some View {
+        VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
+            Text(t("运行概览"))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
+                overviewTile(
+                    title: t("内核引擎"),
+                    value: "Rust V4",
+                    icon: "cpu",
+                    tint: DSTheme.sapphire
+                )
+                overviewTile(
+                    title: t("当前状态"),
+                    value: connectionStatusLabel,
+                    icon: "antenna.radiowaves.left.and.right",
+                    tint: connectionStatusTint
+                )
+                overviewTile(
+                    title: t("协议与网络"),
+                    value: "\(model.runningProtocolBadgeLabel) · \(t(LocalizedText(model.effectiveSettings.addressFamily.label)))",
+                    icon: "network",
+                    tint: .teal
+                )
+                overviewTile(
+                    title: model.settings.protocolPreference == .glados ? t("AnyTLS 节点") : t("缓存状态"),
+                    value: model.settings.protocolPreference == .glados
+                        ? "\(model.allGLaDOSNodes.count) \(t("条线路"))"
+                        : "\(model.cache?.results.count ?? 0) \(t("条线路"))",
+                    icon: model.settings.protocolPreference == .glados ? "server.rack" : "clock.fill",
+                    tint: .orange
+                )
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var scrollLogButton: some View {
+        Button {
+            DSHaptics.tap()
+            scrollToBottomNonce += 1
+        } label: {
+            Image(systemName: "arrow.down.to.line")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DSTheme.sapphire)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(scrollButtonBackground)
+                )
+        }
+        .buttonStyle(DSTactileButtonStyle(scale: 0.92))
+        .accessibilityLabel(t("滚动到底部"))
+        .accessibilityIdentifier("diagnosticScrollToBottomButton")
+    }
+
+    private var copyLogButton: some View {
+        Button {
+            DSHaptics.success()
+            let text = report ?? model.diagnosticsOverview
+            UIPasteboard.general.setItems(
+                [[UTType.utf8PlainText.identifier: text]],
+                options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)]
+            )
+            copied = true
+            copyResetTask?.cancel()
+            copyResetTask = Task {
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(copyButtonForeground)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(copyButtonBackground)
+                )
+        }
+        .buttonStyle(DSTactileButtonStyle(scale: 0.92))
+        .accessibilityLabel(t(copied ? "已复制" : "复制全部"))
+        .accessibilityIdentifier("diagnosticCopyButton")
+    }
+
+    private var exportLogButton: some View {
+        Button {
+            DSHaptics.tap()
+            document = DiagnosticsDocument(text: report ?? model.diagnosticsOverview)
+            exporting = true
+        } label: {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(DSTheme.sapphire)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(scrollButtonBackground)
+                )
+        }
+        .buttonStyle(DSTactileButtonStyle(scale: 0.92))
+        .accessibilityLabel(t("导出为文件"))
+        .accessibilityIdentifier("diagnosticExportButton")
+    }
+
+    private var clearLogButton: some View {
+        Button {
+            guard !cleared, hasLogs else { return }
+            confirmClearLogs = true
+        } label: {
+            Image(systemName: cleared ? "checkmark" : "trash")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(clearButtonForeground)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(clearButtonBackground)
+                )
+        }
+        .buttonStyle(DSTactileButtonStyle(scale: 0.92))
+        .disabled(clearing || !hasLogs || cleared)
+        .accessibilityLabel(t(cleared ? "已清除" : "清除"))
+        .accessibilityIdentifier("diagnosticClearButton")
+    }
+
+    private var logToolbarHeader: some View {
+        HStack(spacing: 7) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(connectionStatusTint)
+                    .frame(width: 7, height: 7)
+                Text(t("实时日志"))
+                    .font(.footnote.weight(.semibold))
+                    .tracking(0.2)
+                    .foregroundStyle(Color(.label))
+            }
+            Spacer()
+            scrollLogButton
+            copyLogButton
+            exportLogButton
+            clearLogButton
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(logHeaderBackground)
+    }
+
+    private var liveLogCard: some View {
+        VStack(spacing: 0) {
+            logToolbarHeader
+
+            Rectangle()
+                .fill(logDividerColor)
+                .frame(height: 0.5)
+
+            DiagnosticsTextView(
+                rawText: report ?? model.diagnosticsOverview,
+                attributedText: attributedReport,
+                scrollToBottomNonce: scrollToBottomNonce,
+                clearCompletedNonce: clearCompletedNonce
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+        .background(SettingsBentoCardSurface())
+        .frame(maxWidth: .infinity, minHeight: 160, maxHeight: .infinity)
+    }
+
     var body: some View {
         ZStack {
             SettingsBentoBackground()
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
-                    // Section 1: 运行概览 (2x2 Bento summary)
-                    VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
-                        Text(t("运行概览"))
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                            overviewTile(
-                                title: t("内核引擎"),
-                                value: "Rust L3 · 0.6.0",
-                                icon: "cpu",
-                                tint: DSTheme.sapphire
-                            )
-                            overviewTile(
-                                title: t("当前状态"),
-                                value: connectionStatusLabel,
-                                icon: "antenna.radiowaves.left.and.right",
-                                tint: connectionStatusTint
-                            )
-                            overviewTile(
-                                title: t("协议与网络"),
-                                value: "\(model.settings.tunnelProtocol.rawValue.uppercased()) · \(model.settings.addressFamily.label)",
-                                icon: "network",
-                                tint: .teal
-                            )
-                            overviewTile(
-                                title: t("缓存状态"),
-                                value: "\(model.cache?.results.count ?? 0) \(t("条线路"))",
-                                icon: "clock.fill",
-                                tint: .orange
-                            )
-                        }
-                    }
-
-                    // Section 2: 实时日志
-                    VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
-                        HStack(spacing: 8) {
-                            Text(t("实时日志"))
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                confirmClearLogs = true
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: cleared ? "checkmark" : "trash")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text(t(cleared ? "已清除" : "清除"))
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(
-                                    cleared
-                                        ? DSTheme.emerald
-                                        : (hasLogs ? Color.red : Color(.tertiaryLabel))
-                                )
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule()
-                                        .fill(
-                                            (cleared ? DSTheme.emerald : (hasLogs ? Color.red : Color(.secondaryLabel)))
-                                                .opacity(isDark ? (hasLogs || cleared ? 0.18 : 0.10) : (hasLogs || cleared ? 0.12 : 0.08))
-                                        )
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(clearing || (!hasLogs && !cleared))
-                            .accessibilityIdentifier("diagnosticClearButton")
-
-                            Button {
-                                let text = report ?? model.diagnosticsOverview
-                                UIPasteboard.general.setItems(
-                                    [[UTType.utf8PlainText.identifier: text]],
-                                    options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)]
-                                )
-                                copied = true
-                                copyResetTask?.cancel()
-                                copyResetTask = Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    guard !Task.isCancelled else { return }
-                                    copied = false
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text(t(copied ? "已复制" : "复制全部"))
-                                        .font(.caption.weight(.semibold))
-                                }
-                                .foregroundStyle(copied ? DSTheme.emerald : DSTheme.sapphire)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(
-                                    Capsule()
-                                        .fill((copied ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.18 : 0.12))
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 6)
-
-                        DiagnosticsTextView(text: report ?? model.diagnosticsOverview)
-                            .frame(minHeight: 360)
-                            .padding(12)
-                            .background(SettingsBentoCardSurface())
-                    }
-                }
-                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
-                .padding(.top, SettingsBentoMetrics.topPadding)
-                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
+            VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
+                overviewSection
+                liveLogCard
             }
-            .scrollIndicators(.hidden)
+            .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+            .padding(.top, SettingsBentoMetrics.topPadding)
+            .padding(.bottom, SettingsBentoMetrics.bottomPadding)
         }
         .navigationTitle(t("连接诊断"))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
-                    Button {
-                        if let report {
-                            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: report]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(60)])
-                            copied = true
-                                copyResetTask?.cancel()
-                                copyResetTask = Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    guard !Task.isCancelled else { return }
-                                    copied = false
-                                }
-                        }
-                    } label: {
-                        Label(t("复制到剪贴板"), systemImage: "doc.on.doc")
-                    }
-                    .disabled(report == nil)
-                    Button {
-                        if let report {
-                            document = DiagnosticsDocument(text: report)
-                            exporting = true
-                        }
-                    } label: {
-                        Label(t("导出为文件"), systemImage: "doc")
-                    }
-                    .disabled(report == nil)
-                    Divider()
-                    Button(role: .destructive) {
-                        confirmClearLogs = true
-                    } label: {
-                        Label(t("清除日志"), systemImage: "trash")
-                    }
-                    .disabled(clearing || !hasLogs)
-                } label: {
-                    Image(systemName: "square.and.arrow.up")
-                }
-                .accessibilityLabel(t("共享"))
-                .accessibilityIdentifier("diagnosticShareMenu")
-            }
-        }
         .fileExporter(
             isPresented: $exporting,
             document: document,
@@ -455,39 +514,69 @@ struct DiagnosticsView: View {
         ) {
             Button(t("取消"), role: .cancel) {}
             Button(t("清除日志"), role: .destructive) {
-                Task { await performClearLogs() }
+                clearTask?.cancel()
+                clearTask = Task { await performClearLogs() }
             }
         } message: {
             Text(t("将清空主程序、优选与隧道的历史日志，不影响当前连接与节点缓存。"))
         }
-        .task {
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active else { return }
             while !Task.isCancelled {
+                let epoch = clearEpoch
                 let snapshot = await model.diagnosticsReport()
                 let logsPresent = await model.hasDiagnosticsLogs()
                 guard !Task.isCancelled else { return }
-                report = snapshot
-                hasLogs = logsPresent
+                if epoch == clearEpoch {
+                    if snapshot != report || attributedReport == nil {
+                        let palette = DiagnosticsLogPalette.current()
+                        let styled = await DiagnosticsLogFormatter.formatAsync(snapshot, palette: palette)
+                        guard !Task.isCancelled else { return }
+                        if epoch == clearEpoch {
+                            report = snapshot
+                            attributedReport = styled
+                        }
+                    }
+                    hasLogs = logsPresent
+                }
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
             }
         }
+        .task(id: dynamicTypeSize) {
+            let currentText = report ?? model.diagnosticsOverview
+            let epoch = clearEpoch
+            let palette = DiagnosticsLogPalette.current()
+            let styled = await DiagnosticsLogFormatter.formatAsync(currentText, palette: palette)
+            guard !Task.isCancelled else { return }
+            if epoch == clearEpoch, currentText == (report ?? model.diagnosticsOverview) {
+                attributedReport = styled
+            }
+        }
         .onDisappear {
             copyResetTask?.cancel()
+            clearTask?.cancel()
             clearResetTask?.cancel()
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     private func performClearLogs() async {
         guard !clearing else { return }
         clearing = true
+        clearEpoch += 1
         defer { clearing = false }
         let snapshot = await model.clearDiagnosticsLogs()
         let remaining = await model.hasDiagnosticsLogs()
+        guard !Task.isCancelled else { return }
+        let palette = DiagnosticsLogPalette.current()
+        let styled = await DiagnosticsLogFormatter.formatAsync(snapshot, palette: palette)
+        guard !Task.isCancelled else { return }
         report = snapshot
+        attributedReport = styled
+        clearCompletedNonce += 1
         hasLogs = remaining
         cleared = true
-        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        DSHaptics.success()
         clearResetTask?.cancel()
         clearResetTask = Task {
             try? await Task.sleep(for: .seconds(1.6))
@@ -516,30 +605,283 @@ struct DiagnosticsView: View {
     }
 }
 
+private struct DiagnosticsLogPalette: @unchecked Sendable {
+    let regularFont: UIFont
+    let semiboldFont: UIFont
+    let baseColor: UIColor
+    let keyColor: UIColor
+    let timestampColor: UIColor
+    let dividerColor: UIColor
+    let successColor: UIColor
+    let warningColor: UIColor
+    let errorColor: UIColor
+
+    @MainActor
+    static func current() -> DiagnosticsLogPalette {
+        let metrics = UIFontMetrics(forTextStyle: .caption2)
+        return DiagnosticsLogPalette(
+            regularFont: metrics.scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .regular)),
+            semiboldFont: metrics.scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .semibold)),
+            baseColor: .secondaryLabel,
+            keyColor: .label,
+            timestampColor: .tertiaryLabel,
+            dividerColor: UIColor(DSTheme.sapphire),
+            successColor: UIColor(DSTheme.emerald),
+            warningColor: .systemOrange,
+            errorColor: .systemRed
+        )
+    }
+}
+
+private struct SendableAttributedText: @unchecked Sendable {
+    let value: NSAttributedString
+}
+
+private enum DiagnosticsLogFormatter {
+    static func formatAsync(_ text: String, palette: DiagnosticsLogPalette) async -> NSAttributedString {
+        let box = await Task.detached(priority: .userInitiated) {
+            SendableAttributedText(value: format(text, palette: palette))
+        }.value
+        return box.value
+    }
+
+    static func format(_ text: String, palette: DiagnosticsLogPalette) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3.5
+        paragraph.paragraphSpacing = 2.0
+        paragraph.lineBreakMode = .byCharWrapping
+        paragraph.alignment = .left
+        paragraph.baseWritingDirection = .leftToRight
+
+        let baseAttributes: [NSAttributedString.Key: Any] = [
+            .font: palette.regularFont,
+            .foregroundColor: palette.baseColor,
+            .paragraphStyle: paragraph
+        ]
+        let result = NSMutableAttributedString(string: text, attributes: baseAttributes)
+        let nsText = text as NSString
+        guard nsText.length > 0 else { return NSAttributedString(attributedString: result) }
+
+        nsText.enumerateSubstrings(in: NSRange(location: 0, length: nsText.length), options: .byLines) { line, lineRange, _, _ in
+            guard let line, !line.isEmpty else { return }
+
+            // 1. Session divider lines: "--- ... ---"
+            if line.hasPrefix("--- ") && line.hasSuffix(" ---") {
+                result.addAttributes([
+                    .foregroundColor: palette.dividerColor,
+                    .font: palette.semiboldFont
+                ], range: lineRange)
+                return
+            }
+
+            var bodyStart = lineRange.location
+
+            // 2. Leading timestamp: "YYYY-MM-DD HH:MM:SS"
+            if lineRange.length >= 19 && isTimestampPrefix(nsText, at: lineRange.location) {
+                result.addAttribute(.foregroundColor, value: palette.timestampColor, range: NSRange(location: lineRange.location, length: 19))
+                bodyStart = lineRange.location + 19
+            } else {
+                let colonRange = nsText.range(of: ": ", options: [], range: NSRange(location: lineRange.location, length: min(lineRange.length, 30)))
+                if colonRange.location != NSNotFound && colonRange.location > lineRange.location {
+                    // 3. Top overview key-value header ("App:", "Core:", "Protocol:", etc.)
+                    let keyLen = colonRange.location - lineRange.location + 1
+                    result.addAttributes([
+                        .foregroundColor: palette.keyColor,
+                        .font: palette.semiboldFont
+                    ], range: NSRange(location: lineRange.location, length: keyLen))
+                    bodyStart = colonRange.location + 2
+                }
+            }
+
+            let lineEnd = NSMaxRange(lineRange)
+            guard bodyStart < lineEnd else { return }
+
+            // 4. Single-pass semantic token scan (no regex backtracking)
+            highlightTokens(in: nsText, from: bodyStart, to: lineEnd, target: result, palette: palette)
+        }
+
+        return NSAttributedString(attributedString: result)
+    }
+
+    private static func isTimestampPrefix(_ nsText: NSString, at start: Int) -> Bool {
+        nsText.character(at: start + 4) == 0x2D &&   // '-'
+        nsText.character(at: start + 7) == 0x2D &&   // '-'
+        nsText.character(at: start + 10) == 0x20 &&  // ' '
+        nsText.character(at: start + 13) == 0x3A &&  // ':'
+        nsText.character(at: start + 16) == 0x3A     // ':'
+    }
+
+    private static func isTokenDelimiter(_ codeUnit: unichar) -> Bool {
+        switch codeUnit {
+        case 0x20, 0x09, 0x2C, 0x3B, 0x28, 0x29, 0x5B, 0x5D, 0x7B, 0x7D: // space tab , ; ( ) [ ] { }
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func highlightTokens(
+        in nsText: NSString,
+        from start: Int,
+        to end: Int,
+        target: NSMutableAttributedString,
+        palette: DiagnosticsLogPalette
+    ) {
+        var idx = start
+        while idx < end {
+            while idx < end && isTokenDelimiter(nsText.character(at: idx)) { idx += 1 }
+            let tokenStart = idx
+            while idx < end && !isTokenDelimiter(nsText.character(at: idx)) { idx += 1 }
+            let tokenLen = idx - tokenStart
+            guard tokenLen > 0 else { continue }
+
+            let tokenRange = NSRange(location: tokenStart, length: tokenLen)
+            let token = nsText.substring(with: tokenRange)
+            if let color = semanticColor(for: token, palette: palette) {
+                target.addAttribute(.foregroundColor, value: color, range: tokenRange)
+            }
+        }
+    }
+
+    private static func semanticColor(for token: String, palette: DiagnosticsLogPalette) -> UIColor? {
+        // Success tokens (check before error/warning so "errors=none" stays green)
+        if token == "已连接" || token == "errors=none" || token == "status=200" || token == "status=204"
+            || token == "response=204" || token == "verified=2/2" || token == "ready"
+            || token.hasPrefix("winner=") || token.hasPrefix("passed=")
+        {
+            return palette.successColor
+        }
+
+        let lower = token.lowercased()
+
+        // Error tokens (non-zero drops/errors, failures, disconnects)
+        if lower.hasPrefix("udp_drop=") || lower.hasPrefix("drop=") {
+            return lower.hasSuffix("=0") ? nil : palette.errorColor
+        }
+        if lower.contains("_err=") || lower.hasPrefix("err=") || lower.hasPrefix("error=")
+            || (lower.contains("failed") && lower != "failed=") || lower == "error" || lower == "error:"
+            || lower.hasPrefix("reason=") && !lower.hasSuffix("=0")
+            || token.contains("失败") || token.contains("异常") || token.contains("断开与互联网")
+        {
+            return palette.errorColor
+        }
+
+        // Warning / transitional tokens (non-zero timeouts/fallbacks, rebind/failover/connecting)
+        if lower.hasPrefix("to=") || lower.hasPrefix("fb=") {
+            return lower.hasSuffix("=0") ? nil : palette.warningColor
+        }
+        if token == "正在连接" || token == "正在断开" || token == "未连接"
+            || lower.contains("rebind") || (lower.contains("failover") && !lower.hasPrefix("autofailover="))
+            || lower.contains("timeout") || lower.contains("retry")
+            || lower.hasPrefix("status=正在")
+        {
+            return palette.warningColor
+        }
+
+        return nil
+    }
+}
+
 private struct DiagnosticsTextView: UIViewRepresentable {
-    let text: String
+    let rawText: String
+    let attributedText: NSAttributedString?
+    let scrollToBottomNonce: Int
+    let clearCompletedNonce: Int
+
+    final class Coordinator {
+        var lastText = ""
+        weak var lastAttributedRef: NSAttributedString?
+        var lastScrollNonce = 0
+        var lastClearNonce = 0
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView(frame: .zero, textContainer: nil)
         view.isEditable = false
         view.isSelectable = true
-        view.isScrollEnabled = false
+        view.isScrollEnabled = true
+        view.alwaysBounceVertical = true
+        view.showsVerticalScrollIndicator = true
+        view.showsHorizontalScrollIndicator = false
         view.backgroundColor = .clear
-        view.textColor = .secondaryLabel
-        view.font = UIFontMetrics(forTextStyle: .caption2).scaledFont(for: .monospacedSystemFont(ofSize: 11.5, weight: .regular))
+        view.semanticContentAttribute = .forceLeftToRight
+        view.textAlignment = .left
         view.adjustsFontForContentSizeCategory = true
-        view.textContainerInset = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        view.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 12, right: 12)
+        view.textContainer.lineFragmentPadding = 0
+        view.textContainer.lineBreakMode = .byCharWrapping
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .vertical)
         view.accessibilityIdentifier = "diagnosticText"
+        context.coordinator.lastScrollNonce = scrollToBottomNonce
+        context.coordinator.lastClearNonce = clearCompletedNonce
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        guard view.text != text else { return }
-        let selection = view.selectedRange
-        view.text = text
-        view.accessibilityLabel = text
-        if selection.length > 0, NSMaxRange(selection) <= text.utf16.count { view.selectedRange = selection }
+        let didClear = context.coordinator.lastClearNonce != clearCompletedNonce
+        if didClear {
+            context.coordinator.lastClearNonce = clearCompletedNonce
+            view.selectedRange = NSRange(location: 0, length: 0)
+            if let styled = attributedText {
+                view.attributedText = styled
+                context.coordinator.lastAttributedRef = styled
+            } else {
+                view.attributedText = DiagnosticsLogFormatter.format(rawText, palette: DiagnosticsLogPalette.current())
+                context.coordinator.lastAttributedRef = nil
+            }
+            context.coordinator.lastText = rawText
+            view.setContentOffset(CGPoint(x: 0, y: -view.adjustedContentInset.top), animated: false)
+        } else {
+            let isInteracting = view.isDragging || view.isDecelerating || view.selectedRange.length > 0
+            let hasNewStyled = attributedText != nil && context.coordinator.lastAttributedRef !== attributedText
+            let needsUpdate = context.coordinator.lastText != rawText || hasNewStyled
+            if !isInteracting, needsUpdate {
+                let previousOffset = view.contentOffset
+                let visibleBottom = previousOffset.y + view.bounds.height - view.adjustedContentInset.bottom
+                let contentHeight = view.contentSize.height
+                let wasNearBottom = contentHeight > view.bounds.height && (contentHeight - visibleBottom) <= 48
+
+                if let styled = attributedText {
+                    view.attributedText = styled
+                    context.coordinator.lastAttributedRef = styled
+                } else {
+                    view.attributedText = DiagnosticsLogFormatter.format(rawText, palette: DiagnosticsLogPalette.current())
+                    context.coordinator.lastAttributedRef = nil
+                }
+                context.coordinator.lastText = rawText
+
+                if wasNearBottom {
+                    scrollToBottom(view, animated: false)
+                } else if previousOffset.y > -view.adjustedContentInset.top {
+                    view.layoutIfNeeded()
+                    let minY = -view.adjustedContentInset.top
+                    let maxY = max(minY, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+                    view.setContentOffset(CGPoint(x: previousOffset.x, y: min(max(previousOffset.y, minY), maxY)), animated: false)
+                }
+            }
+        }
+
+        if context.coordinator.lastScrollNonce != scrollToBottomNonce {
+            context.coordinator.lastScrollNonce = scrollToBottomNonce
+            scrollToBottom(view, animated: true)
+        }
+    }
+
+    private func scrollToBottom(_ view: UITextView, animated: Bool) {
+        if let layoutManager = view.textLayoutManager {
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
+        }
+        view.layoutIfNeeded()
+        let minY = -view.adjustedContentInset.top
+        let maxY = max(minY, view.contentSize.height - view.bounds.height + view.adjustedContentInset.bottom)
+        view.setContentOffset(CGPoint(x: 0, y: maxY), animated: animated)
     }
 }
 

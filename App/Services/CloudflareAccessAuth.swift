@@ -34,10 +34,21 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
     nonisolated static func extractJWT(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let range = trimmed.range(of: "token=") {
-            let tail = String(trimmed[range.upperBound...])
-            let token = tail.split(whereSeparator: { $0 == "&" || $0 == "\"" || $0 == "'" || $0.isWhitespace }).first.map(String.init) ?? ""
-            if token.split(separator: ".").count == 3, token.count >= 40 { return token }
+        var searchStart = trimmed.startIndex
+        while let range = trimmed.range(of: "token=", range: searchStart..<trimmed.endIndex) {
+            let validBoundary: Bool
+            if range.lowerBound == trimmed.startIndex {
+                validBoundary = true
+            } else {
+                let prev = trimmed[trimmed.index(before: range.lowerBound)]
+                validBoundary = prev == "?" || prev == "&" || prev == "#" || prev == ";" || prev == "\"" || prev == "'" || prev.isWhitespace
+            }
+            if validBoundary {
+                let tail = String(trimmed[range.upperBound...])
+                let token = tail.split(whereSeparator: { $0 == "&" || $0 == "\"" || $0 == "'" || $0.isWhitespace }).first.map(String.init) ?? ""
+                if token.split(separator: ".").count == 3, token.count >= 40 { return token }
+            }
+            searchStart = range.upperBound
         }
         if trimmed.split(separator: ".").count == 3, trimmed.count >= 40,
            trimmed.allSatisfy({ $0.isASCII && !$0.isWhitespace }) {
@@ -55,31 +66,49 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
         guard let url = URL(string: "https://\(team).cloudflareaccess.com/warp") else {
             throw WARPError.message("无法构建 Cloudflare 登录地址。")
         }
-        let settled = LockedBox<Bool>(false)
-        let activeContinuation = LockedBox<CheckedContinuation<(team: String, jwt: String), Error>?>(nil)
+        struct AuthContinuationState {
+            var continuation: CheckedContinuation<(team: String, jwt: String), Error>?
+            var pendingResult: Result<(team: String, jwt: String), Error>?
+            var settled = false
+        }
+        let state = LockedBox(AuthContinuationState())
+
+        func attach(_ continuation: CheckedContinuation<(team: String, jwt: String), Error>) -> Result<(team: String, jwt: String), Error>? {
+            state.withLock { s in
+                if let pending = s.pendingResult {
+                    s.pendingResult = nil
+                    return pending
+                }
+                s.continuation = continuation
+                return nil
+            }
+        }
 
         func finish(_ result: Result<(team: String, jwt: String), Error>) {
-            var shouldResume = false
-            settled.withLock { flag in
-                if !flag {
-                    flag = true
-                    shouldResume = true
+            let cont: CheckedContinuation<(team: String, jwt: String), Error>? = state.withLock { s in
+                guard !s.settled else { return nil }
+                s.settled = true
+                if let c = s.continuation {
+                    s.continuation = nil
+                    return c
                 }
+                s.pendingResult = result
+                return nil
             }
-            guard shouldResume else { return }
-            let cont = activeContinuation.get()
-            activeContinuation.set(nil)
             cont?.resume(with: result)
         }
 
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                activeContinuation.set(continuation)
+                if let early = attach(continuation) {
+                    continuation.resume(with: early)
+                    return
+                }
                 let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: "com.cloudflare.warp") { [weak self] callbackURL, error in
                     Task { @MainActor in self?.session = nil }
                     if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
-                        finish(.failure(WARPError.message("已取消 Cloudflare 登录。")))
+                        finish(.failure(error))
                         return
                     }
                     if let error {

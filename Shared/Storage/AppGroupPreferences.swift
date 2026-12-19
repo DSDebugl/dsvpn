@@ -36,16 +36,31 @@ final class AppGroupPreferences: @unchecked Sendable {
         )
     }
 
-    private func readFromDiskUnlocked(at url: URL) -> [String: String] {
-        guard let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+    private func readFromDiskUnlocked(at url: URL) -> [String: String]? {
+        if !FileManager.default.fileExists(atPath: url.path) {
             cache = [:]
             cachedFingerprint = diskFingerprint(at: url)
             return [:]
         }
-        cache = decoded
-        cachedFingerprint = diskFingerprint(at: url)
-        return decoded
+        let preFP = diskFingerprint(at: url)
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        let postFP = diskFingerprint(at: url)
+        if let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            cache = decoded
+            cachedFingerprint = (preFP != nil && preFP == postFP) ? postFP : nil
+            return decoded
+        }
+        // Corrupt JSON on disk: back it up once and recover to empty map so future writes are not bricked.
+        if !data.isEmpty {
+            let corruptURL = url.appendingPathExtension("corrupt")
+            try? FileManager.default.removeItem(at: corruptURL)
+            try? data.write(to: corruptURL, options: Self.writeOptions)
+        }
+        cache = [:]
+        cachedFingerprint = (preFP != nil && preFP == postFP) ? postFP : nil
+        return [:]
     }
 
     private func loadUnlocked() -> [String: String] {
@@ -56,40 +71,60 @@ final class AppGroupPreferences: @unchecked Sendable {
         if let cache, fp == cachedFingerprint {
             return cache
         }
-        return readFromDiskUnlocked(at: url)
+        return readFromDiskUnlocked(at: url) ?? cache ?? [:]
     }
 
-    private func mutateUnlocked(_ update: (inout [String: String]) -> Bool) {
-        guard let url = try? fileURL() else { return }
-        func apply() {
-            var map = readFromDiskUnlocked(at: url)
-            guard update(&map) else { return }
-            cache = map
-            if let data = try? JSONEncoder().encode(map) {
-                try? data.write(to: url, options: Self.writeOptions)
+    @discardableResult
+    private func mutateUnlocked(_ update: (inout [String: String]) -> Bool) -> Bool {
+        guard let url = try? fileURL() else { return false }
+        func apply() -> Bool {
+            guard var map = readFromDiskUnlocked(at: url) else { return false }
+            guard update(&map) else { return true }
+            do {
+                let data = try JSONEncoder().encode(map)
+                try data.write(to: url, options: Self.writeOptions)
+                cache = map
                 cachedFingerprint = diskFingerprint(at: url)
+                return true
+            } catch {
+                // Preserve prior cache/fingerprint on write failure so reads stay consistent with disk.
+                return false
             }
         }
         if let lurl = try? lockURL() {
-            CrossProcessFileLock.withRMWLock(at: lurl) {
+            return CrossProcessFileLock.withRMWLock(at: lurl) {
                 apply()
             }
         } else {
-            apply()
+            return apply()
         }
     }
+
+    private static let deletedTombstonePrefix = "__deleted__:"
 
     func string(forKey key: String) -> String? {
         lock.lock(); defer { lock.unlock() }
         let map = loadUnlocked()
         if let value = map[key] { return value }
+        if map[Self.deletedTombstonePrefix + key] != nil { return nil }
         if let legacy = UserDefaults.standard.string(forKey: key) {
-            mutateUnlocked { latest in
-                if latest[key] != nil { return false }
+            var authoritative: String? = legacy
+            let migratedOrAuthoritative = mutateUnlocked { latest in
+                if let existing = latest[key] {
+                    authoritative = existing
+                    return false
+                }
+                if latest[Self.deletedTombstonePrefix + key] != nil {
+                    authoritative = nil
+                    return false
+                }
                 latest[key] = legacy
                 return true
             }
-            return legacy
+            if migratedOrAuthoritative {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            return authoritative
         }
         return nil
     }
@@ -97,25 +132,40 @@ final class AppGroupPreferences: @unchecked Sendable {
     func set(_ value: String, forKey key: String) {
         lock.lock(); defer { lock.unlock() }
         mutateUnlocked { map in
-            if map[key] == value { return false }
+            let removedTombstone = map.removeValue(forKey: Self.deletedTombstonePrefix + key) != nil
+            if map[key] == value && !removedTombstone { return false }
             map[key] = value
             return true
         }
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     func bool(forKey key: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let map = loadUnlocked()
         if let raw = map[key] { return raw == "1" || raw == "true" }
+        if map[Self.deletedTombstonePrefix + key] != nil { return false }
         if UserDefaults.standard.object(forKey: key) != nil {
             let legacy = UserDefaults.standard.bool(forKey: key)
             let encoded = legacy ? "1" : "0"
-            mutateUnlocked { latest in
-                if latest[key] != nil { return false }
+            var authoritativeRaw: String? = encoded
+            let migratedOrAuthoritative = mutateUnlocked { latest in
+                if let existing = latest[key] {
+                    authoritativeRaw = existing
+                    return false
+                }
+                if latest[Self.deletedTombstonePrefix + key] != nil {
+                    authoritativeRaw = nil
+                    return false
+                }
                 latest[key] = encoded
                 return true
             }
-            return legacy
+            if migratedOrAuthoritative {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            guard let raw = authoritativeRaw else { return false }
+            return raw == "1" || raw == "true"
         }
         return false
     }
@@ -128,15 +178,28 @@ final class AppGroupPreferences: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         let map = loadUnlocked()
         if let raw = map[key], let v = Double(raw) { return v }
+        if map[Self.deletedTombstonePrefix + key] != nil { return 0 }
         if UserDefaults.standard.object(forKey: key) != nil {
             let legacy = UserDefaults.standard.double(forKey: key)
             let encoded = String(legacy)
-            mutateUnlocked { latest in
-                if latest[key] != nil { return false }
+            var authoritativeRaw: String? = encoded
+            let migratedOrAuthoritative = mutateUnlocked { latest in
+                if let existing = latest[key] {
+                    authoritativeRaw = existing
+                    return false
+                }
+                if latest[Self.deletedTombstonePrefix + key] != nil {
+                    authoritativeRaw = nil
+                    return false
+                }
                 latest[key] = encoded
                 return true
             }
-            return legacy
+            if migratedOrAuthoritative {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+            guard let raw = authoritativeRaw, let v = Double(raw) else { return 0 }
+            return v
         }
         return 0
     }
@@ -148,7 +211,11 @@ final class AppGroupPreferences: @unchecked Sendable {
     func removeObject(forKey key: String) {
         lock.lock(); defer { lock.unlock() }
         mutateUnlocked { map in
-            map.removeValue(forKey: key) != nil
+            let removed = map.removeValue(forKey: key) != nil
+            let tombstoneKey = Self.deletedTombstonePrefix + key
+            let addedTombstone = map[tombstoneKey] == nil
+            map[tombstoneKey] = "1"
+            return removed || addedTombstone
         }
         UserDefaults.standard.removeObject(forKey: key)
     }

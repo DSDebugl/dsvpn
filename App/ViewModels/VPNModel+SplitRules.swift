@@ -1,9 +1,10 @@
 import Foundation
-import Network
 import NetworkExtension
-import Observation
-import SwiftUI
-import UIKit
+
+struct SplitRuleRefreshResult: Equatable, Sendable {
+    let message: LocalizedText
+    let isIssue: Bool
+}
 
 extension VPNModel {
     func scheduleRoutingSync() {
@@ -20,11 +21,34 @@ extension VPNModel {
     func resumeRoutingSync() {
         guard routingSyncPending, routingSyncTask == nil, connected, !switching, !measuring, !hotSwitchInFlight else { return }
         routingSyncPending = false
-        routingSyncTask = Task { [self] in
-            defer { routingSyncTask = nil; resumeRoutingSync() }
-            do { try await applyRouting() }
+        let token = UUID()
+        routingSyncTaskToken = token
+        routingSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.routingSyncTaskToken == token {
+                    self.routingSyncTask = nil
+                    if !Task.isCancelled {
+                        self.resumeRoutingSync()
+                    }
+                    self.endBackgroundExecution()
+                }
+            }
+            do { try await self.applyRouting() }
+            catch is CancellationError {
+                if self.connected && !self.userInitiatedDisconnect {
+                    self.routingSyncPending = true
+                }
+                return
+            }
             catch {
+                guard !Task.isCancelled else { return }
                 Diagnostics.record("route reload failed: \(error.localizedDescription)", process: "app")
+                if self.connected, let liveRouting = self.runtimeState?.settings.routing, self.settings.routing != liveRouting {
+                    self.settings.routing = liveRouting
+                    try? self.settings.save(root: self.offlineSettingsRoot)
+                }
+                self.fail(error)
             }
         }
     }
@@ -40,11 +64,32 @@ extension VPNModel {
             desiredRevision = revision
         } else { desiredRevision = nil }
         guard desired != current.settings.routing || desiredRevision != current.routingRevision else { return }
+        let routeToken = UUID()
+        switchingTaskToken = routeToken
         switching = true
-        defer { switching = false; refreshStatus() }
-        let state = try await hotSwitch(to: current.endpoint, automatic: current.automatic,
-            routing: .init(preferences: desired, revision: desiredRevision))
-        acceptRuntime(state, preservingVerification: true)
+        defer {
+            if switchingTaskToken == routeToken {
+                switching = false
+                endBackgroundExecution()
+            }
+            refreshStatus()
+        }
+        if isRunningGLaDOS {
+            let env = try TunnelControlChannel.shared.send(.reloadRules)
+            let ack = await TunnelControlChannel.shared.waitForAck(seq: env.seq, timeout: 10.5)
+            guard !Task.isCancelled, switchingTaskToken == routeToken, systemConnected, !stoppingConnection, !userInitiatedDisconnect else { return }
+            guard let ack, ack.success else {
+                throw WARPError.message((ack?.error).map { LocalizedText($0) } ?? "分流规则应用超时或失败，请稍后重试。")
+            }
+            if let live = try? ActiveTunnelStore().load() {
+                acceptRuntime(live, preservingVerification: true)
+            }
+        } else {
+            let state = try await hotSwitch(to: current.endpoint, automatic: current.automatic,
+                routing: .init(preferences: desired, revision: desiredRevision))
+            guard !Task.isCancelled, switchingTaskToken == routeToken, systemConnected, !stoppingConnection, !userInitiatedDisconnect else { return }
+            acceptRuntime(state, preservingVerification: true)
+        }
         let desiredLockdown = settings.privacyMode == .strict
             && (desired.mode == .global || splitRuleConfig.finalAction != .direct)
         if desiredLockdown != runningIncludeAllNetworks {
@@ -62,9 +107,14 @@ extension VPNModel {
                 try session.sendProviderMessage($0, responseHandler: $1)
             }),
                let decoded = try? JSONDecoder().decode(SplitRuleLogSnapshot.self, from: data) {
+                splitLogsIPCFailureCount = 0
+                splitLogsIPCRetryAfterUptime = 0
                 return decoded
             }
-            splitLogsIPCUnavailable = true
+            splitLogsIPCFailureCount += 1
+            if splitLogsIPCFailureCount >= 3 {
+                splitLogsIPCRetryAfterUptime = ProcessInfo.processInfo.systemUptime + 30.0
+            }
         }
         return await Task.detached(priority: .userInitiated) {
             SplitRuleLogStore.shared.loadSnapshot()
@@ -80,10 +130,39 @@ extension VPNModel {
     }
 
     func reloadSplitRules() {
-        guard splitPublishTask == nil else { return }
-        splitRuleConfig = SplitRuleStore.shared.loadConfig()
-        publishedSplitRevision = try? SplitRuleStore.shared.currentRevision()
+        guard splitPublishTask == nil, splitRefreshTask == nil else { return }
+        splitRulesReloadGeneration &+= 1
+        let loadedConfig = SplitRuleStore.shared.loadConfig()
+        let loadedRevision = try? SplitRuleStore.shared.currentRevision()
+        if splitRuleConfig != loadedConfig {
+            splitRuleConfig = loadedConfig
+        }
+        if publishedSplitRevision != loadedRevision {
+            publishedSplitRevision = loadedRevision
+        }
         if publishedSplitRevision == nil || AppGroupPreferences.shared.bool(forKey: Self.pendingSplitKey) {
+            _ = persistAndApplySplitRules()
+        }
+    }
+
+    func reloadSplitRulesAsync() async {
+        guard splitPublishTask == nil, splitRefreshTask == nil else { return }
+        let gen = splitRulesReloadGeneration
+        let pendingKey = Self.pendingSplitKey
+        let loaded = await Task.detached(priority: .userInitiated) { () -> (SplitRuleConfig, String?, Bool) in
+            let config = SplitRuleStore.shared.loadConfig()
+            let revision = try? SplitRuleStore.shared.currentRevision()
+            let pending = AppGroupPreferences.shared.bool(forKey: pendingKey)
+            return (config, revision, pending)
+        }.value
+        guard splitRulesReloadGeneration == gen, splitPublishTask == nil, splitRefreshTask == nil else { return }
+        if splitRuleConfig != loaded.0 {
+            splitRuleConfig = loaded.0
+        }
+        if publishedSplitRevision != loaded.1 {
+            publishedSplitRevision = loaded.1
+        }
+        if publishedSplitRevision == nil || loaded.2 {
             _ = persistAndApplySplitRules()
         }
     }
@@ -114,6 +193,9 @@ extension VPNModel {
               !splitRuleConfig.subscriptions[idx].isBuiltIn else { return }
         splitRuleConfig.subscriptions.remove(at: idx)
         SplitRuleStore.shared.removeParsed(id: id)
+        if let target = gladosRuleBindings[id.uuidString] {
+            updateRuleBindings(for: target, selectedRuleIDs: Set(boundRuleIDs(for: target)))
+        }
         persistAndApplySplitRules()
     }
 
@@ -129,51 +211,100 @@ extension VPNModel {
                 sub.lastUpdatedAt = Date()
                 sub.lastError = nil
             } catch {
+                Diagnostics.record("split rule fetch failed name=\(sub.name) err=\(error.localizedDescription)", process: "app")
                 return error.localizedDescription
             }
+        }
+        if fetchNow, let live = splitRuleConfig.subscriptions.first(where: { $0.id == sub.id }) {
+            var merged = live
+            merged.name = sub.name
+            merged.url = sub.url
+            merged.action = sub.action
+            merged.enabled = sub.enabled
+            merged.updateInterval = sub.updateInterval
+            merged.customIntervalHours = sub.customIntervalHours
+            merged.includeApplePushDirect = sub.includeApplePushDirect
+            merged.fallbackPolicy = sub.fallbackPolicy
+            if sub.action != .proxy {
+                merged.outboundID = 0
+            }
+            merged.ipCount = sub.ipCount
+            merged.domainCount = sub.domainCount
+            merged.lastUpdatedAt = sub.lastUpdatedAt
+            merged.lastError = sub.lastError
+            sub = merged
         }
         upsertSplitSubscription(sub)
         return await persistAndApplySplitRules().value
     }
 
-    func refreshAllSplitRules(onlyDue: Bool) async -> String {
-        if let activeTask = splitRefreshTask {
-            return await activeTask.value
+    func refreshAllSplitRules(onlyDue: Bool) async -> SplitRuleRefreshResult {
+        while let activeTask = splitRefreshTask {
+            if onlyDue || !splitRefreshOnlyDue {
+                return await activeTask.value
+            }
+            _ = await activeTask.value
         }
         let targets = splitRuleConfig.subscriptions.filter { sub in
             guard !sub.isCustom else { return false }
             return onlyDue ? sub.isDueForUpdate : sub.enabled
         }
-        guard !targets.isEmpty else { return "所有规则均在有效期内" }
-        let task = Task<String, Never> { @MainActor [self] in
+        guard !targets.isEmpty else { return SplitRuleRefreshResult(message: "所有规则均在有效期内", isIssue: false) }
+        let refreshToken = UUID()
+        splitRefreshTaskToken = refreshToken
+        splitRefreshOnlyDue = onlyDue
+        let task = Task<SplitRuleRefreshResult, Never> { @MainActor [self] in
             updatingSplitRules = true
-            defer { updatingSplitRules = false; splitRefreshTask = nil }
+            defer {
+                if splitRefreshTaskToken == refreshToken {
+                    updatingSplitRules = false
+                    splitRefreshTask = nil
+                }
+            }
         var succeeded = 0
         var failed = 0
         for sub in targets {
-            var updated = sub
+            if Task.isCancelled { break }
             do {
                 let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
+                guard var live = splitRuleConfig.subscriptions.first(where: { $0.id == sub.id }) else {
+                    continue
+                }
                 try SplitRuleStore.shared.saveParsedChecked(parsed, id: sub.id)
-                updated.ipCount = parsed.ipv4CIDRs.count
-                updated.domainCount = parsed.domainCount
-                updated.lastUpdatedAt = Date()
-                updated.lastError = nil
+                live.ipCount = parsed.ipv4CIDRs.count
+                live.domainCount = parsed.domainCount
+                live.lastUpdatedAt = Date()
+                live.lastError = nil
+                upsertSplitSubscription(live)
                 succeeded += 1
             } catch {
-                updated.lastError = error.localizedDescription
+                if Task.isCancelled || error is CancellationError { break }
+                if var live = splitRuleConfig.subscriptions.first(where: { $0.id == sub.id }) {
+                    live.lastError = error.localizedDescription
+                    upsertSplitSubscription(live)
+                }
+                Diagnostics.record("split rule sync failed name=\(sub.name) err=\(error.localizedDescription)", process: "app")
                 failed += 1
             }
-            upsertSplitSubscription(updated)
         }
-        if let issue = await persistAndApplySplitRules().value { return issue }
+        if Task.isCancelled { return SplitRuleRefreshResult(message: "已取消", isIssue: false) }
+        if let issue = await persistAndApplySplitRules().value {
+            return SplitRuleRefreshResult(message: LocalizedText(issue), isIssue: true)
+        }
             if failed == 0 {
-                return "已更新 \(succeeded) 组规则"
+                return SplitRuleRefreshResult(message: "已更新 \(succeeded) 组规则", isIssue: false)
             }
-            return "已更新 \(succeeded) 组，\(failed) 组失败"
+            return SplitRuleRefreshResult(message: "已更新 \(succeeded) 组，\(failed) 组失败", isIssue: true)
         }
         splitRefreshTask = task
         return await task.value
+    }
+
+    func cancelSplitRuleRefresh() {
+        splitRefreshTaskToken = UUID()
+        splitRefreshTask?.cancel()
+        splitRefreshTask = nil
+        updatingSplitRules = false
     }
 
     @discardableResult
@@ -199,12 +330,12 @@ extension VPNModel {
         action: RuleAction,
         originalAction: RuleAction? = nil,
         originalDetail: String? = nil
-    ) async -> (ok: Bool, message: String) {
+    ) async -> (ok: Bool, message: LocalizedText) {
         let normalized: String
         do {
             normalized = try CustomSplitRuleHelper.normalizePattern(pattern, matchType: matchType)
         } catch {
-            return (false, error.localizedDescription)
+            return (false, LocalizedText(error.localizedDescription))
         }
         let newEntry = CustomSplitRuleEntry(pattern: normalized, matchType: matchType, action: action)
         if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
@@ -239,19 +370,24 @@ extension VPNModel {
                 isCustom: true,
                 customEntries: [newEntry]
             )
-            // Place all custom rules at the bottom of the rule list (right above FINAL fallback).
-            splitRuleConfig.subscriptions.append(group)
+            // Place log custom rules right after AdBlock (above AI / Apple / Overseas Proxy) so user overrides work.
+            if let adIdx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAdBlockID }) {
+                splitRuleConfig.subscriptions.insert(group, at: adIdx + 1)
+            } else {
+                splitRuleConfig.subscriptions.insert(group, at: 0)
+            }
         }
         if let issue = await persistAndApplySplitRules().value {
-            return (false, issue)
+            return (false, LocalizedText(issue))
         }
+        let actionLabel = LocalizedText(action.label).localized(in: settings.language)
         let mayShadow = (originalDetail != nil && originalDetail != "FINAL" && originalAction != nil && originalAction != action)
             && (splitRuleConfig.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) ?? 0) > 0
         if connected && settings.routing.mode == .split {
             if mayShadow {
-                return (true, "已将 \(normalized) 设为\(action.label)（若被上方规则先命中，可上移优先级）")
+                return (true, "已将 \(normalized) 设为\(actionLabel)（若被上方规则先命中，可上移优先级）")
             }
-            return (true, "已将 \(normalized) 设为\(action.label)并生效")
+            return (true, "已将 \(normalized) 设为\(actionLabel)并生效")
         }
         if settings.routing.mode == .global {
             return (true, "已保存 \(normalized)（切至分流模式后生效）")
@@ -262,9 +398,6 @@ extension VPNModel {
     func upsertSplitSubscription(_ sub: RuleSubscription) {
         if let idx = splitRuleConfig.subscriptions.firstIndex(where: { $0.id == sub.id }) {
             splitRuleConfig.subscriptions[idx] = sub
-        } else if !sub.isCustom, let firstCustomIdx = splitRuleConfig.subscriptions.firstIndex(where: \.isCustom) {
-            // Keep URL subscriptions above custom rules so custom rules stay at the bottom (above FINAL).
-            splitRuleConfig.subscriptions.insert(sub, at: firstCustomIdx)
         } else {
             splitRuleConfig.subscriptions.append(sub)
         }
@@ -272,6 +405,7 @@ extension VPNModel {
 
     @discardableResult
     func persistAndApplySplitRules() -> Task<String?, Never> {
+        splitRulesReloadGeneration &+= 1
         let snapshot = splitRuleConfig
         splitPublishTask?.cancel()
         let previous = splitPublishTask
@@ -280,25 +414,45 @@ extension VPNModel {
         compilingSplitRules = true
         splitRuleIssue = nil
         AppGroupPreferences.shared.set(true, forKey: Self.pendingSplitKey)
+        do {
+            try SplitRuleStore.shared.saveConfigChecked(snapshot)
+        } catch {
+            let reasonText: LocalizedText = "规则未保存：\(error.localizedDescription)"
+            let reason = reasonText.localized(in: self.settings.language)
+            splitRuleIssue = reason
+            compilingSplitRules = false
+            splitPublishTask = nil
+            endBackgroundExecution()
+            Diagnostics.record(reason, process: "app")
+            return Task { reason }
+        }
         let task = Task<String?, Never> { [self] in
+            defer {
+                if id == splitPublishID {
+                    compilingSplitRules = false
+                    splitPublishTask = nil
+                    endBackgroundExecution()
+                }
+            }
             _ = await previous?.value
-            guard id == splitPublishID else { return "已由较新的规则更新替代" }
-            guard !Task.isCancelled else { return "规则发布已取消" }
-            defer { if id == splitPublishID { compilingSplitRules = false; splitPublishTask = nil } }
+            guard id == splitPublishID else { return nil }
+            guard !Task.isCancelled else { return nil }
             do {
                 let revision = try await Task.detached(priority: .utility) {
                     let store = SplitRuleStore.shared
-                    try store.saveConfigChecked(snapshot)
                     return try store.compileAndPublish(config: snapshot).revision
                 }.value
                 if id == splitPublishID {
                     publishedSplitRevision = revision
                     AppGroupPreferences.shared.removeObject(forKey: Self.pendingSplitKey)
-                    if connected && settings.routing.mode == .split { scheduleRoutingSync() }
+                    if connected && settings.routing.mode == .split {
+                        scheduleRoutingSync()
+                    }
                 }
                 return nil
             } catch {
-                let reason = "规则未发布：\(error.localizedDescription)"
+                let reasonText: LocalizedText = "规则未发布：\(error.localizedDescription)"
+                let reason = reasonText.localized(in: self.settings.language)
                 if id == splitPublishID { splitRuleIssue = reason }
                 Diagnostics.record(reason, process: "app")
                 return reason

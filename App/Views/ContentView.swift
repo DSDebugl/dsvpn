@@ -8,26 +8,28 @@ struct ContentView: View {
     @Namespace var protocolSwitchNamespace
     @State var path: [Destination] = []
     @State var showingNodePicker = false
-    private enum HomeAlert {
+    enum HomeAlert {
         case resetIdentity
+        case reselectNodes
+        case refreshPersonalAccount
+        case refreshAnyTLSSubscription
         case privacyHelp
         case error(String)
     }
 
-    @State private var activeHomeAlert: HomeAlert?
+    @State var activeHomeAlert: HomeAlert?
     @State private var copiedIP = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var deferredAlertTask: Task<Void, Never>?
     enum Destination: Hashable { case settings }
     private var showSettings: Bool { !path.isEmpty }
 
-    private var effectiveHomeAlert: HomeAlert? {
-        if let activeHomeAlert { return activeHomeAlert }
-        if let err = model.errorMessage, !showSettings { return .error(err) }
-        return nil
-    }
-
     private var homeAlertTitle: String {
-        switch effectiveHomeAlert {
+        switch activeHomeAlert {
         case .resetIdentity: return t("重置设备身份？")
+        case .reselectNodes: return t("重新优选节点？")
+        case .refreshPersonalAccount: return t("同步并刷新个人账号？")
+        case .refreshAnyTLSSubscription: return t("重新获取订阅节点？")
         case .privacyHelp: return t("隐私保护说明")
         case .error: return t("连接提示")
         case nil: return ""
@@ -35,13 +37,29 @@ struct ContentView: View {
     }
 
     private var homeAlertMessage: String {
-        switch effectiveHomeAlert {
+        switch activeHomeAlert {
         case .resetIdentity:
             return t("将清除当前 WARP 注册身份与节点缓存，重新注册后即可获取全新身份。")
+        case .reselectNodes:
+            if model.active {
+                return t("将短暂断开当前连接，保留设备身份并重新测速优选可用线路，完成后自动重连。")
+            }
+            return t("将重新测速优选当前协议的可用线路（保留设备身份），完成后自动连接。")
+        case .refreshPersonalAccount:
+            if model.personalAccount?.origin == .imported {
+                return t("当前为手动导入的个人凭证，将跳过远端同步并重新测速优选可用线路。")
+            }
+            return t("将向 Cloudflare 同步当前个人账号的最新配置与下发端点，并重新测速优选可用线路（不会注销账号）。")
+        case .refreshAnyTLSSubscription:
+            let subName = t(LocalizedText(model.activeGLaDOSSubscriptionTitle))
+            if model.active {
+                return t("将重新拉取「\(subName)」订阅的最新节点，并自动并发测速优选最快线路。更新期间将短暂断开当前连接，完成后自动重连。")
+            }
+            return t("将重新拉取「\(subName)」订阅的最新节点，并自动并发测速优选最快线路。")
         case .privacyHelp:
-            return t("• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上开启断线锁网，VPN 意外中断时自动阻断流量防偷跑，但可能影响隔空投送、投屏或局域网设备访问。")
+            return t("• 关闭：仅使用普通网址解析，适合公司或校园内网排查故障时临时使用。\n\n• 标准（推荐）：全程加密网址解析，隐藏访问记录，避免服务商与运营商窥探，不影响网速和局域网设备。\n\n• 强力：在标准保护基础上强化防护，全局模式或非直连兜底时开启系统级断线锁网防偷跑（分流模式默认直连兜底以保持国内直连不中断），可能影响隔空投送、投屏或局域网设备访问。")
         case .error(let msg):
-            return msg
+            return t(LocalizedText(msg))
         case nil:
             return ""
         }
@@ -81,7 +99,7 @@ struct ContentView: View {
             .allowsHitTesting(false)
 
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 12) {
                     // Card 1: Unified Bento Hero Core Card (Power Ring + Exit Info + Progress + 3-Col Telemetry)
                     heroCoreCard
 
@@ -140,6 +158,7 @@ struct ContentView: View {
         }
         .animation(.easeInOut(duration: 0.28), value: model.connected)
         .animation(.easeInOut(duration: 0.25), value: model.showsPreparationDetail)
+        .animation(.easeInOut(duration: 0.25), value: model.gladosRefreshProgress.stage)
         .id(model.settings.language)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -162,16 +181,50 @@ struct ContentView: View {
             .sharedBackgroundVisibility(.hidden)
 
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if model.settings.accountMode != .personal {
+                if model.settings.protocolPreference == .glados {
                     Button {
+                        DSHaptics.tap()
+                        activeHomeAlert = .refreshAnyTLSSubscription
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(model.isAnyTLSWorking ? DSTheme.sapphire : .primary)
+                            .symbolEffect(.rotate, isActive: model.isAnyTLSWorking)
+                    }
+                    .tint(model.isAnyTLSWorking ? DSTheme.sapphire : .primary)
+                    .disabled(model.isAnyTLSWorking || model.switching || model.authorizingVPN)
+                    .accessibilityLabel(t("重新获取订阅节点"))
+                    .accessibilityIdentifier("refreshAnyTLSButton")
+                } else if model.settings.accountMode == .personal {
+                    let isSyncSpinning = model.syncingPersonalAccount || model.scanning
+                    let isSyncDisabled = isSyncSpinning || model.preparingApp || model.authorizingVPN || model.switching || model.measuring || model.disconnectingForOptimization
+                    Button {
+                        DSHaptics.tap()
+                        activeHomeAlert = .refreshPersonalAccount
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(isSyncSpinning ? DSTheme.sapphire : .primary)
+                            .symbolEffect(.rotate, isActive: isSyncSpinning)
+                    }
+                    .tint(isSyncSpinning ? DSTheme.sapphire : .primary)
+                    .disabled(isSyncDisabled)
+                    .accessibilityLabel(t("同步并刷新个人账号"))
+                    .accessibilityIdentifier("refreshPersonalAccountButton")
+                } else {
+                    let isResetSpinning = model.scanning || model.disconnectingForOptimization
+                    let isResetDisabled = isResetSpinning || model.preparingApp || model.authorizingVPN || model.switching || model.measuring
+                    Button {
+                        DSHaptics.warning()
                         activeHomeAlert = .resetIdentity
                     } label: {
                         Image(systemName: "arrow.counterclockwise")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isResetSpinning ? DSTheme.sapphire : .primary)
+                            .symbolEffect(.rotate.counterClockwise, isActive: isResetSpinning)
                     }
-                    .tint(.primary)
-                    .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.measuring)
+                    .tint(isResetSpinning ? DSTheme.sapphire : .primary)
+                    .disabled(isResetDisabled)
                     .accessibilityLabel(t("重置设备身份"))
                     .accessibilityIdentifier("resetIdentityButton")
                 }
@@ -191,43 +244,98 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showingNodePicker) {
             NodePickerSheet(model: model)
         }
+        .onChange(of: model.errorMessage, initial: true) { _, newValue in
+            if activeHomeAlert == nil, !showSettings, let err = newValue {
+                activeHomeAlert = .error(err)
+            }
+        }
+        .onChange(of: showSettings) { _, isShowingSettings in
+            if !isShowingSettings, activeHomeAlert == nil, let err = model.errorMessage {
+                activeHomeAlert = .error(err)
+            }
+        }
         .alert(
             homeAlertTitle,
             isPresented: Binding(
-                get: { effectiveHomeAlert != nil },
+                get: { activeHomeAlert != nil },
                 set: { presented in
                     if !presented {
-                        if activeHomeAlert != nil { activeHomeAlert = nil }
-                        else { model.errorMessage = nil }
+                        let dismissed = activeHomeAlert
+                        activeHomeAlert = nil
+                        if case .error = dismissed {
+                            model.errorMessage = nil
+                        } else if !showSettings, model.errorMessage != nil {
+                            deferredAlertTask?.cancel()
+                            deferredAlertTask = Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(350))
+                                guard !Task.isCancelled else { return }
+                                if activeHomeAlert == nil, !showSettings, let err = model.errorMessage {
+                                    activeHomeAlert = .error(err)
+                                }
+                            }
+                        }
                     }
                 }
             )
         ) {
-            switch effectiveHomeAlert {
+            switch activeHomeAlert {
             case .resetIdentity:
-                Button(t("取消"), role: .cancel) { activeHomeAlert = nil }
+                Button(t("取消"), role: .cancel) {}
                 Button(t("重置设备身份"), role: .destructive) {
-                    activeHomeAlert = nil
+                    DSHaptics.warning()
                     model.resetIdentity()
                 }
+            case .reselectNodes:
+                Button(t("取消"), role: .cancel) {}
+                Button(t("确认重选")) {
+                    DSHaptics.tap()
+                    model.confirmReselectNodesFromHome()
+                }
+            case .refreshPersonalAccount:
+                Button(t("取消"), role: .cancel) {}
+                Button(t("同步并刷新")) {
+                    model.syncAndRefreshPersonalAccountFromHome()
+                }
+            case .refreshAnyTLSSubscription:
+                Button(t("取消"), role: .cancel) {}
+                Button(t("重新获取")) {
+                    model.startAnyTLSSubscriptionRefreshFromHome()
+                }
             case .privacyHelp:
-                Button(t("知道了"), role: .cancel) { activeHomeAlert = nil }
+                Button(t("知道了"), role: .cancel) {}
             case .error:
-                Button(t("好")) { model.errorMessage = nil }
+                Button(t("好")) {}
             case nil:
                 EmptyView()
             }
         } message: {
             Text(homeAlertMessage)
         }
-        .sensoryFeedback(.error, trigger: model.errorMessage)
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            deferredAlertTask?.cancel()
+            deferredAlertTask = nil
+        }
     }
 
     // MARK: - Header Status / Timer Pill
 
     @ViewBuilder
     private var headerStatusPill: some View {
-        if model.connected, let connectedAt = model.connectedAt {
+        if model.connected && !model.isPhysicalNetworkSatisfied {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(.white)
+                    .frame(width: 6, height: 6)
+                Text(t("等待网络"))
+                    .font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(Color.orange))
+        } else if model.connected, let connectedAt = model.connectedAt {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 HStack(spacing: 5) {
                     Circle()
@@ -241,8 +349,8 @@ struct ContentView: View {
                 .padding(.vertical, 4)
                 .background(Capsule().fill(DSTheme.emerald))
             }
-        } else if model.displayedVPNStatus == .connecting || model.displayedVPNStatus == .reasserting || model.switching || model.scanning {
-            Text(t(model.scanning ? "优选中" : LocalizedText(model.statusLabel)))
+        } else if model.displayedVPNStatus == .connecting || model.displayedVPNStatus == .reasserting || model.switching || model.scanning || model.isAnyTLSWorking {
+            Text(t(model.isAnyTLSWorking ? (model.gladosRefreshProgress.stage == .measuring ? "测速中" : "更新中") : (model.scanning ? "优选中" : LocalizedText(model.statusLabel))))
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(DSTheme.sapphire)
                 .padding(.horizontal, 9)
@@ -261,19 +369,32 @@ struct ContentView: View {
     // MARK: - Card 1: Unified Bento Hero Core Card
 
     private var heroCoreCard: some View {
-        let displayLatency: Int? = model.connected
-            ? model.connectionLatency
-            : model.latency(for: model.displayAutomatic ? model.automaticEndpoint : model.displaySelected)
+        let displayLatency: Int? = {
+            if model.connected { return model.connectionLatency }
+            if model.settings.protocolPreference == .glados {
+                if let best = model.gladosRefreshProgress.bestLatencyMs, best > 0 { return best }
+                if case .groupAutoFastest(let gid) = model.gladosSelectionMode,
+                   let groupBest = model.fastestNode(inGroupID: gid)?.latencyMs, groupBest > 0 {
+                    return groupBest
+                }
+                if let active = model.activeGLaDOSNode, let ms = model.gladosLatenciesMs[active.id], ms > 0 { return ms }
+                return model.allGLaDOSNodes.compactMap {
+                    let ms = model.gladosLatenciesMs[$0.id] ?? -1
+                    return ms > 0 ? ms : nil
+                }.min()
+            }
+            return model.latency(for: model.displayAutomatic ? model.automaticEndpoint : model.displaySelected)
+        }()
 
         return VStack(spacing: 14) {
             HStack(alignment: .center, spacing: 16) {
                 // Left: Refined Porcelain / Emerald Glass Power Button + clear caption underneath
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    if model.active { model.disconnect() } else { Task { await model.connect() } }
+                    DSHaptics.action()
+                    if model.active || model.authorizingVPN || model.connectionTask != nil { model.disconnect() } else { Task { await model.connect() } }
                 } label: {
                     VStack(spacing: 6) {
-                        ConnectionPowerButton(status: model.displayedVPNStatus, diameter: 86)
+                        ConnectionPowerButton(status: model.isAnyTLSWorking ? .connecting : model.displayedVPNStatus, diameter: 86)
                             .background(
                                 Circle()
                                     .fill(
@@ -295,27 +416,26 @@ struct ContentView: View {
 
                         Text(powerActionCaption)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(model.connected ? DSTheme.emerald : (model.active || model.scanning ? DSTheme.sapphire : Color(.secondaryLabel)))
+                            .foregroundStyle(model.connected ? DSTheme.emerald : (model.active || model.scanning || model.isAnyTLSWorking ? DSTheme.sapphire : Color(.secondaryLabel)))
                     }
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .ignore)
                 .accessibilityAddTraits(.isButton)
-                .accessibilityLabel(t(model.active ? "断开连接" : "连接 WARP"))
+                .accessibilityLabel(t(model.active ? "断开连接" : (model.settings.protocolPreference == .glados ? "连接 AnyTLS" : "连接 WARP")))
                 .accessibilityValue(t(LocalizedText(model.statusLabel)))
                 .accessibilityIdentifier("connectButton")
-                .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.disconnectingForOptimization || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
-                .sensoryFeedback(.success, trigger: model.connectSuccessFeedbackCount)
+                .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.disconnectingForOptimization || model.isAnyTLSWorking || model.status == .disconnecting || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
 
                 // Right: Status & Exit Info Stack
                 VStack(alignment: .leading, spacing: 8) {
                     if model.connected {
                         HStack(spacing: 6) {
-                            Text(t("已安全连接"))
+                            Text(t(model.isPhysicalNetworkSatisfied ? "已安全连接" : "等待网络恢复"))
                                 .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(DSTheme.emerald)
+                                .foregroundStyle(model.isPhysicalNetworkSatisfied ? DSTheme.emerald : Color.orange)
                                 .accessibilityIdentifier("homeConnectionStatus")
-                            Text(model.selected.kind.label)
+                            Text(model.runningProtocolBadgeLabel)
                                 .font(.system(size: 10, weight: .bold))
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 6)
@@ -328,7 +448,7 @@ struct ContentView: View {
                                 Image(systemName: "globe")
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(DSTheme.sapphire)
-                                Text(location.regionTitle(in: model.settings.language))
+                                Text(model.isRunningGLaDOS ? (model.runningGLaDOSDisplayName ?? location.regionTitle(in: model.settings.language)) : location.regionTitle(in: model.settings.language))
                                     .font(.headline.weight(.bold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -338,10 +458,13 @@ struct ContentView: View {
 
                             if let ip = location.ip {
                                 Button {
+                                    DSHaptics.success()
                                     UIPasteboard.general.string = ip
                                     copiedIP = true
-                                    Task {
+                                    copyResetTask?.cancel()
+                                    copyResetTask = Task { @MainActor in
                                         try? await Task.sleep(for: .seconds(1.5))
+                                        guard !Task.isCancelled else { return }
                                         copiedIP = false
                                     }
                                 } label: {
@@ -364,9 +487,10 @@ struct ContentView: View {
                                     )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityHint(t("轻点复制出口 IP"))
                             }
                         } else {
-                            Text(model.nodeName(model.selected))
+                            Text(model.isRunningGLaDOS ? (model.runningGLaDOSDisplayName ?? t("AnyTLS 专线")) : model.nodeName(model.selected))
                                 .font(.headline.weight(.bold))
                                 .foregroundStyle(.primary)
                                 .accessibilityIdentifier("connectionLocation")
@@ -380,10 +504,74 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
+                    } else if model.settings.protocolPreference == .glados && model.gladosRefreshProgress.isVisible {
+                        let p = model.gladosRefreshProgress
+                        let subTitle = t(LocalizedText(model.activeGLaDOSSubscriptionTitle))
+                        let titleText: String = {
+                            if p.stage == .failed { return t("更新已中断") }
+                            if p.stage == .ready { return t("「\(subTitle)」已就绪") }
+                            return p.isMeasureOnly
+                                ? t("正在测速「\(subTitle)」")
+                                : t("正在更新「\(subTitle)」")
+                        }()
+                        HStack(spacing: 6) {
+                            Text(titleText)
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(p.stage == .failed ? .orange : DSTheme.sapphire)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                                .accessibilityIdentifier("homeConnectionStatus")
+                            Spacer(minLength: 4)
+                            if p.isActive {
+                                Button {
+                                    DSHaptics.tap()
+                                    model.cancelAnyTLSWork()
+                                } label: {
+                                    Text(t("取消"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(DSTheme.sapphire)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            Capsule()
+                                                .fill(DSTheme.sapphire.opacity(isDark ? 0.20 : 0.12))
+                                                .overlay(
+                                                    Capsule().strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.40 : 0.22), lineWidth: 0.75)
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            } else if p.stage == .failed {
+                                Button {
+                                    DSHaptics.tap()
+                                    model.startAnyTLSSubscriptionRefreshFromHome()
+                                } label: {
+                                    Text(t("重试"))
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(DSTheme.sapphire))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        Text(t(p.detail))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        AnyTLSRefreshStepTrack(
+                            progress: p,
+                            language: model.settings.language,
+                            isDark: isDark
+                        )
                     } else if model.scanning || model.showsPreparationDetail {
-                        Text(t(model.scanning ? "正在智能优选线路" : (model.progress.stage == .failed ? "优选已中断" : "优选已暂停")))
+                        let isJustCompleted = !model.scanning && model.completedOptimizationStage != nil
+                        Text(t(isJustCompleted ? "线路优选已完成" : (model.disconnectingForOptimization ? "正在重置连接" : (model.scanning ? "正在智能优选线路" : (model.progress.stage == .failed ? "优选已中断" : "优选已暂停")))))
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(model.progress.stage == .failed ? .orange : DSTheme.sapphire)
+                            .foregroundStyle(isJustCompleted ? DSTheme.emerald : (model.progress.stage == .failed ? .orange : DSTheme.sapphire))
                             .lineLimit(1)
                             .accessibilityIdentifier("homeConnectionStatus")
                         Text(t(model.message))
@@ -392,7 +580,7 @@ struct ContentView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
-                            Text(model.progress.localizedDisplayTitle(in: model.settings.language))
+                            Text((model.completedOptimizationStage ?? model.progress).localizedDisplayTitle(in: model.settings.language))
                                 .font(.caption2.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
@@ -400,6 +588,7 @@ struct ContentView: View {
                             Spacer(minLength: 4)
                             if model.scanning {
                                 Button {
+                                    DSHaptics.tap()
                                     model.pausePreparation()
                                 } label: {
                                     Text(t("暂停"))
@@ -416,8 +605,9 @@ struct ContentView: View {
                                         )
                                 }
                                 .buttonStyle(.plain)
-                            } else {
+                            } else if !isJustCompleted && !model.disconnectingForOptimization {
                                 Button {
+                                    DSHaptics.tap()
                                     model.resumePreparation()
                                 } label: {
                                     Text(t(model.progress.stage == .failed ? "重试" : "继续"))
@@ -432,8 +622,8 @@ struct ContentView: View {
                         }
 
                         PreparationStepTrack(
-                            fraction: max(0.05, min(1.0, model.progress.fraction)),
-                            stage: model.progress.stage,
+                            fraction: isJustCompleted ? 1.0 : max(0.05, min(1.0, model.progress.fraction)),
+                            stage: isJustCompleted ? .ready : model.progress.stage,
                             language: model.settings.language,
                             isDark: isDark
                         )
@@ -444,65 +634,37 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Divider()
-
-            // Lower 3-Column Live Telemetry Strip
-            HStack(spacing: 0) {
-                telemetryCell(
-                    icon: "bolt.fill",
-                    iconColor: displayLatency.map { $0 > 0 ? DSTheme.latencyColor($0) : .secondary } ?? .secondary,
-                    title: t(model.connected ? "延迟" : "最优延迟"),
-                    value: displayLatency.map { $0 > 0 ? "\($0) ms" : "--" } ?? "--",
-                    valueColor: displayLatency.map { $0 > 0 ? DSTheme.latencyColor($0) : Color(.secondaryLabel) } ?? Color(.secondaryLabel)
+            // Lower 2-Card Bento Telemetry Row (Latency + Today Traffic Breakdown)
+            HStack(alignment: .top, spacing: 10) {
+                HeroLatencyTelemetryTile(
+                    model: model,
+                    displayLatency: displayLatency,
+                    isDark: isDark,
+                    t: t,
+                    onOpenNodePicker: { showingNodePicker = true }
                 )
-                .accessibilityIdentifier("connectionLatency")
-
-                Divider().frame(height: 28)
-
-                telemetryCell(
-                    icon: "calendar.badge.clock",
-                    iconColor: DSTheme.sapphire,
-                    title: t("今日流量"),
-                    value: model.settings.trafficStatsEnabled ? VPNModel.formatTraffic(model.todayTrafficBytes) : "--",
-                    valueColor: model.settings.trafficStatsEnabled ? .primary : Color(.secondaryLabel)
-                )
-
-                Divider().frame(height: 28)
-
-                todayUpDownTelemetryCell
+                .frame(maxHeight: .infinity, alignment: .top)
+                heroTrafficTelemetryTile
+                    .frame(maxHeight: .infinity, alignment: .top)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .background(cardSurface(cornerRadius: 24))
     }
 
     private var powerActionCaption: String {
         if model.connected { return t("点击断开") }
+        if model.status == .disconnecting { return t("断开中…") }
         if model.displayedVPNStatus == .connecting || model.displayedVPNStatus == .reasserting || model.switching {
             return t("连接中…")
         }
+        if model.isAnyTLSWorking {
+            return model.gladosRefreshProgress.stage == .measuring ? t("测速中…") : t("更新中…")
+        }
         if model.scanning { return t("优选中…") }
         return t("点击连接")
-    }
-
-    private func telemetryCell(icon: String, iconColor: Color, title: String, value: String, valueColor: Color) -> some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 3) {
-                Image(systemName: icon)
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundStyle(iconColor)
-                Text(title)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            Text(value)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity)
     }
 
     private var heroPrivacyControlBlock: some View {
@@ -527,6 +689,7 @@ struct ContentView: View {
                     .accessibilityIdentifier("homeConnectionStatus")
                 Spacer(minLength: 4)
                 Button {
+                    DSHaptics.tap()
                     activeHomeAlert = .privacyHelp
                 } label: {
                     Image(systemName: "info.circle")
@@ -580,7 +743,7 @@ struct ContentView: View {
             guard !isSelected else { return }
             var value = model.settings
             value.privacyMode = option
-            try? model.applySettings(value)
+            do { try model.applySettings(value) } catch { model.fail(error) }
         } label: {
             Text(t(LocalizedText(option.label)))
                 .font(.caption.weight(isSelected ? .semibold : .medium))
@@ -620,15 +783,15 @@ struct ContentView: View {
                     .strokeBorder(
                         LinearGradient(
                             colors: isDark
-                                ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
-                                : [Color.black.opacity(0.06), Color.black.opacity(0.04)],
+                                ? [Color.white.opacity(0.16), Color.white.opacity(0.04)]
+                                : [Color.black.opacity(0.07), Color.black.opacity(0.03)],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
                         lineWidth: 1
                     )
             )
-            .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.05), radius: 12, y: 4)
+            .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.055), radius: 14, y: 5)
     }
 
     private static func formatDuration(_ seconds: TimeInterval) -> String {
@@ -637,6 +800,88 @@ struct ContentView: View {
         let m = (total % 3600) / 60
         let s = total % 60
         return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+}
+
+// MARK: - Unified Milestone Step Progress Track
+
+private struct MilestoneStepTrack: View {
+    let fraction: Double
+    let activeIndex: Int
+    let isCompletedAll: Bool
+    let isFailed: Bool
+    let labels: [LocalizedText]
+    let language: AppLanguage
+    let isDark: Bool
+
+    var body: some View {
+        let clamped = max(0.06, min(1.0, fraction))
+        VStack(spacing: 5) {
+            GeometryReader { geo in
+                let width = max(1, geo.size.width)
+                let fillWidth = max(12, width * CGFloat(clamped))
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(isDark ? Color.white.opacity(0.10) : Color(.tertiarySystemFill))
+                        .frame(height: 5)
+
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: isFailed
+                                    ? [.orange, .orange.opacity(0.75)]
+                                    : [DSTheme.sapphire, DSTheme.cyan],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: fillWidth, height: 5)
+                        .animation(.easeInOut(duration: 0.26), value: clamped)
+
+                    HStack {
+                        ForEach(labels.indices, id: \.self) { idx in
+                            let completed = idx < activeIndex || isCompletedAll
+                            let current = idx == activeIndex && !isCompletedAll
+                            ZStack {
+                                Circle()
+                                    .fill(
+                                        completed
+                                            ? DSTheme.emerald
+                                            : (current ? (isFailed ? Color.orange : DSTheme.sapphire) : (isDark ? Color(white: 0.28) : Color(.systemGray4)))
+                                    )
+                                    .frame(width: 10, height: 10)
+                                    .overlay(
+                                        Circle()
+                                            .stroke(isDark ? Color(white: 0.11) : Color(.secondarySystemGroupedBackground), lineWidth: 1.5)
+                                    )
+                                if completed {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 5.5, weight: .bold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            if idx < labels.count - 1 { Spacer() }
+                        }
+                    }
+                }
+            }
+            .frame(height: 11)
+
+            HStack {
+                ForEach(labels.indices, id: \.self) { idx in
+                    let completed = idx < activeIndex || isCompletedAll
+                    let current = idx == activeIndex && !isCompletedAll
+                    Text(labels[idx].localized(in: language))
+                        .font(.system(size: 10, weight: current ? .semibold : .regular))
+                        .foregroundStyle(
+                            current
+                                ? (isFailed ? .orange : DSTheme.sapphire)
+                                : (completed ? Color(.label) : .secondary)
+                        )
+                    if idx < labels.count - 1 { Spacer() }
+                }
+            }
+        }
     }
 }
 
@@ -669,52 +914,54 @@ private struct PreparationStepTrack: View {
     private let labels: [LocalizedText] = ["注册", "筛选", "测速", "就绪"]
 
     var body: some View {
-        VStack(spacing: 5) {
-            GeometryReader { geo in
-                let width = max(1, geo.size.width)
-                let fillWidth = max(12, width * CGFloat(fraction))
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(isDark ? Color.white.opacity(0.10) : Color(.tertiarySystemFill))
-                        .frame(height: 5)
+        MilestoneStepTrack(
+            fraction: fraction,
+            activeIndex: activeMilestoneIndex,
+            isCompletedAll: stage == .ready,
+            isFailed: stage == .failed,
+            labels: labels,
+            language: language,
+            isDark: isDark
+        )
+    }
+}
 
-                    Capsule()
-                        .fill(
-                            LinearGradient(
-                                colors: [DSTheme.sapphire, DSTheme.cyan],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                        )
-                        .frame(width: fillWidth, height: 5)
-                        .animation(.easeInOut(duration: 0.28), value: fraction)
+// MARK: - Stepped AnyTLS Subscription Refresh & Speed-Test Track
 
-                    HStack {
-                        ForEach(0..<4, id: \.self) { idx in
-                            let reached = idx <= activeMilestoneIndex
-                            Circle()
-                                .fill(reached ? DSTheme.sapphire : (isDark ? Color(white: 0.28) : Color(.systemGray4)))
-                                .frame(width: 8, height: 8)
-                                .overlay(
-                                    Circle()
-                                        .stroke(isDark ? Color(white: 0.11) : Color(.secondarySystemGroupedBackground), lineWidth: 1.5)
-                                )
-                            if idx < 3 { Spacer() }
-                        }
-                    }
-                }
-            }
-            .frame(height: 9)
+private struct AnyTLSRefreshStepTrack: View {
+    let progress: VPNModel.AnyTLSRefreshProgress
+    let language: AppLanguage
+    let isDark: Bool
 
-            HStack {
-                ForEach(0..<4, id: \.self) { idx in
-                    let isCurrent = idx == activeMilestoneIndex
-                    Text(labels[idx].localized(in: language))
-                        .font(.system(size: 10, weight: isCurrent ? .semibold : .regular))
-                        .foregroundStyle(isCurrent ? DSTheme.sapphire : .secondary)
-                    if idx < 3 { Spacer() }
-                }
-            }
+    private var activeIndex: Int {
+        switch progress.stage {
+        case .idle, .fetching:
+            return 0
+        case .parsing:
+            return 1
+        case .measuring:
+            return 2
+        case .ready:
+            return 3
+        case .failed:
+            if progress.fraction >= 0.95 { return 3 }
+            if progress.fraction >= 0.45 { return 2 }
+            if progress.fraction >= 0.20 { return 1 }
+            return 0
         }
+    }
+
+    private let labels: [LocalizedText] = ["拉取订阅", "解析分组", "并发测速", "自动择优"]
+
+    var body: some View {
+        MilestoneStepTrack(
+            fraction: progress.fraction,
+            activeIndex: activeIndex,
+            isCompletedAll: progress.stage == .ready,
+            isFailed: progress.stage == .failed,
+            labels: labels,
+            language: language,
+            isDark: isDark
+        )
     }
 }

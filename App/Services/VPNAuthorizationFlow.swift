@@ -1,5 +1,3 @@
-import Foundation
-
 enum VPNAuthorizationFlow {
     /// The system presents first-use VPN consent from saveToPreferences. Never start the
     /// tunnel until that operation and the subsequent preference reload both succeed.

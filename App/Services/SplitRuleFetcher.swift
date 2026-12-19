@@ -78,11 +78,13 @@ enum SplitRuleFetcher {
             throw lastError ?? WARPError.message("规则下载失败。")
         }
 
+        let parsed: ParsedRuleSet
         if hasMMDBMarker(data) {
-            return try parseMaxMindMMDB(data)
+            parsed = try parseMaxMindMMDB(data)
+        } else {
+            parsed = try parseTextRules(data)
         }
-        let parsed = try parseTextRules(data)
-        guard parsed.domainCount > 0 || !parsed.ipv4CIDRs.isEmpty else {
+        guard parsed.totalCount > 0 else {
             throw WARPError.message("订阅不包含可识别的分流规则，保留旧版。")
         }
         return parsed
@@ -93,6 +95,7 @@ enum SplitRuleFetcher {
         guard data.count <= SplitRuleIndex.maxBytes else { throw WARPError.message("规则订阅超过编译字节预算。") }
         let text = String(decoding: data, as: UTF8.self)
         var cidrs: [IPv4CIDR] = []
+        var cidrs6: [SplitIPv6CIDR] = []
         var exact = Set<String>()
         var suffix = Set<String>()
         var keyword = Set<String>()
@@ -108,9 +111,9 @@ enum SplitRuleFetcher {
             if lines > 600_000 || rawLine.utf8.count > 16_384 { stop = true; overflow = true; return }
             sourceBytes += rawLine.utf8.count
             if sourceBytes > SplitRuleIndex.maxBytes { stop = true; overflow = true; return }
-            let before = cidrs.count + exact.count + suffix.count + keyword.count
-            Self.parseLine(rawLine, cidrs: &cidrs, exact: &exact, suffix: &suffix, keyword: &keyword, whitelist: &whitelist)
-            let after = cidrs.count + exact.count + suffix.count + keyword.count
+            let before = cidrs.count + cidrs6.count + exact.count + suffix.count + keyword.count
+            Self.parseLine(rawLine, cidrs: &cidrs, cidrs6: &cidrs6, exact: &exact, suffix: &suffix, keyword: &keyword, whitelist: &whitelist)
+            let after = cidrs.count + cidrs6.count + exact.count + suffix.count + keyword.count
             sourceRecords += after - before
             if sourceRecords > SplitRuleIndex.maxRules || keyword.count > SplitRuleIndex.maxKeywords || sourceBytes > SplitRuleIndex.maxBytes {
                 stop = true; overflow = true
@@ -121,10 +124,10 @@ enum SplitRuleFetcher {
             exact.subtract(whitelist)
             suffix.subtract(whitelist)
         }
-        return ParsedRuleSet(ipv4CIDRs: cidrs, exactDomains: Array(exact), domainSuffixes: Array(suffix), domainKeywords: Array(keyword))
+        return ParsedRuleSet(ipv4CIDRs: cidrs, ipv6CIDRs: cidrs6, exactDomains: Array(exact), domainSuffixes: Array(suffix), domainKeywords: Array(keyword))
     }
 
-    private static func parseLine(_ rawLine: String, cidrs: inout [IPv4CIDR], exact: inout Set<String>, suffix: inout Set<String>, keyword: inout Set<String>, whitelist: inout Set<String>) {
+    private static func parseLine(_ rawLine: String, cidrs: inout [IPv4CIDR], cidrs6: inout [SplitIPv6CIDR], exact: inout Set<String>, suffix: inout Set<String>, keyword: inout Set<String>, whitelist: inout Set<String>) {
         var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.isEmpty || line.hasPrefix("#") || line.hasPrefix(";") || line.hasPrefix("//") || line.hasPrefix("!") || line.hasPrefix("[") {
             return
@@ -163,6 +166,8 @@ enum SplitRuleFetcher {
             switch kind {
             case "IP-CIDR", "IP-CIDR4":
                 if let cidr = IPv4CIDR(cidrString: value) { cidrs.append(cidr) }
+            case "IP-CIDR6", "IP6-CIDR":
+                if let cidr6 = SplitIPv6CIDR(cidrString: value) { cidrs6.append(cidr6) }
             case "HOST", "DOMAIN":
                 let clean = normalizeDomain(value)
                 if !clean.isEmpty { exact.insert(clean) }
@@ -171,7 +176,7 @@ enum SplitRuleFetcher {
                 if !clean.isEmpty { suffix.insert(clean) }
             case "HOST-KEYWORD", "DOMAIN-KEYWORD":
                 let clean = value.lowercased()
-                if !clean.isEmpty { keyword.insert(clean) }
+                if !clean.isEmpty, clean.utf8.count <= 253 { keyword.insert(clean) }
             default:
                 return
             }
@@ -188,6 +193,8 @@ enum SplitRuleFetcher {
             // Bare CIDR (e.g., CN-ip-cidr.txt) or +.domain.com or bare domain (DOMAIN-SET)
             if let cidr = IPv4CIDR(cidrString: line) {
                 cidrs.append(cidr)
+            } else if line.contains(":"), let cidr6 = SplitIPv6CIDR(cidrString: line) {
+                cidrs6.append(cidr6)
             } else if line.hasPrefix("+.") || line.hasPrefix(".") || line.hasPrefix("*.") {
                 let clean = normalizeDomain(line.trimmingCharacters(in: CharacterSet(charactersIn: "+.*")))
                 if !clean.isEmpty { suffix.insert(clean) }
@@ -210,7 +217,7 @@ enum SplitRuleFetcher {
 
     private static func normalizeDomain(_ raw: String) -> String {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
-        guard s.count >= 3, s.count <= 253, s.contains("."), !s.contains(" "), !s.contains("/"), !s.contains(":") else { return "" }
+        guard s.count >= 3, s.utf8.count <= 253, s.contains("."), !s.contains(" "), !s.contains("/"), !s.contains(":") else { return "" }
         // Exclude bare IPv4 strings from being treated as domains
         if s.allSatisfy({ $0.isNumber || $0 == "." }) { return "" }
         return s
@@ -339,14 +346,14 @@ enum SplitRuleFetcher {
 
     private static func extractISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, relativeOffset: Int, depth: Int, budget: inout Int) -> String? {
         guard depth < 6, relativeOffset >= 0, budget > 0 else { return nil }
-        let pos = dataSectionStart + relativeOffset
-        guard pos < bytes.count else { return nil }
+        let (pos, overflow) = dataSectionStart.addingReportingOverflow(relativeOffset)
+        guard !overflow, pos >= 0, pos < bytes.count else { return nil }
         let (iso, _) = scanForISOCode(bytes: bytes, dataSectionStart: dataSectionStart, pos: pos, depth: depth, budget: &budget)
         return iso
     }
 
     private static func scanForISOCode(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int, budget: inout Int) -> (String?, Int) {
-        guard depth < 6, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
+        guard depth < 6, pos >= 0, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
         budget -= 1
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
@@ -425,12 +432,13 @@ enum SplitRuleFetcher {
         case 14: // Boolean (size encodes value, 0 payload bytes)
             return (nil, cursor)
         default:
-            return (nil, min(bytes.count, cursor + size))
+            let safeNext = (size >= 0 && size <= bytes.count - cursor) ? (cursor + size) : bytes.count
+            return (nil, safeNext)
         }
     }
 
     private static func readStringValue(bytes: UnsafeBufferPointer<UInt8>, dataSectionStart: Int, pos: Int, depth: Int, budget: inout Int) -> (String?, Int) {
-        guard depth < 6, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
+        guard depth < 6, pos >= 0, pos < bytes.count, budget > 0 else { return (nil, bytes.count) }
         budget -= 1
         let ctrl = bytes[pos]
         var typeNum = Int(ctrl >> 5)
@@ -453,7 +461,9 @@ enum SplitRuleFetcher {
                 guard cursor + 3 < bytes.count else { return (nil, bytes.count) }
                 targetRel = (Int(bytes[cursor]) << 24) | (Int(bytes[cursor + 1]) << 16) | (Int(bytes[cursor + 2]) << 8) | Int(bytes[cursor + 3]); cursor += 4
             }
-            let targetPos = dataSectionStart + targetRel
+            guard targetRel >= 0 else { return (nil, cursor) }
+            let (targetPos, overflow) = dataSectionStart.addingReportingOverflow(targetRel)
+            guard !overflow, targetPos >= 0, targetPos < bytes.count else { return (nil, cursor) }
             let (s, _) = readStringValue(bytes: bytes, dataSectionStart: dataSectionStart, pos: targetPos, depth: depth + 1, budget: &budget)
             return (s, cursor)
         }
@@ -472,12 +482,13 @@ enum SplitRuleFetcher {
             guard cursor + 2 < bytes.count else { return (nil, bytes.count) }
             size = 65_821 + ((Int(bytes[cursor]) << 16) | (Int(bytes[cursor + 1]) << 8) | Int(bytes[cursor + 2])); cursor += 3
         }
-        if typeNum == 2, cursor + size <= bytes.count {
+        if typeNum == 2, size >= 0, size <= bytes.count - cursor {
             let str = String(decoding: bytes[cursor..<(cursor + size)], as: UTF8.self)
             return (str, cursor + size)
         }
         if typeNum == 14 { return (nil, cursor) }
-        return (nil, min(bytes.count, cursor + size))
+        let safeNext = (size >= 0 && size <= bytes.count - cursor) ? (cursor + size) : bytes.count
+        return (nil, safeNext)
     }
 
     private static func readRecord(bytes: UnsafeBufferPointer<UInt8>, node: Int, bit: Int, recordSize: Int, nodeByteSize: Int, dataSectionStart: Int) -> Int? {
@@ -589,6 +600,7 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
         settled = true
         let session = self.session
         self.session = nil
+        self.buffer = Data()
         lock.unlock()
         session?.invalidateAndCancel()
         completion(result)
@@ -610,7 +622,7 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        let overflowing = settled || buffer.count + data.count > limit
+        let overflowing = settled || data.count > limit - buffer.count
         if !overflowing { buffer.append(data) }
         lock.unlock()
         if overflowing { settle(.failure(tooLarge)) }

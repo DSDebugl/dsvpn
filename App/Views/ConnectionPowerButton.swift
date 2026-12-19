@@ -38,7 +38,7 @@ struct ConnectionPowerButton: View {
                 .frame(width: diameter * 1.28, height: diameter * 1.28)
                 .scaleEffect(isConnecting && pulse && !reduceMotion ? 1.07 : 1.0)
                 .animation(
-                    isConnecting && !reduceMotion
+                    isConnecting && pulse && !reduceMotion
                         ? .easeInOut(duration: 1.1).repeatForever(autoreverses: true)
                         : .easeOut(duration: 0.25),
                     value: pulse
@@ -109,7 +109,7 @@ struct ConnectionPowerButton: View {
         .frame(width: diameter * 1.14, height: diameter * 1.14)
         .onAppear {
             ringWarmth = Self.targetWarmth(for: status)
-            pulse = isConnecting
+            pulse = isConnecting && scenePhase == .active
         }
         .onChange(of: status) { _, newStatus in
             withAnimation(.easeInOut(duration: 0.35)) {
@@ -124,7 +124,7 @@ struct ConnectionPowerButton: View {
 
     private var iconColor: Color {
         if ringWarmth > 0.5 {
-            return isDark ? DSTheme.emerald : DSTheme.emerald
+            return DSTheme.emerald
         }
         return DSTheme.sapphire
     }

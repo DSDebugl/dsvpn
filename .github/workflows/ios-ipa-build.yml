@@ -1,8 +1,6 @@
 name: Build DSVPN Unsigned IPA
 
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 jobs:
@@ -26,18 +24,45 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             RustL3/target
-          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/src/*.rs') }}
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/Cargo.lock', 'RustL3/src/**/*.rs') }}
           restore-keys: |
             rust-l3-${{ runner.os }}-
 
-      - name: Run Rust Core Unit Tests
+      - name: Verify v6 Stability & Versioning Guardrails
+        id: v6_guardrails
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          {
+            set -e
+            MV=$(grep -E '^[[:space:]]*MARKETING_VERSION:' project.yml | head -n1 | awk '{print $2}')
+            BV=$(grep -E '^[[:space:]]*CURRENT_PROJECT_VERSION:' project.yml | head -n1 | awk '{print $2}')
+            echo "Checking MARKETING_VERSION=$MV CURRENT_PROJECT_VERSION=$BV"
+            if echo "$MV$BV" | grep -q '4'; then
+              echo "error: version or build number must not contain digit 4 ($MV / $BV)" >&2
+              exit 1
+            fi
+            if grep -rn "lookup_host" RustL3/src/ | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' | grep -q .; then
+              echo "error: forbidden tokio::net::lookup_host detected in RustL3/src/" >&2
+              exit 1
+            fi
+            if grep -n "unbounded_channel" RustL3/src/v4_engine.rs | grep -vE '^[0-9]+:[[:space:]]*//' | grep -q .; then
+              echo "error: forbidden unbounded_channel detected in RustL3/src/v4_engine.rs" >&2
+              exit 1
+            fi
+            echo "v6 guardrails passed."
+          } 2>&1 | tee build/logs/v6-guardrails.log
+
+      - name: Run Rust Core Unit Tests (--locked)
         id: rust_tests
         continue-on-error: true
         shell: bash
         run: |
           set -o pipefail
           mkdir -p build/logs
-          cargo test --manifest-path RustL3/Cargo.toml --no-fail-fast -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
+          cargo test --locked --manifest-path RustL3/Cargo.toml --no-fail-fast -- --nocapture 2>&1 | tee build/logs/rust-l3-test.log
 
       - name: Build Native Rust L3/L4 Core (Device & Simulator)
         id: rust_build
@@ -128,6 +153,7 @@ jobs:
       - name: Package Unsigned IPA
         id: package_ipa
         if: >-
+          steps.v6_guardrails.outcome == 'success' &&
           steps.rust_tests.outcome == 'success' &&
           steps.rust_build.outcome == 'success' &&
           steps.bootstrap.outcome == 'success' &&
@@ -144,12 +170,17 @@ jobs:
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           (cd build && zip -qry "$IPA_NAME" Payload)
+          if [ -f "RustL3/Cargo.lock" ]; then
+            cp -f "RustL3/Cargo.lock" build/Cargo.lock
+            ls -lh build/Cargo.lock
+          fi
           ls -lh "build/$IPA_NAME"
           echo "ipa_name=$IPA_NAME" >> "$GITHUB_OUTPUT"
           echo "artifact_name=DSVPN-v${APP_VERSION}-b${APP_BUILD}-unsigned-ipa" >> "$GITHUB_OUTPUT"
 
       - name: Upload Unsigned IPA Artifact
         if: >-
+          steps.v6_guardrails.outcome == 'success' &&
           steps.rust_tests.outcome == 'success' &&
           steps.rust_build.outcome == 'success' &&
           steps.bootstrap.outcome == 'success' &&
@@ -158,12 +189,15 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package_ipa.outputs.artifact_name }}
-          path: build/${{ steps.package_ipa.outputs.ipa_name }}
+          path: |
+            build/${{ steps.package_ipa.outputs.ipa_name }}
+            build/Cargo.lock
           if-no-files-found: error
 
       - name: Collect Build Error Summary
         if: >-
           always() && (
+            steps.v6_guardrails.outcome != 'success' ||
             steps.rust_tests.outcome != 'success' ||
             steps.rust_build.outcome != 'success' ||
             steps.bootstrap.outcome != 'success' ||
@@ -178,6 +212,7 @@ jobs:
             echo "Commit: ${{ github.sha }}"
             echo "Ref: ${{ github.ref }}"
             echo "Timestamp: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            echo "v6 Guardrails Outcome: ${{ steps.v6_guardrails.outcome }}"
             echo "Rust Tests Outcome: ${{ steps.rust_tests.outcome }}"
             echo "Rust Build Outcome: ${{ steps.rust_build.outcome }}"
             echo "Bootstrap Outcome: ${{ steps.bootstrap.outcome }}"
@@ -185,6 +220,7 @@ jobs:
             echo "Release Build Outcome: ${{ steps.release_build.outcome }}"
             echo ""
             for lf in \
+              build/logs/v6-guardrails.log \
               build/logs/rust-l3-test.log \
               build/logs/rust-l3-device.log \
               build/logs/rust-l3-sim.log \
@@ -210,7 +246,8 @@ jobs:
             echo ""
             echo "| Stage | Outcome |"
             echo "| :--- | :--- |"
-            echo "| Rust Tests | \`${{ steps.rust_tests.outcome }}\` |"
+            echo "| v6 Guardrails | \`${{ steps.v6_guardrails.outcome }}\` |"
+            echo "| Rust Tests (--locked) | \`${{ steps.rust_tests.outcome }}\` |"
             echo "| Rust Build | \`${{ steps.rust_build.outcome }}\` |"
             echo "| XcodeGen Bootstrap | \`${{ steps.bootstrap.outcome }}\` |"
             echo "| iOS Simulator Unit Tests | \`${{ steps.unit_tests.outcome }}\` |"
@@ -224,6 +261,7 @@ jobs:
       - name: Upload Build Error Logs Artifact
         if: >-
           always() && (
+            steps.v6_guardrails.outcome != 'success' ||
             steps.rust_tests.outcome != 'success' ||
             steps.rust_build.outcome != 'success' ||
             steps.bootstrap.outcome != 'success' ||
@@ -240,6 +278,7 @@ jobs:
       - name: Fail Job If Any Stage Failed
         if: >-
           always() && (
+            steps.v6_guardrails.outcome != 'success' ||
             steps.rust_tests.outcome != 'success' ||
             steps.rust_build.outcome != 'success' ||
             steps.bootstrap.outcome != 'success' ||
@@ -247,5 +286,5 @@ jobs:
             steps.release_build.outcome != 'success'
           )
         run: |
-          echo "Build failed — Rust tests: ${{ steps.rust_tests.outcome }}, Rust build: ${{ steps.rust_build.outcome }}, Bootstrap: ${{ steps.bootstrap.outcome }}, Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
+          echo "Build failed — v6 guardrails: ${{ steps.v6_guardrails.outcome }}, Rust tests: ${{ steps.rust_tests.outcome }}, Rust build: ${{ steps.rust_build.outcome }}, Bootstrap: ${{ steps.bootstrap.outcome }}, Unit tests: ${{ steps.unit_tests.outcome }}, Release build: ${{ steps.release_build.outcome }}" >&2
           exit 1

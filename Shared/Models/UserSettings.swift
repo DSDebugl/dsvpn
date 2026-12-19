@@ -1,7 +1,5 @@
 import CryptoKit
 import Foundation
-import Security
-import Network
 
 struct UserSettings: Codable, Equatable, Sendable {
     enum AccountMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -33,25 +31,11 @@ struct UserSettings: Codable, Equatable, Sendable {
             case .strict: return "强力"
             }
         }
-        var badgeLabel: String {
-            switch self {
-            case .off: return "已关闭"
-            case .standard: return "标准保护"
-            case .strict: return "强力保护"
-            }
-        }
         var homeShortCaption: String {
             switch self {
             case .off: return "普通连接 · 追求极致兼容"
             case .standard: return "日常推荐 · 安全流畅兼顾"
             case .strict: return "高度防护 · 严密保护隐私"
-            }
-        }
-        var summaryText: String {
-            switch self {
-            case .off: return "仅使用普通网络解析，适合公司或校园内网排查故障时临时使用"
-            case .standard: return "全程加密网址解析，隐藏访问记录，不影响网速和局域网"
-            case .strict: return "全局模式下断线锁网防偷跑；分流直连下强制加密代理 DNS，兼顾国内直连速度"
             }
         }
         init(from decoder: Decoder) throws {
@@ -60,18 +44,19 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
     enum ProtocolPreference: String, Codable, CaseIterable, Identifiable, Sendable {
-        case auto, awg, wg
+        case auto, awg, wg, glados
         var id: String { rawValue }
         var label: String {
             switch self {
             case .auto: return "自动推荐"
             case .awg: return "AmneziaWG"
             case .wg: return "WireGuard"
+            case .glados: return "AnyTLS"
             }
         }
         var concreteProtocol: WARPProtocol? {
             switch self {
-            case .auto: return nil
+            case .auto, .glados: return nil
             case .awg: return .awg
             case .wg: return .wg
             }
@@ -81,6 +66,37 @@ struct UserSettings: Codable, Equatable, Sendable {
             self = Self(rawValue: raw) ?? .auto
         }
     }
+    struct NotificationSettings: Codable, Equatable, Sendable {
+        var isEnabled: Bool = false
+        var periodicReportEnabled: Bool = true
+        var periodicIntervalMinutes: Int = 30
+        var trafficMilestoneEnabled: Bool = true
+        var trafficMilestoneMB: Int = 500
+        var replacePreviousReport: Bool = true
+        var importantAlertsEnabled: Bool = true
+        var quietHoursEnabled: Bool = false
+        var quietStartHour: Int = 23
+        var quietEndHour: Int = 7
+        var soundEnabled: Bool = true
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+            periodicReportEnabled = try c.decodeIfPresent(Bool.self, forKey: .periodicReportEnabled) ?? true
+            periodicIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .periodicIntervalMinutes) ?? 30
+            trafficMilestoneEnabled = try c.decodeIfPresent(Bool.self, forKey: .trafficMilestoneEnabled) ?? true
+            trafficMilestoneMB = try c.decodeIfPresent(Int.self, forKey: .trafficMilestoneMB) ?? 500
+            replacePreviousReport = try c.decodeIfPresent(Bool.self, forKey: .replacePreviousReport) ?? true
+            importantAlertsEnabled = try c.decodeIfPresent(Bool.self, forKey: .importantAlertsEnabled) ?? true
+            quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? false
+            quietStartHour = try c.decodeIfPresent(Int.self, forKey: .quietStartHour) ?? 23
+            quietEndHour = try c.decodeIfPresent(Int.self, forKey: .quietEndHour) ?? 7
+            soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        }
+    }
+
     enum TrafficDisplayPeriod: String, Codable, CaseIterable, Identifiable, Sendable {
         case today, week7, month, total
         var id: String { rawValue }
@@ -130,8 +146,6 @@ struct UserSettings: Codable, Equatable, Sendable {
     static let secondsPerDay: TimeInterval = 86_400
     static let defaultProxyDoHURL = "https://dns.quad9.net/dns-query"
     static let defaultProxyDoHBootstrapIPs = ["9.9.9.9", "149.112.112.112"]
-    static let defaultProxyDoHBootstrapIPv6 = ["2620:fe::fe", "9.9.9.9"]
-    static let defaultDirectDoHURL = "https://223.5.5.5/dns-query"
 
     var protocolPreference: ProtocolPreference = .auto
     var tunnelProtocol: WARPProtocol = .awg
@@ -167,6 +181,41 @@ struct UserSettings: Codable, Equatable, Sendable {
     var trafficDisplayPeriod: TrafficDisplayPeriod = .month
     var trafficBillingDay = 1
     var trafficSplitNetworkType = true
+    var notificationSettings = NotificationSettings()
+    enum AnyTLSQUICPolicy: String, Codable, CaseIterable, Identifiable, Equatable, Sendable {
+        case fastFallbackTCP = "fast_fallback_tcp"
+        case udpOverTCP = "udp_over_tcp"
+        case drop = "drop"
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .fastFallbackTCP: return "智能推荐"
+            case .udpOverTCP: return "完整 UDP"
+            case .drop: return "仅 TCP"
+            }
+        }
+
+        var detailDescription: String {
+            switch self {
+            case .fastFallbackTCP:
+                return "默认推荐：自动让油管、Safari 改走更稳的常规通道，减少视频卡顿断流，同时保留语音和游戏转发。"
+            case .udpOverTCP:
+                return "全部 UDP 流量（含视频加速、语音通话、联机游戏）都经由节点转发；若节点不支持会自动降级兼容。"
+            case .drop:
+                return "关闭所有 UDP 转发，只保留普通网页与常规视频连接，适合极弱网环境或不支持 UDP 的节点。"
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .fastFallbackTCP
+        }
+    }
+
+    var selectedGLaDOSNodeID: String? = nil
+    var anytlsQUICPolicy: AnyTLSQUICPolicy = .fastFallbackTCP
 
     /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
     var dnsLeakProtection: Bool {
@@ -186,6 +235,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         case autoConnectAfterOptimization, routing
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
         case customDNSEntries, selectedDNSID
+        case notificationSettings
+        case selectedGLaDOSNodeID
+        case anytlsQUICPolicy
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -216,18 +268,27 @@ struct UserSettings: Codable, Equatable, Sendable {
             } else {
                 let parts = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init).filter { !$0.isEmpty }
                 let firstHost = parts.first.flatMap { URLComponents(string: $0)?.host }.flatMap { $0.isEmpty ? nil : $0 }
-                let migrated = CustomDNSEntry(name: firstHost ?? parts.first ?? "自定义解析", addresses: parts.isEmpty ? [trimmed] : parts)
+                let digest = Array(SHA256.hash(data: Data(trimmed.utf8)))
+                let deterministicID = UUID(uuid: (
+                    digest[0], digest[1], digest[2], digest[3],
+                    digest[4], digest[5], (digest[6] & 0x0F) | 0x50, digest[7],
+                    (digest[8] & 0x3F) | 0x80, digest[9], digest[10], digest[11],
+                    digest[12], digest[13], digest[14], digest[15]
+                ))
+                let migrated = CustomDNSEntry(id: deterministicID, name: firstHost ?? parts.first ?? "自定义解析", addresses: parts.isEmpty ? [trimmed] : parts)
                 customDNSEntries.append(migrated)
                 selectedDNSID = migrated.id.uuidString
             }
         }
+        accountMode = try c.decodeIfPresent(AccountMode.self, forKey: .accountMode) ?? accountMode
+        doNotSetDNS = try c.decodeIfPresent(Bool.self, forKey: .doNotSetDNS) ?? doNotSetDNS
         if let decodedPrivacy = try c.decodeIfPresent(PrivacyProtectionMode.self, forKey: .privacyMode) {
             privacyMode = decodedPrivacy
         } else if let legacyLeak = try legacy.decodeIfPresent(Bool.self, forKey: .dnsLeakProtection) {
             privacyMode = legacyLeak ? .standard : .off
+        } else if doNotSetDNS {
+            privacyMode = .off
         }
-        accountMode = try c.decodeIfPresent(AccountMode.self, forKey: .accountMode) ?? accountMode
-        doNotSetDNS = try c.decodeIfPresent(Bool.self, forKey: .doNotSetDNS) ?? doNotSetDNS
         strength = try c.decodeIfPresent(Strength.self, forKey: .strength) ?? strength
         autoConnectAfterOptimization = try c.decodeIfPresent(Bool.self, forKey: .autoConnectAfterOptimization) ?? autoConnectAfterOptimization
         let legacyHours = try legacy.decodeIfPresent(Int.self, forKey: .cacheHours)
@@ -238,6 +299,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         trafficDisplayPeriod = try c.decodeIfPresent(TrafficDisplayPeriod.self, forKey: .trafficDisplayPeriod) ?? trafficDisplayPeriod
         trafficBillingDay = try c.decodeIfPresent(Int.self, forKey: .trafficBillingDay) ?? trafficBillingDay
         trafficSplitNetworkType = try c.decodeIfPresent(Bool.self, forKey: .trafficSplitNetworkType) ?? trafficSplitNetworkType
+        notificationSettings = try c.decodeIfPresent(NotificationSettings.self, forKey: .notificationSettings) ?? notificationSettings
+        selectedGLaDOSNodeID = try c.decodeIfPresent(String.self, forKey: .selectedGLaDOSNodeID)
+        anytlsQUICPolicy = try c.decodeIfPresent(AnyTLSQUICPolicy.self, forKey: .anytlsQUICPolicy) ?? .fastFallbackTCP
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {
@@ -246,12 +310,11 @@ struct UserSettings: Codable, Equatable, Sendable {
         default: return defaultCacheDays
         }
     }
-    var effectiveMTU: Int { mtu == 0 ? 1280 : mtu }
-    /// Safe path MTU: defaults to 1280 when set to auto (0) across Wi-Fi and cellular
-    /// to match Cloudflare WARP's safe inner MTU and prevent IPv4 PPPoE/carrier PMTU blackholes.
+    var effectiveMTU: Int { mtu == 0 ? 1380 : mtu }
+    /// Path-aware auto MTU: 1380 on Wi-Fi for higher throughput, 1280 on cellular to avoid carrier PMTU blackholes.
     func effectiveMTU(for family: IPAddressFamily, isWiFi: Bool) -> Int {
         guard mtu == 0 else { return mtu }
-        return 1280
+        return isWiFi ? 1380 : 1280
     }
     var protocolKey: String { tunnelProtocol.rawValue }
     var connectionSettings: Self { self }
@@ -357,27 +420,96 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
 
-    /// All IPv4 literal addresses extracted from `customDNS`.
-    func customIPv4DNSServers() -> [String] {
-        customDNSIPs().filter { IPAddressFamily.ipv4.contains($0) }
+    /// Resolves bootstrap IP addresses for custom DoH/DoT hostnames when no literal IP is supplied,
+    /// avoiding mismatched fallback IPs (e.g., Quad9 9.9.9.9 paired with dns.google SNI).
+    func resolvedCustomDNSBootstrapIPs(resolver: ((String) -> [String])? = nil) -> [String] {
+        let encryptedHost = (preferredProxyDoHURL()?.host ?? preferredProxyDoTServerName())?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        if let host = encryptedHost, !host.isEmpty {
+            if IPAddressFamily.ipv4.contains(host) || IPAddressFamily.ipv6.contains(host) {
+                return [host]
+            }
+        } else {
+            let explicit = customDNSIPs()
+            if !explicit.isEmpty {
+                if addressFamily == .ipv4 {
+                    let v4 = explicit.filter { IPAddressFamily.ipv4.contains($0) }
+                    return v4.isEmpty ? explicit : v4
+                }
+                return explicit
+            }
+            return []
+        }
+        guard let host = encryptedHost, !host.isEmpty else { return [] }
+        let knownV4: [String: [String]] = [
+            "dns.quad9.net": Self.defaultProxyDoHBootstrapIPs,
+            "dns9.quad9.net": ["9.9.9.9", "149.112.112.9"],
+            "dns10.quad9.net": ["9.9.9.10", "149.112.112.10"],
+            "dns11.quad9.net": ["9.9.9.11", "149.112.112.11"],
+            "dns.adguard-dns.com": ["94.140.14.14", "94.140.15.15"],
+            "dns.adguard.com": ["94.140.14.14", "94.140.15.15"],
+            "d.adguard-dns.com": ["94.140.14.49", "94.140.14.59"],
+            "unfiltered.adguard-dns.com": ["94.140.14.140", "94.140.14.141"],
+            "family.adguard-dns.com": ["94.140.14.15", "94.140.15.16"],
+            "dns.nextdns.io": ["45.90.28.0", "45.90.30.0"],
+            "freedns.controld.com": ["76.76.2.0", "76.76.10.0"],
+            "dns.mullvad.net": ["194.242.2.2"],
+            "dns.google": ["8.8.8.8", "8.8.4.4"],
+            "dns.google.com": ["8.8.8.8", "8.8.4.4"],
+            "8888.google": ["8.8.8.8", "8.8.4.4"],
+            "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
+            "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+            "mozilla.cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
+            "security.cloudflare-dns.com": ["1.1.1.2", "1.0.0.2"],
+            "family.cloudflare-dns.com": ["1.1.1.3", "1.0.0.3"],
+            "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
+            "doh.pub": ["1.12.12.12", "120.53.53.53"],
+            "dot.pub": ["1.12.12.12", "120.53.53.53"],
+            "doh.360.cn": ["101.226.4.6", "218.30.118.6"],
+            "dot.360.cn": ["101.226.4.6", "218.30.118.6"]
+        ]
+        if let mapped = knownV4[host], !mapped.isEmpty {
+            return mapped
+        }
+        if let resolved = resolver?(host), !resolved.isEmpty {
+            if addressFamily == .ipv4 {
+                let v4 = resolved.filter { IPAddressFamily.ipv4.contains($0) }
+                if !v4.isEmpty { return v4 }
+            }
+            return resolved
+        }
+        return []
+    }
+
+    /// Returns a custom DoH/DoT hostname that requires async DNS bootstrap resolution (not a literal IP and not in built-in presets).
+    var unresolvedCustomDNSHostname: String? {
+        guard !doNotSetDNS else { return nil }
+        guard let host = (preferredProxyDoHURL()?.host ?? preferredProxyDoTServerName())?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased(),
+            !host.isEmpty,
+            !IPAddressFamily.ipv4.contains(host),
+            !IPAddressFamily.ipv6.contains(host) else { return nil }
+        if !resolvedCustomDNSBootstrapIPs(resolver: nil).isEmpty { return nil }
+        return host
     }
 
     var measurementFingerprint: String {
-        let components = ["warp-trace-v5", connectionSettings.addressFamily.rawValue, String(effectiveMTU), doNotSetDNS ? "system-dns" : ((try? dnsServers().joined(separator: ",")) ?? customDNS),
-            String(doNotSetDNS), strength.rawValue, String(probeTimeout)]
+        let components = ["warp-trace-v6", connectionSettings.addressFamily.rawValue, String(effectiveMTU),
+            strength.rawValue, String(probeTimeout)]
         return SHA256.hash(data: Data(components.joined(separator: "|").utf8)).map { String(format: "%02x", $0) }.joined()
     }
-    var supportsLegacyCache: Bool {
-        var defaults = Self(); defaults.addressFamily = addressFamily
-        return measurementFingerprint == defaults.measurementFingerprint
-    }
-    static func load(root: URL? = nil) throws -> Self {
+    static func load(root: URL? = nil, persistResolvedLanguage: Bool = false) throws -> Self {
         let directory = try root ?? WARPConfiguration.container()
         let url = directory.appendingPathComponent("settings.json")
         if FileManager.default.fileExists(atPath: url.path) {
-            let decoded = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+            let rawData = try CrossProcessFileLock.withLock(at: directory.appendingPathComponent(".settings.lock")) {
+                try Data(contentsOf: url)
+            }
+            let decoded = try JSONDecoder().decode(Self.self, from: rawData)
             let validated = try decoded.validated()
-            if decoded.language == .system {
+            if persistResolvedLanguage && decoded.language == .system {
                 try? validated.save(root: root)
             }
             return validated
@@ -388,7 +520,9 @@ struct UserSettings: Codable, Equatable, Sendable {
             value.addressFamily = preferences.addressFamily
         }
         if let raw = AppGroupPreferences.shared.string(forKey: "selectedProtocol"), let kind = WARPProtocol(rawValue: raw) { value.tunnelProtocol = kind }
-        try value.save(root: root)
+        if Bundle.main.bundleURL.pathExtension != "appex" {
+            try value.save(root: root)
+        }
         return value
     }
     func save(root: URL? = nil) throws {
@@ -403,22 +537,21 @@ struct UserSettings: Codable, Equatable, Sendable {
 
     /// Preferred in-tunnel DNS-over-TLS endpoint (IP, SNI host, port) for split-mode encrypted fallback.
     func preferredInTunnelDoTEndpoint() -> (ip: String, sni: String, port: UInt16) {
-        if let custom = (try? dnsServers())?.first, let comp = URLComponents(string: custom), let host = comp.host {
-            let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let servers = (try? dnsServers()) ?? []
+        if let entry = servers.first(where: { $0.lowercased().hasPrefix("tls://") })
+            ?? servers.first(where: { $0.lowercased().hasPrefix("https://") }),
+           let comp = URLComponents(string: entry),
+           let host = comp.host {
+            let cleanHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
             let scheme = (comp.scheme ?? "").lowercased()
-            if scheme == "tls" {
-                let port = UInt16(comp.port ?? 853)
-                if IPAddressFamily.ipv4.contains(cleanHost) {
-                    return (cleanHost, cleanHost, port)
-                }
-                if cleanHost.contains("quad9") { return ("9.9.9.9", cleanHost, port) }
-                if cleanHost.contains("cloudflare") || cleanHost == "one.one.one.one" { return ("1.1.1.1", cleanHost, port) }
-                if cleanHost.contains("google") { return ("8.8.8.8", cleanHost, port) }
-                if cleanHost.contains("adguard") { return ("94.140.14.14", cleanHost, port) }
-            } else if scheme == "https" {
-                if cleanHost.contains("cloudflare") { return ("1.1.1.1", "cloudflare-dns.com", 853) }
-                if cleanHost.contains("google") { return ("8.8.8.8", "dns.google", 853) }
-                if cleanHost.contains("adguard") { return ("94.140.14.14", "dns.adguard-dns.com", 853) }
+            let port: UInt16 = scheme == "tls" ? UInt16(clamping: comp.port ?? 853) : 853
+            if IPAddressFamily.ipv4.contains(cleanHost) {
+                return (cleanHost, cleanHost, port)
+            }
+            var single = self
+            single.customDNS = entry
+            if let ip = single.resolvedCustomDNSBootstrapIPs(resolver: nil).first(where: { IPAddressFamily.ipv4.contains($0) }) {
+                return (ip, cleanHost, port)
             }
         }
         return ("9.9.9.9", "dns.quad9.net", 853)

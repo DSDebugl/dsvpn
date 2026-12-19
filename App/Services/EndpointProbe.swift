@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Coordinates foreground WARP endpoint screening & exit-location verification using the pure-Rust
@@ -7,7 +8,7 @@ actor AppProbeCore {
     private var busy = false
 
     func use<T>(_ work: () async throws -> T) async throws -> T {
-        while busy { try await Task.sleep(nanoseconds: 150_000_000) }
+        while busy { try await Task.sleep(for: .milliseconds(150)) }
         try Task.checkCancellation()
         busy = true
         defer { busy = false }
@@ -36,13 +37,16 @@ enum EndpointProbe {
         let maxWorkers = min(8, max(4, tier.workers))
         Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) workers=\(maxWorkers) engine=rust-pure", process: "probe")
         var waves = 0
-        var didResetCursorForSupplement = false
+        var didResetCursorForSupplement = state.didResetCursorForSupplement ?? false
+        var consecutiveSocketUnavailable = 0
+        var throttledWaveMode = false
         let minimumDesiredNodes = min(3, targetCount)
         while state.completed.count < targetCount {
             try Task.checkCancellation()
             var remaining = state.candidates.dropFirst(state.cursor)
             if state.pending.isEmpty && remaining.isEmpty {
                 if !didResetCursorForSupplement,
+                   consecutiveSocketUnavailable == 0,
                    state.completed.count < minimumDesiredNodes,
                    !state.candidates.isEmpty,
                    now + 6 < deadline {
@@ -58,26 +62,65 @@ enum EndpointProbe {
             do {
                 guard now < deadline else { throw BudgetReached() }
                 if state.pending.isEmpty || (waves == 1 && state.pending.count < targetCount && !remaining.isEmpty) {
-                    let udpBatchSize = min(64, remaining.count)
-                    let nodes = Array(remaining.prefix(udpBatchSize))
+                    let udpBatchSize = min(throttledWaveMode ? 16 : 64, remaining.count)
+                    let rawBatch = Array(remaining.prefix(udpBatchSize))
+                    var excludedIDs = Set(state.completed.map(\.endpoint.id))
+                    excludedIDs.formUnion(state.pending.map(\.id))
+                    let nodes = rawBatch.filter { !excludedIDs.contains($0.id) }
+                    if nodes.isEmpty {
+                        try await journal.advance(waveSize: rawBatch.count, passed: [])
+                        state = await journal.snapshot()
+                        continue
+                    }
                     let fraction = Double(state.cursor) / Double(state.candidates.count)
                     await progress(.progress(.init(stage: .screening,
                         fraction: 0.38 + 0.32 * fraction,
                         title: "极速 UDP 握手初筛", detail: "Rust 引擎并发筛选 \(nodes.count) 个候选节点",
                         substep: state.cursor + nodes.count, substepTotal: state.candidates.count, substepLabel: "候选节点")))
                     let waveStart = now
-                    let udpMatches = try await FastHandshakeScreener.screen(
-                        endpoints: nodes,
-                        account: account,
-                        timeout: min(1.8, max(0.9, deadline - now)),
-                        maxWinners: max(targetCount * 2, 12),
-                        bindInterface: bindInterface
-                    )
+                    let udpMatches: [FastHandshakeScreener.Match]
+                    do {
+                        udpMatches = try await FastHandshakeScreener.screen(
+                            endpoints: nodes,
+                            account: account,
+                            timeout: min(throttledWaveMode ? 2.2 : 1.8, max(0.9, deadline - now)),
+                            maxWinners: max(targetCount * 2, 12),
+                            bindInterface: bindInterface,
+                            pacingMicroseconds: throttledWaveMode ? 4000 : 200
+                        )
+                    } catch let err as FastHandshakeScreener.ScreeningUnavailableError {
+                        consecutiveSocketUnavailable += 1
+                        Diagnostics.record("Rust UDP wave unavailable attempt=\(consecutiveSocketUnavailable) error=\(err.localizedDescription)", process: "probe")
+                        if consecutiveSocketUnavailable >= 3 || now + 1.0 >= deadline {
+                            throw err
+                        }
+                        try await Task.sleep(for: .milliseconds(consecutiveSocketUnavailable * 400))
+                        continue
+                    }
                     try Task.checkCancellation()
                     let passed = udpMatches.map(\.endpoint)
                     let ms = Int((now - waveStart) * 1000)
                     Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms", process: "probe")
-                    try await journal.advance(waveSize: nodes.count, passed: passed)
+                    if passed.isEmpty && ms < 25 {
+                        consecutiveSocketUnavailable += 1
+                        if consecutiveSocketUnavailable >= 3 {
+                            throw FastHandshakeScreener.ScreeningUnavailableError(errnoCode: ENETUNREACH)
+                        }
+                        try await Task.sleep(for: .milliseconds(consecutiveSocketUnavailable * 350))
+                        continue
+                    }
+                    consecutiveSocketUnavailable = 0
+                    if passed.isEmpty && ms >= 500 {
+                        // Router/ISP UDP flood rate-limit detected on high-concurrency wave:
+                        // back off to 16-node paced waves and briefly let NAT/route tables settle.
+                        throttledWaveMode = true
+                        if now + 0.5 < deadline {
+                            try await Task.sleep(for: .milliseconds(350))
+                        }
+                    } else if !passed.isEmpty {
+                        throttledWaveMode = false
+                    }
+                    try await journal.advance(waveSize: rawBatch.count, passed: passed)
                     waves += 1
                 } else {
                     // Sliding-window concurrent pool: each slot launches and tears down its own Rust bridge independently,
@@ -92,7 +135,18 @@ enum EndpointProbe {
                             let slotIndex = completedCount + launchedOffset
                             launchedOffset += 1
                             group.addTask {
-                                let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, bindInterface: bindInterface)
+                                let bridge: RustWARPProbeBridge
+                                let port: UInt16
+                                do {
+                                    (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, bindInterface: bindInterface)
+                                } catch is CancellationError {
+                                    throw CancellationError()
+                                } catch {
+                                    try Task.checkCancellation()
+                                    try await journal.finish(nil, endpoint: endpoint, maxCompleted: targetCount)
+                                    Diagnostics.record("trace \(endpoint.id) bridge start failed: \(error.localizedDescription)", process: "probe")
+                                    return false
+                                }
                                 defer { bridge.close() }
                                 let session = NodeQualityProbeSession(port: port)
                                 defer { session.close() }
@@ -102,7 +156,7 @@ enum EndpointProbe {
                                     session: session,
                                     settings: settings,
                                     deadline: deadline,
-                                    count: min(slotIndex, targetCount),
+                                    count: min(slotIndex, max(0, targetCount - 1)),
                                     targetCount: targetCount,
                                     journal: journal,
                                     progress: progress
@@ -146,9 +200,9 @@ enum EndpointProbe {
         let tier = settings.strength
         let observedLocation = LockedBox<ConnectionLocation?>(nil)
         let verifiedResult = try await verify(endpoint: endpoint, tier: tier, configured: Double(settings.probeTimeout), deadline: deadline) { round, timeout in
-            let fraction = (Double(count) + Double(round) / Double(tier.minimumRounds)) / Double(targetCount)
+            let fraction = min(1.0, max(0.0, (Double(count) + Double(round) / Double(tier.minimumRounds)) / Double(max(1, targetCount))))
             await progress(.progress(.init(stage: .retesting,
-                fraction: 0.55 + 0.39 * fraction,
+                fraction: min(0.94, 0.55 + 0.39 * fraction),
                 title: "验证 WARP 出口",
                 detail: "\(endpoint.address) · \(count)/\(targetCount)",
                 substep: round, substepTotal: tier.minimumRounds, substepLabel: "出口验证")))
@@ -190,14 +244,24 @@ enum EndpointProbe {
             try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation?).self) { group in
                 for endpoint in wave {
                     group.addTask {
-                        let (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                        let bridge: RustWARPProbeBridge
+                        let port: UInt16
+                        do {
+                            (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            try Task.checkCancellation()
+                            Diagnostics.record("measure \(endpoint.id) bridge start failed: \(error.localizedDescription)", process: "probe")
+                            return (endpoint, -1, nil)
+                        }
                         defer { bridge.close() }
                         let session = NodeQualityProbeSession(port: port)
                         defer { session.close() }
                         var outcome = try? await session.runWithLocation(timeout: Double(settings.probeTimeout))
                         if outcome == nil {
                             try Task.checkCancellation()
-                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            try? await Task.sleep(for: .milliseconds(150))
                             outcome = try? await session.runWithLocation(timeout: Double(settings.probeTimeout))
                         }
                         try Task.checkCancellation()
@@ -235,7 +299,7 @@ enum EndpointProbe {
 
     static func verify(endpoint: WARPEndpoint, tier: UserSettings.Strength, configured: TimeInterval, deadline: TimeInterval,
                        clock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-                       pause: (TimeInterval) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1e9)) },
+                       pause: (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
                        probe: (Int, TimeInterval) async throws -> Int32) async throws -> ProbeResult? {
         let rounds = tier.minimumRounds
         let cap = min(min(configured, 5.0), Double(tier.budgetSeconds - 2) / Double(rounds + 1))

@@ -58,10 +58,6 @@ final class NodeQualityProbe: @unchecked Sendable {
         }
     }
 
-    func run(timeout: TimeInterval) async throws -> Int32 {
-        try await runWithLocation(timeout: timeout).latencyMS
-    }
-
     func runWithLocation(timeout: TimeInterval) async throws -> TraceOutcome {
         try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { continuation in
@@ -138,7 +134,11 @@ final class NodeQualityProbe: @unchecked Sendable {
               let headers = String(data: response[..<boundary.lowerBound], encoding: .utf8),
               headers.hasPrefix("HTTP/1.0 200 ") || headers.hasPrefix("HTTP/1.1 200 ") else { return nil }
         let rawBody = Data(response[boundary.upperBound...])
-        if headers.lowercased().contains("transfer-encoding:") && headers.lowercased().contains("chunked") {
+        let isChunked = headers.split(separator: "\r\n").contains { line in
+            let lower = line.lowercased()
+            return lower.hasPrefix("transfer-encoding:") && lower.contains("chunked")
+        }
+        if isChunked {
             return decodeChunkedBody(rawBody)?.body
         }
         return rawBody
@@ -167,7 +167,7 @@ final class NodeQualityProbe: @unchecked Sendable {
             let payloadStart = lineEnd.upperBound
             if chunkSize == 0 {
                 // Consume optional trailer headers up to final CRLF.
-                if payloadStart + 2 <= data.endIndex,
+                if data.endIndex - payloadStart >= 2,
                    data[payloadStart] == 0x0D, data[payloadStart + 1] == 0x0A {
                     return (decoded, (payloadStart + 2) - data.startIndex)
                 }
@@ -177,8 +177,9 @@ final class NodeQualityProbe: @unchecked Sendable {
                 }
                 return (decoded, trailerEnd.upperBound - data.startIndex)
             }
+            let remaining = data.endIndex - payloadStart
+            guard remaining >= 2, chunkSize <= remaining - 2 else { return nil }
             let payloadEnd = payloadStart + chunkSize
-            guard payloadEnd + 2 <= data.endIndex else { return nil }
             guard data[payloadEnd] == 0x0D, data[payloadEnd + 1] == 0x0A else { return nil }
             decoded.append(data[payloadStart..<payloadEnd])
             cursor = payloadEnd + 2
@@ -197,7 +198,7 @@ final class NodeQualityProbe: @unchecked Sendable {
     }
 
     private func succeed(location: ConnectionLocation?) {
-        let elapsed = max(1, Int32((ProcessInfo.processInfo.systemUptime - started) * 1000))
+        let elapsed = max(1, Int32(clamping: Int64((ProcessInfo.processInfo.systemUptime - started) * 1000)))
         finish(.success(TraceOutcome(latencyMS: elapsed, location: location)))
     }
 
@@ -278,10 +279,11 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     }
 
     private func runKeepAlive(timeout: TimeInterval) async throws -> NodeQualityProbe.TraceOutcome {
-        try await withTaskCancellationHandler(operation: {
+        let cancelled = LockedBox<Bool>(false)
+        return try await withTaskCancellationHandler(operation: {
             try await withCheckedThrowingContinuation { cont in
                 queue.async { [weak self] in
-                    guard let self, !self.closed else {
+                    guard let self, !self.closed, !cancelled.get() else {
                         cont.resume(throwing: CancellationError())
                         return
                     }
@@ -289,6 +291,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
                 }
             }
         }, onCancel: {
+            cancelled.set(true)
             self.queue.async { [weak self] in
                 self?.teardownLocked(error: CancellationError())
             }
@@ -346,7 +349,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
     private func sendHTTPRequestLocked(on conn: NWConnection) {
         let req = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: one.one.one.one\r\nConnection: keep-alive\r\nCache-Control: no-cache\r\n\r\n"
         conn.send(content: Data(req.utf8), completion: .contentProcessed { [weak self] error in
-            guard let self else { return }
+            guard let self, self.connection === conn else { return }
             if let error {
                 self.teardownLocked(error: error)
                 return
@@ -375,7 +378,7 @@ final class NodeQualityProbeSession: @unchecked Sendable {
                         self.teardownLocked(error: NodeQualityProbe.Failure.invalidResponse)
                         return
                     }
-                    let elapsed = max(1, Int32((ProcessInfo.processInfo.systemUptime - self.started) * 1000))
+                    let elapsed = max(1, Int32(clamping: Int64((ProcessInfo.processInfo.systemUptime - self.started) * 1000)))
                     let outcome = NodeQualityProbe.TraceOutcome(latencyMS: elapsed, location: ConnectionLocation(trace: body))
                     self.finishRequestSuccessLocked(outcome, keepAlive: keepAlive)
                 case .failure(let err):
@@ -416,7 +419,11 @@ final class NodeQualityProbeSession: @unchecked Sendable {
         for line in lines.dropFirst() {
             let lower = line.lowercased()
             if lower.hasPrefix("content-length:") {
-                contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces))
+                let rawLen = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                guard let parsedLen = Int(rawLen), parsedLen >= 0, parsedLen <= 4 * 1024 * 1024 else {
+                    return .failure(NodeQualityProbe.Failure.invalidResponse)
+                }
+                contentLength = parsedLen
             } else if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
                 isChunked = true
             } else if lower.hasPrefix("connection:") && lower.contains("close") {

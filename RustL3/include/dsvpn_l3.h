@@ -95,4 +95,61 @@ ptrdiff_t dsvpn_l4_quic_reassemble_sni(const uint8_t * _Nullable udp_payload, si
 int32_t dsvpn_l4_rewrite_icmp_v4_pmtud(uint8_t * _Nullable pkt, size_t pkt_len, uint32_t fake_ip);
 int32_t dsvpn_l4_rewrite_icmp_v6_pmtud(uint8_t * _Nullable pkt, size_t pkt_len, const uint8_t * _Nullable fake_ip_16);
 
+
+// V4.0.0 Rust + meow-lwip + daachorse + tokio single-thread PacketTunnel Engine
+typedef struct DSVPNV4Engine DSVPNV4Engine;
+
+typedef void (*DSVPNV4TunTxCallback)(void * _Nullable ctx, const uint8_t * _Nonnull data, size_t len, uint8_t family);
+
+typedef struct {
+    uint64_t packets_from_system;
+    uint64_t packets_to_system;
+    uint64_t rx_bytes;
+    uint64_t tx_bytes;
+    uint64_t rx_packets;
+    uint64_t tx_packets;
+    uint64_t last_rx_uptime_ms;
+    uint64_t routing_log_version;
+    uint64_t direct_route_version;
+    uint64_t wg_handshake_failures;
+    uint64_t udp_io_errors;
+    uint64_t dns_direct_fallbacks;
+    uint64_t dns_direct_timeouts;
+    uint64_t dns_proxy_timeouts;
+    uint64_t tcp_pool_drops;
+    uint64_t udp_nat_drops;
+    uint64_t socks5_errors;
+    uint64_t dns_direct_queries;
+    uint64_t dns_proxy_queries;
+    uint64_t uptime_ms;
+    uint64_t wg_decrypt_errors;
+} DSVPNV4Stats;
+
+DSVPNV4Engine * _Nullable dsvpn_v4_start(
+    const char * _Nonnull config_json,
+    DSVPNV4TunTxCallback _Nullable tx_cb,
+    void * _Nullable ctx
+);
+void dsvpn_v4_stop(DSVPNV4Engine * _Nullable engine);
+int32_t dsvpn_v4_ingest_packet(DSVPNV4Engine * _Nullable engine, const uint8_t * _Nullable pkt, size_t len);
+int32_t dsvpn_v4_reload_rules(DSVPNV4Engine * _Nullable engine, const char * _Nullable idx_path, int32_t is_global, uint8_t final_action);
+int32_t dsvpn_v4_switch_endpoint(DSVPNV4Engine * _Nullable engine, const char * _Nonnull config_json);
+int32_t dsvpn_v4_reconnect_udp(DSVPNV4Engine * _Nullable engine, uint32_t if_index);
+int32_t dsvpn_v4_reload_outbounds(DSVPNV4Engine * _Nullable engine, const char * _Nonnull outbounds_json);
+int32_t dsvpn_v4_switch_anytls(DSVPNV4Engine * _Nullable engine, const char * _Nonnull node_json);
+void dsvpn_v4_set_sleep(DSVPNV4Engine * _Nullable engine, int32_t sleeping);
+void dsvpn_v4_trim_memory(DSVPNV4Engine * _Nullable engine);
+void dsvpn_v4_get_stats(const DSVPNV4Engine * _Nullable engine, DSVPNV4Stats * _Nullable out);
+void dsvpn_v4_get_proxy_stats(const DSVPNV4Engine * _Nullable engine, uint64_t * _Nullable out_tx_packets, uint64_t * _Nullable out_rx_packets, uint64_t * _Nullable out_tx_bytes, uint64_t * _Nullable out_rx_bytes);
+size_t dsvpn_v4_copy_routing_logs(const DSVPNV4Engine * _Nullable engine, uint8_t * _Nullable out_buf, size_t cap);
+void dsvpn_v4_clear_routing_logs(DSVPNV4Engine * _Nullable engine);
+size_t dsvpn_v4_copy_error_logs(const DSVPNV4Engine * _Nullable engine, uint8_t * _Nullable out_buf, size_t cap);
+void dsvpn_v4_clear_error_logs(DSVPNV4Engine * _Nullable engine);
+size_t dsvpn_v4_copy_direct_ips(const DSVPNV4Engine * _Nullable engine, uint32_t * _Nullable out_ips, size_t cap);
+int32_t dsvpn_v4_update_quic_policy(DSVPNV4Engine * _Nullable engine, const char * _Nullable policy_str);
+int32_t dsvpn_v4_update_dns_policy(DSVPNV4Engine * _Nullable engine, const char * _Nullable policy_json);
+int32_t dsvpn_v4_set_mtu(DSVPNV4Engine * _Nullable engine, uint16_t mtu);
+char * _Nullable dsvpn_v4_get_anytls_metrics(const DSVPNV4Engine * _Nullable engine);
+void dsvpn_v4_free_cstr(char * _Nullable s);
+
 #endif

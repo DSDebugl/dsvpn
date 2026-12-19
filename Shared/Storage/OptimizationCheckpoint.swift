@@ -16,6 +16,7 @@ struct OptimizationCheckpoint: Codable, Equatable, Sendable {
     var completed: [ProbeResult] = []
     var progress: PreparationProgress
     var userInitiated: Bool?
+    var didResetCursorForSupplement: Bool?
 
     init(account: WARPAccount, settings: UserSettings, candidates: [WARPEndpoint], now: Date = Date(), userInitiated: Bool = false) {
         schema = 2; id = UUID(); kind = account.kind; family = settings.addressFamily
@@ -36,7 +37,8 @@ struct OptimizationCheckpoint: Codable, Equatable, Sendable {
               candidates.allSatisfy({ EndpointCatalog.allowed($0, kind: kind, family: family) }),
               progress.fraction.isFinite, (0...1).contains(progress.fraction) else { return false }
         guard (0...candidates.count).contains(cursor) else { return false }
-        let screened = Dictionary(uniqueKeysWithValues: candidates.prefix(cursor).map { ($0.id, $0) })
+        let allowedPool = (didResetCursorForSupplement ?? false) ? candidates[...] : candidates.prefix(cursor)
+        let screened = Dictionary(allowedPool.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let all = completed.map(\.endpoint) + pending
         return Set(all.map(\.id)).count == all.count && all.allSatisfy { screened[$0.id] == $0 }
             && completed.count <= settings.strength.desiredResults
@@ -65,14 +67,11 @@ struct OptimizationCheckpointStore: OptimizationCheckpointStoring {
     var root: URL?
     private func url(_ kind: WARPProtocol, family: IPAddressFamily) throws -> URL {
         let directory = try root ?? WARPConfiguration.container().appendingPathComponent("optimization-checkpoints")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         return directory.appendingPathComponent("\(kind.storageKey())-\(family.rawValue).json")
     }
     func load(_ kind: WARPProtocol, family: IPAddressFamily) throws -> OptimizationCheckpoint? {
         try load(at: url(kind, family: family))
-    }
-    func load(for settings: UserSettings) throws -> OptimizationCheckpoint? {
-        try load(at: url(settings.tunnelProtocol, family: settings.addressFamily))
     }
     private func load(at path: URL) throws -> OptimizationCheckpoint? {
         guard FileManager.default.fileExists(atPath: path.path), let data = try? Data(contentsOf: path) else { return nil }
@@ -85,9 +84,6 @@ struct OptimizationCheckpointStore: OptimizationCheckpointStoring {
     func remove(_ kind: WARPProtocol, family: IPAddressFamily) throws {
         try remove(at: url(kind, family: family))
     }
-    func remove(for settings: UserSettings) throws {
-        try remove(at: url(settings.tunnelProtocol, family: settings.addressFamily))
-    }
     private func remove(at path: URL) throws {
         if FileManager.default.fileExists(atPath: path.path) { try FileManager.default.removeItem(at: path) }
     }
@@ -95,7 +91,8 @@ struct OptimizationCheckpointStore: OptimizationCheckpointStoring {
 
 enum EndpointCatalog {
     static let wireguardNetworks = ["8.6.112", "8.34.70", "8.34.146", "8.35.211", "8.39.125", "8.39.204",
-        "8.39.214", "8.47.69", "162.159.192", "162.159.195", "188.114.96", "188.114.97", "188.114.98", "188.114.99"]
+        "8.39.214", "8.47.69", "162.159.192", "162.159.193", "162.159.195", "162.159.197", "162.159.198", "162.159.199",
+        "188.114.96", "188.114.97", "188.114.98", "188.114.99"]
     static let wgPorts = [2408, 854, 880, 500, 1701, 859, 4500, 864]
 
     static func allowed(_ endpoint: WARPEndpoint, kind: WARPProtocol, family: IPAddressFamily) -> Bool {
@@ -103,8 +100,7 @@ enum EndpointCatalog {
         guard wgPorts.contains(endpoint.port) else { return false }
         if family == .ipv6 {
             guard let bytes = IPv6Address(endpoint.host)?.rawValue else { return false }
-            let subnets: [UInt8] = [0xd0, 0xd1]
-            return bytes.prefix(5).elementsEqual([0x26, 0x06, 0x47, 0, 0]) && subnets.contains(bytes[5])
+            return bytes.prefix(4).elementsEqual([0x26, 0x06, 0x47, 0x00])
         }
         let octets = endpoint.host.split(separator: ".")
         return octets.count == 4 && (0...255).contains(Int(octets[3]) ?? -1)
@@ -139,6 +135,7 @@ enum EndpointCatalog {
                 add("\(prefixes[i % 2]):0:\(suffix)", wgPorts[i % wgPorts.count])
             }
         } else {
+            for node in account.endpoints { add(node) }
             let seeds = kind == .wg ? ["8.39.214.93:854", "8.39.214.182:854", "8.39.214.178:859", "8.39.125.29:854"]
                                      : ["8.35.211.66:880", "8.35.211.128:854", "8.35.211.113:854", "8.35.211.25:859"]
             let prefixes = wireguardNetworks.shuffled()

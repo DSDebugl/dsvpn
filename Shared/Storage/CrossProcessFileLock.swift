@@ -11,12 +11,25 @@ enum CrossProcessFileLock {
     /// Returns `nil` if the lock cannot be acquired within `timeoutMs`.
     @discardableResult
     static func tryWithLock<T>(at lockURL: URL, timeoutMs: Int = 40, _ body: () throws -> T) rethrows -> T? {
-        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR, mode_t(0o600))
+        var created = false
+        var fd = Darwin.open(lockURL.path, O_CREAT | O_EXCL | O_RDWR, mode_t(0o600))
+        if fd >= 0 {
+            created = true
+        } else if errno == EEXIST {
+            fd = Darwin.open(lockURL.path, O_RDWR, mode_t(0o600))
+        }
         guard fd >= 0 else {
-            return try body()
+            logger.warning("CrossProcessFileLock failed to open \(lockURL.lastPathComponent, privacy: .public) errno=\(errno)")
+            return nil
         }
         defer {
             Darwin.close(fd)
+        }
+        if created {
+            _ = try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: lockURL.path
+            )
         }
         var acquired = false
         let maxAttempts = max(1, timeoutMs / 2)
@@ -40,6 +53,7 @@ enum CrossProcessFileLock {
 
     /// Best-effort bounded lock: waits up to `timeoutMs` via non-blocking retries, then proceeds
     /// so critical atomic-rename writes never deadlock or trigger `0xdead10cc`.
+    @discardableResult
     static func withLock<T>(at lockURL: URL, timeoutMs: Int = 40, _ body: () throws -> T) rethrows -> T {
         if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
             return result
@@ -48,13 +62,40 @@ enum CrossProcessFileLock {
         return try body()
     }
 
+    /// Non-fallback RMW lock: returns `nil` on timeout so callers can skip/retry non-critical flushes
+    /// rather than performing an unprotected lock-free read-modify-write.
+    @discardableResult
+    static func tryWithRMWLock<T>(at lockURL: URL, timeoutMs: Int = 250, _ body: () throws -> T) rethrows -> T? {
+        if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
+            return result
+        }
+        logger.warning("CrossProcessFileLock RMW timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public); skipping unprotected RMW")
+        return nil
+    }
+
     /// Extended bounded lock for read-modify-write sequences (e.g. traffic stats, preferences, account lists)
     /// to reduce lost updates across main app and PacketTunnel extension without blocking indefinitely.
-    static func withRMWLock<T>(at lockURL: URL, timeoutMs: Int = 120, _ body: () throws -> T) rethrows -> T {
+    @discardableResult
+    static func withRMWLock<T>(at lockURL: URL, timeoutMs: Int = 250, _ body: () throws -> T) rethrows -> T {
         if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
             return result
         }
         logger.warning("CrossProcessFileLock RMW timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public); proceeding with atomic fallback")
         return try body()
+    }
+
+    /// Strict RMW lock for throwing read-modify-write sequences: throws `EWOULDBLOCK` on timeout
+    /// instead of silently executing an unprotected lock-free RMW.
+    @discardableResult
+    static func withRMWLockStrict<T>(at lockURL: URL, timeoutMs: Int = 500, _ body: () throws -> T) throws -> T {
+        if let result = try tryWithLock(at: lockURL, timeoutMs: timeoutMs, body) {
+            return result
+        }
+        logger.warning("CrossProcessFileLock strict RMW timed out after \(timeoutMs)ms for \(lockURL.lastPathComponent, privacy: .public)")
+        throw NSError(
+            domain: "DSVPN.CrossProcessFileLock",
+            code: Int(EWOULDBLOCK),
+            userInfo: [NSLocalizedDescriptionKey: "跨进程存储锁争用超时，请重试。"]
+        )
     }
 }

@@ -32,7 +32,10 @@ final class FakeIPPool: @unchecked Sendable {
     }
 
     static func shouldBypassFakeIP(_ rawHost: String) -> Bool {
-        let h = rawHost.lowercased()
+        let h = rawHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if h == "localhost" || h.hasSuffix(".local") || h.hasSuffix(".arpa") || h.hasSuffix(".internal") {
             return true
         }
@@ -102,6 +105,12 @@ final class FakeIPPool: @unchecked Sendable {
             }
             return removeCount
         }
+    }
+
+    func copyState(from other: FakeIPPool) {
+        guard self !== other else { return }
+        let snapshot = other.lock.withLock { $0 }
+        lock.withLock { $0 = snapshot }
     }
 
     func clear() {
@@ -202,6 +211,12 @@ final class FakeIPv6Pool: @unchecked Sendable {
             }
             return removeCount
         }
+    }
+
+    func copyState(from other: FakeIPv6Pool) {
+        guard self !== other else { return }
+        let snapshot = other.lock.withLock { $0 }
+        lock.withLock { $0 = snapshot }
     }
 
     func clear() {

@@ -21,7 +21,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     ]
 
     private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
-    private let queue = DispatchQueue(label: "com.dsvpn.rust.probe.bridge")
+    private let queue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).rust.probe.bridge")
     private var startContinuation: CheckedContinuation<UInt16, Error>?
     private var l3Handle: OpaquePointer?
     private var l4Stack: OpaquePointer?
@@ -106,7 +106,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
         let fd: Int32
         do {
-            fd = try Self.makeConnectedUDPSocket(host: endpoint.host, port: UInt16(endpoint.port), bindInterface: bindInterface)
+            fd = try await Self.makeConnectedUDPSocketAsync(host: endpoint.host, port: UInt16(clamping: endpoint.port), bindInterface: bindInterface)
         } catch {
             dsvpn_l4_free(l4)
             dsvpn_l3_free(l3)
@@ -274,7 +274,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         udpReadSource = src
 
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15))
+        timer.schedule(deadline: .now() + .milliseconds(15), repeating: .milliseconds(15), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
             self?.tickLocked()
         }
@@ -433,9 +433,80 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
     }
 
+    private static let dnsResolveQueue = DispatchQueue(
+        label: "\(AppIdentity.effectiveBundleID).RustEndpointProber.dns",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private final class OnceUDPSocketBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Int32, Error>?
+        private var cancelled = false
+        private var finished = false
+
+        func attach(_ continuation: CheckedContinuation<Int32, Error>) {
+            lock.lock()
+            if cancelled {
+                finished = true
+                lock.unlock()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let cont = finished ? nil : continuation
+            if cont != nil {
+                finished = true
+                continuation = nil
+            }
+            lock.unlock()
+            cont?.resume(throwing: CancellationError())
+        }
+
+        func resolve(_ result: Result<Int32, Error>) {
+            lock.lock()
+            let cont = finished ? nil : continuation
+            if cont != nil {
+                finished = true
+                continuation = nil
+            }
+            lock.unlock()
+            if let cont {
+                cont.resume(with: result)
+            } else if case .success(let fd) = result, fd >= 0 {
+                Darwin.close(fd)
+            }
+        }
+    }
+
+    private static func makeConnectedUDPSocketAsync(host: String, port: UInt16, bindInterface: String? = nil) async throws -> Int32 {
+        let box = OnceUDPSocketBox()
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                box.attach(continuation)
+                dnsResolveQueue.async {
+                    do {
+                        let fd = try makeConnectedUDPSocket(host: host, port: port, bindInterface: bindInterface)
+                        box.resolve(.success(fd))
+                    } catch {
+                        box.resolve(.failure(error))
+                    }
+                }
+            }
+        }, onCancel: {
+            box.cancel()
+        })
+    }
+
     private static func makeConnectedUDPSocket(host: String, port: UInt16, bindInterface: String? = nil) throws -> Int32 {
         var hints = addrinfo(
-            ai_flags: AI_NUMERICHOST,
+            ai_flags: AI_DEFAULT,
             ai_family: AF_UNSPEC,
             ai_socktype: SOCK_DGRAM,
             ai_protocol: IPPROTO_UDP,
@@ -446,31 +517,37 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         )
         var res: UnsafeMutablePointer<addrinfo>?
         let status = getaddrinfo(host, String(port), &hints, &res)
-        guard status == 0, let info = res else {
+        guard status == 0, let first = res else {
             throw WARPError.message("节点地址解析失败：\(host)")
         }
         defer { freeaddrinfo(res) }
-        let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
-        guard fd >= 0 else { throw WARPError.message("无法创建探测 UDP 套接字。") }
-        let flags = Darwin.fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        if let name = bindInterface, !name.isEmpty {
-            var ifIndex = if_nametoindex(name)
-            if ifIndex > 0 {
+        let boundIfIndex: UInt32 = {
+            guard let name = bindInterface, !name.isEmpty else { return 0 }
+            return if_nametoindex(name)
+        }()
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cursor {
+            cursor = info.pointee.ai_next
+            let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            guard fd >= 0 else { continue }
+            let flags = Darwin.fcntl(fd, F_GETFL, 0)
+            if flags >= 0 { _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+            var noSigPipe: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            if boundIfIndex > 0 {
+                var idx = boundIfIndex
                 if info.pointee.ai_family == AF_INET6 {
-                    _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size))
+                    _ = Darwin.setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
                 } else {
-                    _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifIndex, socklen_t(MemoryLayout<UInt32>.size))
+                    _ = Darwin.setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
                 }
             }
-        }
-        guard Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 else {
+            if Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen) == 0 || errno == EINPROGRESS {
+                return fd
+            }
             Darwin.close(fd)
-            throw WARPError.message("探测 UDP 套接字连接失败。")
         }
-        return fd
+        throw WARPError.message("探测 UDP 套接字连接失败。")
     }
 
     private static func parseIPv4(_ s: String) -> UInt32? {

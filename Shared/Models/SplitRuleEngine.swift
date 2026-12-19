@@ -1,6 +1,3 @@
-import CryptoKit
-import os
-import DSVPNL3
 import Foundation
 import NetworkExtension
 
@@ -41,7 +38,7 @@ enum RuleUpdateInterval: String, Codable, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    func shortDescription(customHours: Int) -> String {
+    func shortDescription(customHours: Int) -> LocalizedText {
         switch self {
         case .hours12: return "每 12 小时自动更新"
         case .daily: return "每天自动更新"
@@ -57,11 +54,25 @@ struct IPv4CIDR: Codable, Hashable, Sendable {
     let network: UInt32
     let prefix: UInt8
 
+    enum CodingKeys: String, CodingKey {
+        case network, prefix
+    }
+
     init(network: UInt32, prefix: UInt8) {
         let p = min(prefix, 32)
         let mask: UInt32 = p == 0 ? 0 : (~UInt32(0) << (32 - UInt32(p)))
         self.network = network & mask
         self.prefix = p
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawNetwork = try c.decode(UInt32.self, forKey: .network)
+        let rawPrefix = try c.decode(UInt8.self, forKey: .prefix)
+        guard rawPrefix <= 32 else {
+            throw DecodingError.dataCorruptedError(forKey: .prefix, in: c, debugDescription: "Invalid IPv4CIDR prefix: \(rawPrefix)")
+        }
+        self.init(network: rawNetwork, prefix: rawPrefix)
     }
 
     init?(cidrString: String) {
@@ -256,7 +267,11 @@ enum CustomSplitRuleHelper {
         switch matchType {
         case .ip:
             if text.contains(":") {
-                throw WARPError.message("当前分流索引仅支持 IPv4 或 IPv4 CIDR（如 1.2.3.4 或 10.0.0.0/8）。")
+                guard let cidr6 = SplitIPv6CIDR(cidrString: text),
+                      let addr = cidr6.destinationAddressString else {
+                    throw WARPError.message("IPv6 / CIDR 格式无效：\(text)")
+                }
+                return cidr6.prefix == 128 ? addr : "\(addr)/\(cidr6.prefix)"
             }
             guard let cidr = IPv4CIDR(cidrString: text) else {
                 throw WARPError.message("IP / CIDR 格式无效：\(text)")
@@ -275,6 +290,10 @@ enum CustomSplitRuleHelper {
                 } else {
                     text = String(text[range.upperBound...])
                 }
+            }
+            let hostPart = text.firstIndex(of: "/").map { String(text[..<$0]) } ?? text
+            if text.hasPrefix("[") || hostPart.filter({ $0 == ":" }).count >= 2 || SplitIPv6CIDR(cidrString: text) != nil {
+                throw WARPError.message("检测到 IPv6 地址 \(text)，请将匹配方式切换为「IP / CIDR」。")
             }
             if let slash = text.firstIndex(of: "/") {
                 text = String(text[..<slash])
@@ -338,6 +357,15 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
     var lastError: String?
     var isCustom: Bool
     var customEntries: [CustomSplitRuleEntry]
+    var includeApplePushDirect: Bool? = nil
+    /// 0 = 跟随当前主通道；1...65535 = 动态 OutboundRegistry 出站 ID
+    var outboundID: UInt16 = 0
+    /// Legacy compatibility bridge for views/tests still accessing `outboundSlot: UInt8`.
+    var outboundSlot: UInt8 {
+        get { UInt8(clamping: outboundID) }
+        set { outboundID = UInt16(newValue) }
+    }
+    var fallbackPolicy: UInt8 = 0
 
     init(
         id: UUID,
@@ -353,7 +381,11 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         domainCount: Int,
         lastError: String?,
         isCustom: Bool = false,
-        customEntries: [CustomSplitRuleEntry] = []
+        customEntries: [CustomSplitRuleEntry] = [],
+        includeApplePushDirect: Bool? = nil,
+        outboundID: UInt16? = nil,
+        outboundSlot: UInt8 = 0,
+        fallbackPolicy: UInt8 = 0
     ) {
         self.id = id
         self.name = name
@@ -369,10 +401,13 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         self.lastError = lastError
         self.isCustom = isCustom
         self.customEntries = customEntries
+        self.includeApplePushDirect = includeApplePushDirect
+        self.outboundID = outboundID ?? UInt16(outboundSlot)
+        self.fallbackPolicy = fallbackPolicy
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries
+        case id, name, url, action, enabled, updateInterval, customIntervalHours, isBuiltIn, lastUpdatedAt, ipCount, domainCount, lastError, isCustom, customEntries, includeApplePushDirect, outboundID, outboundSlot, fallbackPolicy
     }
 
     init(from decoder: Decoder) throws {
@@ -391,7 +426,38 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         isCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
         customEntries = try c.decodeIfPresent([CustomSplitRuleEntry].self, forKey: .customEntries) ?? []
+        includeApplePushDirect = try c.decodeIfPresent(Bool.self, forKey: .includeApplePushDirect)
+        if let oid = try c.decodeIfPresent(UInt16.self, forKey: .outboundID) {
+            outboundID = oid
+        } else {
+            outboundID = UInt16(try c.decodeIfPresent(UInt8.self, forKey: .outboundSlot) ?? 0)
+        }
+        fallbackPolicy = try c.decodeIfPresent(UInt8.self, forKey: .fallbackPolicy) ?? 0
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(url, forKey: .url)
+        try c.encode(action, forKey: .action)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(updateInterval, forKey: .updateInterval)
+        try c.encode(customIntervalHours, forKey: .customIntervalHours)
+        try c.encode(isBuiltIn, forKey: .isBuiltIn)
+        try c.encodeIfPresent(lastUpdatedAt, forKey: .lastUpdatedAt)
+        try c.encode(ipCount, forKey: .ipCount)
+        try c.encode(domainCount, forKey: .domainCount)
+        try c.encodeIfPresent(lastError, forKey: .lastError)
+        try c.encode(isCustom, forKey: .isCustom)
+        try c.encode(customEntries, forKey: .customEntries)
+        try c.encodeIfPresent(includeApplePushDirect, forKey: .includeApplePushDirect)
+        try c.encode(outboundID, forKey: .outboundID)
+        try c.encode(UInt8(clamping: outboundID), forKey: .outboundSlot)
+        try c.encode(fallbackPolicy, forKey: .fallbackPolicy)
+    }
+
+    var effectiveIncludeApplePushDirect: Bool { includeApplePushDirect ?? false }
 
     var totalRuleCount: Int { isCustom ? customEntries.count : (ipCount + domainCount) }
 
@@ -409,36 +475,6 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
         guard !isCustom, enabled, let interval = updateInterval.seconds(customHours: customIntervalHours) else { return false }
         guard let lastUpdatedAt else { return true }
         return Date().timeIntervalSince(lastUpdatedAt) >= interval
-    }
-
-    var summarySubtitle: String {
-        if isCustom {
-            let total = customEntries.count
-            if hasMixedActions {
-                let proxyCount = customEntries.filter { $0.action == .proxy }.count
-                let directCount = customEntries.filter { $0.action == .direct }.count
-                let rejectCount = customEntries.filter { $0.action == .reject }.count
-                var parts: [String] = []
-                if proxyCount > 0 { parts.append("代理 \(proxyCount)") }
-                if directCount > 0 { parts.append("直连 \(directCount)") }
-                if rejectCount > 0 { parts.append("拒绝 \(rejectCount)") }
-                return "\(total) 条规则 · \(parts.joined(separator: " / "))"
-            }
-            return "\(total) 条规则 · 本地生效"
-        }
-        let countText: String
-        if ipCount > 0 && domainCount > 0 {
-            countText = "\(ipCount + domainCount) 条规则"
-        } else if ipCount > 0 {
-            countText = "\(ipCount) 条 IP"
-        } else if domainCount > 0 {
-            countText = "\(domainCount) 条域名"
-        } else if isBuiltIn {
-            countText = "内置 \(CNExcludedRoutes.cnCIDRs.count) 条兜底 IP"
-        } else {
-            countText = "待同步"
-        }
-        return "\(countText) · \(updateInterval.shortDescription(customHours: customIntervalHours))"
     }
 
     static let logCustomGroupID       = UUID(uuidString: "C101A001-7B22-4B39-A9D0-112233445566")!
@@ -465,6 +501,23 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
             updateInterval: .days3,
             customIntervalHours: 72,
             isBuiltIn: true,
+            lastUpdatedAt: nil,
+            ipCount: 0,
+            domainCount: 0,
+            lastError: nil
+        )
+    }
+
+    static func defaultAppleDirect() -> RuleSubscription {
+        RuleSubscription(
+            id: presetAppleID,
+            name: "Apple 直连",
+            url: "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt",
+            action: .direct,
+            enabled: true,
+            updateInterval: .days3,
+            customIntervalHours: 72,
+            isBuiltIn: false,
             lastUpdatedAt: nil,
             ipCount: 0,
             domainCount: 0,
@@ -502,6 +555,7 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
                 domainCount: 0,
                 lastError: nil
             ),
+            defaultAppleDirect(),
             RuleSubscription(
                 id: presetOverseasProxyID,
                 name: "海外代理",
@@ -536,16 +590,44 @@ struct RuleSubscription: Codable, Equatable, Identifiable, Sendable {
 
 struct ParsedRuleSet: Codable, Sendable {
     let ipv4CIDRs: [IPv4CIDR]
+    let ipv6CIDRs: [SplitIPv6CIDR]
     let exactDomains: [String]
     let domainSuffixes: [String]
     let domainKeywords: [String]
 
+    enum CodingKeys: String, CodingKey {
+        case ipv4CIDRs, ipv6CIDRs, exactDomains, domainSuffixes, domainKeywords
+    }
+
+    init(
+        ipv4CIDRs: [IPv4CIDR],
+        ipv6CIDRs: [SplitIPv6CIDR] = [],
+        exactDomains: [String],
+        domainSuffixes: [String],
+        domainKeywords: [String]
+    ) {
+        self.ipv4CIDRs = ipv4CIDRs
+        self.ipv6CIDRs = ipv6CIDRs
+        self.exactDomains = exactDomains
+        self.domainSuffixes = domainSuffixes
+        self.domainKeywords = domainKeywords
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ipv4CIDRs = try c.decodeIfPresent([IPv4CIDR].self, forKey: .ipv4CIDRs) ?? []
+        ipv6CIDRs = try c.decodeIfPresent([SplitIPv6CIDR].self, forKey: .ipv6CIDRs) ?? []
+        exactDomains = try c.decodeIfPresent([String].self, forKey: .exactDomains) ?? []
+        domainSuffixes = try c.decodeIfPresent([String].self, forKey: .domainSuffixes) ?? []
+        domainKeywords = try c.decodeIfPresent([String].self, forKey: .domainKeywords) ?? []
+    }
+
     var domainCount: Int { exactDomains.count + domainSuffixes.count + domainKeywords.count }
-    var totalCount: Int { ipv4CIDRs.count + domainCount }
+    var totalCount: Int { ipv4CIDRs.count + ipv6CIDRs.count + domainCount }
 }
 
 struct SplitRuleConfig: Codable, Equatable, Sendable {
-    static let currentPresetSeedVersion = 7
+    static let currentPresetSeedVersion = 9
 
     var subscriptions: [RuleSubscription]
     var finalAction: RuleAction
@@ -591,6 +673,18 @@ struct CompiledPacketFilter: Codable, Sendable {
     var proxyDomainSuffixes: [String]? = nil
     var proxyDomainKeywords: [String]? = nil
     var domainGroups: [SplitDomainGroup]? = nil
+    var ipGroups: [SplitIPGroup]? = nil
+
+    var effectiveIPGroups: [SplitIPGroup] {
+        if let ipGroups {
+            return ipGroups
+        }
+        return [
+            SplitIPGroup(action: .direct, outboundID: 0, fallbackPolicy: 0, ipv4: directIPv4, ipv6: []),
+            SplitIPGroup(action: .proxy, outboundID: 0, fallbackPolicy: 0, ipv4: proxyIPv4, ipv6: []),
+            SplitIPGroup(action: .reject, outboundID: 0, fallbackPolicy: 0, ipv4: rejectIPv4, ipv6: [])
+        ].filter { !$0.ipv4.isEmpty || !$0.ipv6.isEmpty }
+    }
 
     var effectiveDomainGroups: [SplitDomainGroup] {
         domainGroups ?? [
@@ -622,28 +716,6 @@ struct CompiledPacketFilter: Codable, Sendable {
         )
     }
 
-    /// Computes a deterministic 64-character lowercase hex SHA-256 digest of the compiled rule set.
-    static func computeRevision(
-        finalAction: RuleAction,
-        directIPv4: [IPv4CIDR],
-        proxyIPv4: [IPv4CIDR],
-        rejectIPv4: [IPv4CIDR],
-        rejectExactDomains: [String],
-        rejectDomainSuffixes: [String],
-        rejectDomainKeywords: [String]
-    ) -> String {
-        let policy = Self(revision: "", finalAction: finalAction, directIPv4: directIPv4, proxyIPv4: proxyIPv4, rejectIPv4: rejectIPv4,
-                          rejectExactDomains: rejectExactDomains, rejectDomainSuffixes: rejectDomainSuffixes, rejectDomainKeywords: rejectDomainKeywords)
-        return policy.withValidDigestRevision().revision
-    }
-
-    func withValidDigestRevision() -> Self {
-        var copy = self
-        if let data = try? SplitRuleIndex.encode(self) {
-            copy.revision = data[8..<40].map { String(format: "%02x", $0) }.joined()
-        } else { copy.revision = Self.defaultRevision }
-        return copy
-    }
 }
 
 struct SplitRuleLogEntry: Codable, Identifiable, Equatable, Sendable {
@@ -683,7 +755,7 @@ final class SplitRuleLogStore: @unchecked Sendable {
 
     private func directory() throws -> URL {
         let dir = try WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         return dir
     }
 
@@ -776,7 +848,7 @@ final class SplitRuleStore: @unchecked Sendable {
     static let shared = SplitRuleStore()
     private let home: URL?
     init(home: URL? = nil) { self.home = home }
-    private func indexURL() throws -> URL {
+    func indexURL() throws -> URL {
         try (home ?? WARPConfiguration.container().appendingPathComponent("split-rules", isDirectory: true)).appendingPathComponent(SplitRuleIndex.filename)
     }
     func loadIndex(verifyDigest: Bool = true) throws -> SplitRuleIndex { try SplitRuleIndex(url: indexURL(), verifyDigest: verifyDigest) }
@@ -785,33 +857,47 @@ final class SplitRuleStore: @unchecked Sendable {
 
     private func directory() throws -> URL {
         let dir = try indexURL().deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         return dir
     }
 
     func loadConfig() -> SplitRuleConfig {
         lock.lock(); defer { lock.unlock() }
-        guard let url = try? directory().appendingPathComponent("config.json"),
-              let data = try? Data(contentsOf: url),
-              var config = try? JSONDecoder().decode(SplitRuleConfig.self, from: data) else {
-            let fresh = SplitRuleConfig.default()
-            if let dir = try? directory(),
-               let encoded = try? JSONEncoder().encode(fresh) {
-                let target = dir.appendingPathComponent("config.json")
-                let backup = dir.appendingPathComponent("config.json.corrupt")
-                func persistDefault() {
-                    if FileManager.default.fileExists(atPath: target.path) {
-                        try? FileManager.default.removeItem(at: backup)
-                        try? FileManager.default.moveItem(at: target, to: backup)
-                        Diagnostics.record("split-rules config.json corrupt; backed up to config.json.corrupt", process: "app")
+        if let lurl = try? flockURL() {
+            return CrossProcessFileLock.withLock(at: lurl) { loadConfigUnlocked() }
+        }
+        return loadConfigUnlocked()
+    }
+
+    private func loadConfigUnlocked() -> SplitRuleConfig {
+        guard let dir = try? directory() else { return SplitRuleConfig.default() }
+        let url = dir.appendingPathComponent("config.json")
+        var config: SplitRuleConfig
+        if FileManager.default.fileExists(atPath: url.path) {
+            do {
+                let data = try Data(contentsOf: url)
+                config = try JSONDecoder().decode(SplitRuleConfig.self, from: data)
+            } catch is DecodingError {
+                let fresh = SplitRuleConfig.default()
+                if Bundle.main.bundleURL.pathExtension != "appex" {
+                    let backup = dir.appendingPathComponent("config.json.corrupt")
+                    try? FileManager.default.removeItem(at: backup)
+                    try? FileManager.default.moveItem(at: url, to: backup)
+                    Diagnostics.record("split-rules config.json corrupt; backed up to config.json.corrupt", process: "app")
+                    if let encoded = try? JSONEncoder().encode(fresh) {
+                        try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                     }
-                    try? encoded.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
-                if let lurl = try? flockURL() {
-                    CrossProcessFileLock.withLock(at: lurl) { persistDefault() }
-                } else {
-                    persistDefault()
-                }
+                return fresh
+            } catch {
+                // Transient filesystem I/O error: do NOT overwrite or quarantine user's config.json.
+                return SplitRuleConfig.default()
+            }
+        } else {
+            let fresh = SplitRuleConfig.default()
+            if Bundle.main.bundleURL.pathExtension != "appex",
+               let encoded = try? JSONEncoder().encode(fresh) {
+                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
             return fresh
         }
@@ -909,32 +995,55 @@ final class SplitRuleStore: @unchecked Sendable {
                     config.subscriptions.append(moved)
                 }
             }
-            config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion
-            if let encoded = try? JSONEncoder().encode(config) {
-                if let lurl = try? flockURL() {
-                    CrossProcessFileLock.withLock(at: lurl) {
-                        try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-                    }
-                } else {
-                    try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            if previousSeedVersion < 8 {
+                // v4.0.11: restore Apple 直连 above 海外代理 so Apple CDN/App Store/time/push domains
+                // stay direct instead of hitting +.apple.com in Loyalsoldier proxy.txt.
+                let applePreset = RuleSubscription.defaultAppleDirect()
+                let alreadyHasApple = config.subscriptions.contains {
+                    $0.id == RuleSubscription.presetAppleID ||
+                    $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == applePreset.url.lowercased()
                 }
+                if !alreadyHasApple {
+                    if let overseasIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetOverseasProxyID }) {
+                        config.subscriptions.insert(applePreset, at: overseasIdx)
+                    } else if let customIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
+                        config.subscriptions.insert(applePreset, at: customIdx)
+                    } else {
+                        config.subscriptions.append(applePreset)
+                    }
+                }
+            }
+            if previousSeedVersion < 9 {
+                // v4.0.12: place logCustomGroupID right after AdBlock (above AI / Apple / Overseas Proxy)
+                // so user overrides added from SplitRuleLogView take precedence over built-in subscriptions.
+                if let customIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.logCustomGroupID }) {
+                    let moved = config.subscriptions.remove(at: customIdx)
+                    if let adIdx = config.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAdBlockID }) {
+                        config.subscriptions.insert(moved, at: adIdx + 1)
+                    } else {
+                        config.subscriptions.insert(moved, at: 0)
+                    }
+                }
+            }
+            config.presetSeedVersion = SplitRuleConfig.currentPresetSeedVersion
+            if Bundle.main.bundleURL.pathExtension != "appex",
+               let encoded = try? JSONEncoder().encode(config) {
+                try? encoded.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
             }
         }
         return config
     }
 
-    func saveConfig(_ config: SplitRuleConfig) { try? saveConfigChecked(config) }
     private func flockURL() throws -> URL {
         try directory().appendingPathComponent(".split-rules.lock")
     }
 
     func saveConfigChecked(_ config: SplitRuleConfig) throws {
         lock.lock(); defer { lock.unlock() }
-        try CrossProcessFileLock.withLock(at: try flockURL()) {
+        try CrossProcessFileLock.withRMWLockStrict(at: try flockURL()) {
             try JSONEncoder().encode(config).write(to: directory().appendingPathComponent("config.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
-    func loadParsed(id: UUID) -> ParsedRuleSet? { try? parsedChecked(id: id) }
     private func parsedChecked(id: UUID) throws -> ParsedRuleSet? {
         let url = try directory().appendingPathComponent("sub-\(id.uuidString).json")
         do {
@@ -943,13 +1052,12 @@ final class SplitRuleStore: @unchecked Sendable {
             return try JSONDecoder().decode(ParsedRuleSet.self, from: data)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
     }
-    func saveParsed(_ parsed: ParsedRuleSet, id: UUID) { try? saveParsedChecked(parsed, id: id) }
     func saveParsedChecked(_ parsed: ParsedRuleSet, id: UUID) throws {
         guard parsed.totalCount <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
         let data = try JSONEncoder().encode(parsed)
         guard data.count <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
         lock.lock(); defer { lock.unlock() }
-        try CrossProcessFileLock.withLock(at: try flockURL()) {
+        try CrossProcessFileLock.withRMWLockStrict(at: try flockURL()) {
             try data.write(to: directory().appendingPathComponent("sub-\(id.uuidString).json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
     }
@@ -966,16 +1074,11 @@ final class SplitRuleStore: @unchecked Sendable {
     }
 
     @discardableResult
-    func compileAndSave(config: SplitRuleConfig) -> CompiledPacketFilter {
-        (try? compileAndPublish(config: config)) ?? loadCompiled() ?? .globalPassThrough()
-    }
-
-    @discardableResult
     func compileAndPublish(config: SplitRuleConfig) throws -> CompiledPacketFilter {
         lock.lock(); defer { lock.unlock() }
         let enabled = config.subscriptions.filter(\.enabled)
         var intervals = Array(repeating: [(UInt32, UInt32)](), count: 3), claimed: [(UInt32, UInt32)] = []
-        var groups: [SplitDomainGroup] = [], names: [String?] = [nil, nil, nil], records = 0, keywords = 0, sourceBytes = 0
+        var groups: [SplitDomainGroup] = [], ipGroups: [SplitIPGroup] = [], names: [String?] = [nil, nil, nil], records = 0, keywords = 0, sourceBytes = 0
         for sub in enabled {
             if sub.isCustom {
                 // Compile custom entries in strict user order:
@@ -991,9 +1094,28 @@ final class SplitRuleStore: @unchecked Sendable {
                         runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
                         return
                     }
-                    groups.append(SplitDomainGroup(action: action, exact: runExact, suffix: runSuffix, keyword: runKeyword))
+                    groups.append(SplitDomainGroup(action: action, outboundID: action == .proxy ? sub.outboundID : 0, fallbackPolicy: sub.fallbackPolicy, exact: runExact, suffix: runSuffix, keyword: runKeyword))
                     guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
                     runAction = nil; runExact.removeAll(); runSuffix.removeAll(); runKeyword.removeAll()
+                }
+
+                var ipRunAction: RuleAction?
+                var ipRunV4: [IPv4CIDR] = []
+                var ipRunV6: [SplitIPv6CIDR] = []
+                func flushIPRun() throws {
+                    guard let action = ipRunAction, (!ipRunV4.isEmpty || !ipRunV6.isEmpty) else {
+                        ipRunAction = nil; ipRunV4.removeAll(); ipRunV6.removeAll()
+                        return
+                    }
+                    ipGroups.append(SplitIPGroup(
+                        action: action,
+                        outboundID: action == .proxy ? sub.outboundID : 0,
+                        fallbackPolicy: sub.fallbackPolicy,
+                        ipv4: ipRunV4,
+                        ipv6: ipRunV6
+                    ))
+                    guard ipGroups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
+                    ipRunAction = nil; ipRunV4.removeAll(); ipRunV6.removeAll()
                 }
 
                 for entry in sub.customEntries {
@@ -1001,12 +1123,26 @@ final class SplitRuleStore: @unchecked Sendable {
                     if names[slot] == nil { names[slot] = sub.name }
                     switch entry.matchType {
                     case .ip:
-                        guard let cidr = IPv4CIDR(cidrString: entry.pattern), cidr.prefix <= 32 else { continue }
-                        records += 1
-                        guard records <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
-                        let effective = IPv4CIDR.subtract(IPv4CIDR.normalizedIntervals(from: [cidr]), removing: claimed)
-                        intervals[slot].append(contentsOf: effective)
-                        claimed = IPv4CIDR.mergeIntervals(claimed + effective)
+                        if let currentIPAction = ipRunAction, currentIPAction != entry.action {
+                            try flushIPRun()
+                        }
+                        if let cidr = IPv4CIDR(cidrString: entry.pattern), cidr.prefix <= 32 {
+                            records += 1
+                            guard records <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
+                            let effective = IPv4CIDR.subtract(IPv4CIDR.normalizedIntervals(from: [cidr]), removing: claimed)
+                            intervals[slot].append(contentsOf: effective)
+                            claimed = IPv4CIDR.mergeIntervals(claimed + effective)
+                            let compacted = IPv4CIDR.compactIntervals(effective, maxCount: .max)
+                            if !compacted.isEmpty {
+                                ipRunAction = entry.action
+                                ipRunV4.append(contentsOf: compacted)
+                            }
+                        } else if let cidr6 = SplitIPv6CIDR(cidrString: entry.pattern) {
+                            records += 1
+                            guard records <= SplitRuleIndex.maxRules else { throw SplitRuleIndex.Failure.budget }
+                            ipRunAction = entry.action
+                            ipRunV6.append(cidr6)
+                        }
                     case .exact, .suffix, .keyword:
                         let normalized = entry.pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         guard !normalized.isEmpty, normalized.utf8.count <= 253 else { continue }
@@ -1029,6 +1165,7 @@ final class SplitRuleStore: @unchecked Sendable {
                         }
                     }
                 }
+                try flushIPRun()
                 try flushDomainRun()
                 continue
             }
@@ -1037,7 +1174,8 @@ final class SplitRuleStore: @unchecked Sendable {
             let parsed = try parsedChecked(id: sub.id)
             if parsed == nil, sub.totalRuleCount > 0 { throw SplitRuleIndex.Failure.invalid }
             let ips = parsed?.ipv4CIDRs ?? (sub.isBuiltIn ? CNExcludedRoutes.cnCIDRs.compactMap { IPv4CIDR(cidrString: "\($0.0)/\($0.1)") } : [])
-            records += ips.count + (parsed?.domainCount ?? 0); keywords += parsed?.domainKeywords.count ?? 0
+            let ips6 = parsed?.ipv6CIDRs ?? []
+            records += ips.count + ips6.count + (parsed?.domainCount ?? 0); keywords += parsed?.domainKeywords.count ?? 0
             guard records <= SplitRuleIndex.maxRules, keywords <= SplitRuleIndex.maxKeywords, ips.allSatisfy({ $0.prefix <= 32 }) else { throw SplitRuleIndex.Failure.budget }
             if let parsed {
                 sourceBytes += parsed.exactDomains.reduce(0) { $0 + $1.utf8.count + 4 }
@@ -1048,20 +1186,33 @@ final class SplitRuleStore: @unchecked Sendable {
             let effective = IPv4CIDR.subtract(IPv4CIDR.normalizedIntervals(from: ips), removing: claimed)
             intervals[slot].append(contentsOf: effective)
             claimed = IPv4CIDR.mergeIntervals(claimed + effective)
+            let compactedIPs = IPv4CIDR.compactIntervals(effective, maxCount: .max)
+            if !compactedIPs.isEmpty || !ips6.isEmpty {
+                ipGroups.append(SplitIPGroup(action: sub.action, outboundID: sub.action == .proxy ? sub.outboundID : 0, fallbackPolicy: sub.fallbackPolicy, ipv4: compactedIPs, ipv6: ips6))
+            }
             if names[slot] == nil { names[slot] = sub.name }
-            if let p = parsed, p.domainCount > 0 {
-                groups.append(SplitDomainGroup(action: sub.action, exact: p.exactDomains, suffix: p.domainSuffixes, keyword: p.domainKeywords))
+            var suffixList = (parsed?.domainSuffixes ?? []).filter { !$0.isEmpty && $0.utf8.count <= 253 }
+            if sub.id == RuleSubscription.presetAppleID && sub.effectiveIncludeApplePushDirect {
+                if !suffixList.contains("push.apple.com") {
+                    suffixList.append("push.apple.com")
+                }
+            }
+            let exactList = (parsed?.exactDomains ?? []).filter { !$0.isEmpty && $0.utf8.count <= 253 }
+            let keywordList = (parsed?.domainKeywords ?? []).filter { !$0.isEmpty && $0.utf8.count <= 253 }
+            if !exactList.isEmpty || !suffixList.isEmpty || !keywordList.isEmpty {
+                groups.append(SplitDomainGroup(action: sub.action, outboundID: sub.action == .proxy ? sub.outboundID : 0, fallbackPolicy: sub.fallbackPolicy, exact: exactList, suffix: suffixList, keyword: keywordList))
                 guard groups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
             }
         }
         var compiled = CompiledPacketFilter.make(finalAction: config.finalAction, ips: intervals.map { IPv4CIDR.compactIntervals($0, maxCount: .max) }, groups: groups, names: names, revision: "")
+        compiled.ipGroups = ipGroups
         let data = try SplitRuleIndex.encode(compiled)
         let validated = try SplitRuleIndex(data: data)
 
         compiled.revision = validated.revision
         let dir = try directory()
-        try CrossProcessFileLock.withLock(at: try flockURL()) {
-            try data.write(to: dir.appendingPathComponent(SplitRuleIndex.filename), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try CrossProcessFileLock.withRMWLockStrict(at: try flockURL()) {
+            try SplitRuleIndex.writeAtomically(data, to: dir.appendingPathComponent(SplitRuleIndex.filename))
             // Prune orphaned sub-<UUID>.json files that no longer belong to any subscription.
             let activeFilenames = Set(config.subscriptions.map { "sub-\($0.id.uuidString).json" })
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -1076,5 +1227,4 @@ final class SplitRuleStore: @unchecked Sendable {
         return compiled
     }
 
-    func loadCompiled() -> CompiledPacketFilter? { try? loadIndex().materialize() }
 }

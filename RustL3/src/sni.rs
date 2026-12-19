@@ -88,25 +88,92 @@ fn sniff_http_host(payload: &[u8]) -> Option<&str> {
     if !METHODS.iter().any(|m| payload.starts_with(m)) {
         return None;
     }
-    let text = std::str::from_utf8(&payload[..payload.len().min(2048)]).ok()?;
-    for line in text.split("\r\n").skip(1) {
-        if line.is_empty() {
+    let head = &payload[..payload.len().min(2048)];
+    let mut pos = 0usize;
+    let mut first_line = true;
+    while pos < head.len() {
+        let rem = &head[pos..];
+        let line_end = rem
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .unwrap_or(rem.len());
+        let hdr_bytes = &rem[..line_end];
+        let next_pos = if line_end + 2 <= rem.len() {
+            pos + line_end + 2
+        } else {
+            head.len()
+        };
+        if first_line {
+            first_line = false;
+            pos = next_pos;
+            continue;
+        }
+        if hdr_bytes.is_empty() {
             break;
         }
-        if line.len() > 5 && line[..5].eq_ignore_ascii_case("host:") {
-            let mut val = line[5..].trim();
-            if let Some(colon) = val.rfind(':') {
-                if !val.starts_with('[') && val[colon + 1..].bytes().all(|b| b.is_ascii_digit()) {
-                    val = &val[..colon];
+        if hdr_bytes.len() > 5 && hdr_bytes[..5].eq_ignore_ascii_case(b"host:") {
+            if let Ok(raw_val) = std::str::from_utf8(&hdr_bytes[5..]) {
+                let mut val = raw_val.trim();
+                if let Some(colon) = val.rfind(':') {
+                    if !val.starts_with('[') && val[colon + 1..].bytes().all(|b| b.is_ascii_digit()) {
+                        val = &val[..colon];
+                    }
+                }
+                if !val.is_empty() && val.len() <= 253 {
+                    return Some(val);
                 }
             }
-            if !val.is_empty() && val.len() <= 253 {
-                return Some(val);
-            }
             break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+pub(crate) fn tls_client_hello_expected_len(payload: &[u8]) -> Option<usize> {
+    if payload.len() >= 5 && payload[0] == 0x16 && payload[1] == 0x03 {
+        let rec_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+        if rec_len > 0 {
+            return Some((5usize.saturating_add(rec_len)).min(4096));
         }
     }
     None
+}
+
+pub(crate) fn sniff_valid_domain_host(payload: &[u8]) -> Option<String> {
+    let raw = sniff_tls_sni(payload).or_else(|| sniff_http_host(payload))?;
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return None;
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for label in lower.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+            return None;
+        }
+        if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
+            return None;
+        }
+    }
+    const LOCAL_SUFFIXES: [&str; 6] = [
+        ".local",
+        ".arpa",
+        ".lan",
+        ".home",
+        ".internal",
+        ".localhost",
+    ];
+    if LOCAL_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return None;
+    }
+    Some(lower)
 }
 
 #[no_mangle]

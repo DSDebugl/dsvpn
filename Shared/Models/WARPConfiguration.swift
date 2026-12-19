@@ -28,7 +28,6 @@ struct WARPEndpoint: Identifiable, Codable, Equatable, Sendable {
     var id: String { "\(kind.rawValue):\(address)" }
     var name: String { "\(kind.label) \(address)" }
     var transportEndpoint: WARPEndpoint { self }
-    var innerEndpoint: WARPEndpoint { self }
     var family: IPAddressFamily? { IPAddressFamily.allCases.first { $0.contains(host) } }
     var isValid: Bool { family != nil && (1...65535).contains(port) }
 
@@ -65,6 +64,9 @@ struct WARPEndpoint: Identifiable, Codable, Equatable, Sendable {
     static func fixtures(for kind: WARPProtocol) -> [WARPEndpoint] { fixtures.filter { $0.kind == kind } }
 
     static func placeholder(for settings: UserSettings) -> Self {
+        if settings.addressFamily == .ipv6 {
+            return WARPEndpoint(host: "2606:4700:d0::a29f:c001", port: 2408, kind: settings.tunnelProtocol)
+        }
         let fallback = WARPEndpoint(host: "8.39.125.159", port: 2408, kind: settings.tunnelProtocol)
         return fixtures(for: settings.tunnelProtocol).first ?? fallback
     }
@@ -93,11 +95,13 @@ enum WARPConfiguration {
     static let testURL = "https://cp.cloudflare.com/generate_204"
     static let defaultTunnelIPv6 = "fd01:5ca1:ab1e::2"
     static let peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
-    static let awgOptions: [String: Any] = [
-        "jc": 6, "jmin": 10, "jmax": 50, "s1": 0, "s2": 0,
-        "h1": 1, "h2": 2, "h3": 3, "h4": 4,
-        "i1": "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
-    ]
+    static var awgOptions: [String: Any] {
+        [
+            "jc": 6, "jmin": 10, "jmax": 50, "s1": 0, "s2": 0,
+            "h1": 1, "h2": 2, "h3": 3, "h4": 4,
+            "i1": "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
+        ]
+    }
 
     static func container() throws -> URL {
         guard let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group) else {
@@ -108,6 +112,7 @@ enum WARPConfiguration {
 
     static func proxyDefinitions(endpoints: [WARPEndpoint], account: WARPAccount, family: IPAddressFamily, mtu: Int) throws -> [[String: Any]] {
         guard account.isRegistered, !endpoints.isEmpty, (1280...1500).contains(mtu),
+              IPAddressFamily.ipv4.contains(account.ipv4),
               endpoints.allSatisfy({ $0.kind == account.kind && $0.isValid && $0.family == family }),
               family != .ipv6 || IPv6Address(account.ipv6) != nil else {
             throw WARPError.message("节点身份、地址族或 MTU 无效。")
@@ -131,7 +136,7 @@ enum WARPConfiguration {
     }
 
     static func render(endpoints: [WARPEndpoint], selected: WARPEndpoint, account: WARPAccount, tunnel: Bool,
-        family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, probePorts: [UInt16] = [], coarse: Bool = false,
+        family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, probePorts: [UInt16] = [],
         routingDownloadPort: UInt16? = nil, interfaceName: String? = nil) throws -> String {
         var configuration = try (settings ?? UserSettings()).validated()
         configuration.addressFamily = family

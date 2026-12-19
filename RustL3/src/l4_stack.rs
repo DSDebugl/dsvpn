@@ -7,11 +7,11 @@ use std::collections::{HashMap, VecDeque};
 use std::slice;
 
 pub(crate) const MAX_L4_PACKET: usize = 65_535;
-const MAX_TCP_FLOWS: usize = 64;
-const TCP_BUF_SIZE: usize = 24 * 1024;
-const TCP_BUF_SIZE_LOW_MEM: usize = 12 * 1024;
-const MAX_TX_QUEUE: usize = 256;
-const MAX_BUF_POOL: usize = 64;
+const MAX_TCP_FLOWS: usize = 128;
+const TCP_BUF_SIZE: usize = 64 * 1024;
+const TCP_BUF_SIZE_LOW_MEM: usize = 32 * 1024;
+const MAX_TX_QUEUE: usize = 512;
+const MAX_BUF_POOL: usize = 128;
 
 struct TunDevice {
     rx_queue: VecDeque<Vec<u8>>,
@@ -143,6 +143,7 @@ pub struct DSVPNL4Stack {
     next_flow_id: u64,
     low_memory_mode: bool,
     last_poll_ms: i64,
+    local_v4: Ipv4Address,
 }
 
 impl DSVPNL4Stack {
@@ -151,29 +152,33 @@ impl DSVPNL4Stack {
         if self.low_memory_mode { TCP_BUF_SIZE_LOW_MEM } else { TCP_BUF_SIZE }
     }
 
-    fn new(mtu: usize) -> Self {
-        let clamped_mtu = mtu.clamp(576, 4096);
-        let mut device = TunDevice::new(clamped_mtu);
+    fn build_interface(device: &mut TunDevice, now: Instant, local_v4: Ipv4Address) -> Interface {
         let mut config = Config::new(HardwareAddress::Ip);
         let time_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0x4453_5650_4E5F_4C34);
-        let stack_addr = (&device as *const TunDevice) as u64;
+        let stack_addr = (device as *const TunDevice) as u64;
         config.random_seed = time_nanos ^ stack_addr.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
-        let now = Instant::from_millis(0);
-        let mut iface = Interface::new(config, &mut device, now);
-        let default_v4 = Ipv4Address::new(198, 18, 0, 1);
+        let mut iface = Interface::new(config, device, now);
         let default_v6 = Ipv6Address::new(0xfd00, 0x0198, 0x0018, 0, 0, 0, 0, 1);
         iface.update_ip_addrs(|ip_addrs| {
-            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(default_v4), 0));
+            let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv4(local_v4), 0));
             let _ = ip_addrs.push(IpCidr::new(IpAddress::Ipv6(default_v6), 0));
         });
         // smoltcp AnyIP only accepts packets for non-local destination IPs when a route
         // prefix in `routes` specifies one of the interface's own `ip_addrs` as its gateway.
-        let _ = iface.routes_mut().add_default_ipv4_route(default_v4);
+        let _ = iface.routes_mut().add_default_ipv4_route(local_v4);
         let _ = iface.routes_mut().add_default_ipv6_route(default_v6);
         iface.set_any_ip(true);
+        iface
+    }
+
+    fn new(mtu: usize) -> Self {
+        let clamped_mtu = mtu.clamp(576, 4096);
+        let mut device = TunDevice::new(clamped_mtu);
+        let default_v4 = Ipv4Address::new(198, 18, 0, 1);
+        let iface = Self::build_interface(&mut device, Instant::from_millis(0), default_v4);
 
         Self {
             iface,
@@ -183,6 +188,7 @@ impl DSVPNL4Stack {
             next_flow_id: 1,
             low_memory_mode: false,
             last_poll_ms: 0,
+            local_v4: default_v4,
         }
     }
 }
@@ -288,6 +294,7 @@ pub unsafe extern "C" fn dsvpn_l4_connect_tcp(
             }
         });
         let _ = st.iface.routes_mut().add_default_ipv4_route(local_v4);
+        st.local_v4 = local_v4;
     }
     let local = (IpAddress::Ipv4(local_v4), local_port);
     let remote = (IpAddress::Ipv4(Ipv4Address::from_bits(remote_ip)), remote_port);
@@ -397,6 +404,12 @@ pub unsafe extern "C" fn dsvpn_l4_pop_batch(
             continue;
         }
         if pos + 2 + len > dst_cap {
+            if pos == 0 {
+                if let Some(bad) = st.device.tx_queue.pop_front() {
+                    st.device.recycle(bad);
+                }
+                continue;
+            }
             break;
         }
         let Some(pkt) = st.device.tx_queue.pop_front() else {
@@ -615,13 +628,16 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
         }
     }
 
-    // Trim oversized pending queues under pressure.
+    // Trim oversized pending queues under pressure, dropping oldest entries at front
+    // so freshly emitted RST frames at the back are preserved.
     if st.device.tx_queue.len() > 64 {
-        st.device.tx_queue.truncate(64);
+        let excess = st.device.tx_queue.len() - 64;
+        st.device.tx_queue.drain(..excess);
         st.device.tx_queue.shrink_to_fit();
     }
     if st.device.rx_queue.len() > 64 {
-        st.device.rx_queue.truncate(64);
+        let excess = st.device.rx_queue.len() - 64;
+        st.device.rx_queue.drain(..excess);
         st.device.rx_queue.shrink_to_fit();
     }
     st.device.free_pool.clear();
@@ -632,7 +648,7 @@ pub unsafe extern "C" fn dsvpn_l4_purge_under_pressure(
 }
 
 
-/// Toggles dynamic low-memory mode (16 KiB per-direction / 32 KiB per-flow under iOS Jetsam pressure vs 32 KiB / 64 KiB full-bandwidth).
+/// Toggles dynamic low-memory mode (32 KiB per-direction / 64 KiB per-flow under iOS Jetsam pressure vs 64 KiB / 128 KiB full-bandwidth).
 #[no_mangle]
 pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabled: i32) {
     if stack.is_null() {
@@ -642,18 +658,23 @@ pub unsafe extern "C" fn dsvpn_l4_set_low_memory(stack: *mut DSVPNL4Stack, enabl
 }
 
 /// Dynamically updates the smoltcp TunDevice MTU (e.g. Wi-Fi 1380 -> Cellular 1280 downshift).
+/// Intentionally rebuilds `smoltcp::iface::Interface` so updated `DeviceCapabilities` take effect.
 #[no_mangle]
 pub unsafe extern "C" fn dsvpn_l4_set_mtu(stack: *mut DSVPNL4Stack, mtu: u16) {
     if stack.is_null() {
         return;
     }
-    (&mut *stack).device.mtu = (mtu as usize).clamp(576, 4096);
+    let st = &mut *stack;
+    let clamped = (mtu as usize).clamp(576, 4096);
+    if st.device.mtu != clamped {
+        st.device.mtu = clamped;
+        st.iface = DSVPNL4Stack::build_interface(&mut st.device, Instant::from_millis(st.last_poll_ms), st.local_v4);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dnat::internet_checksum;
     use crate::dnat::*;
     use crate::sni::*;
 

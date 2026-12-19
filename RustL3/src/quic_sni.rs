@@ -97,19 +97,19 @@ fn decrypt_quic_initial_plaintext(udp_payload: &[u8]) -> Option<Vec<u8>> {
     }
     pos += scid_len;
 
-    let token_len = read_varint(udp_payload, &mut pos)? as usize;
-    if token_len > 2048 || pos + token_len > udp_payload.len() {
+    let token_len = usize::try_from(read_varint(udp_payload, &mut pos)?).ok()?;
+    if token_len > 2048 || pos.checked_add(token_len).map_or(true, |end| end > udp_payload.len()) {
         return None;
     }
     pos += token_len;
 
-    let payload_len = read_varint(udp_payload, &mut pos)? as usize;
+    let payload_len = usize::try_from(read_varint(udp_payload, &mut pos)?).ok()?;
     let pn_offset = pos;
-    if payload_len < 20 || pn_offset + payload_len > udp_payload.len() {
+    if payload_len < 20 || pn_offset.checked_add(payload_len).map_or(true, |end| end > udp_payload.len()) {
         return None;
     }
-    let sample_offset = pn_offset + 4;
-    if sample_offset + 16 > udp_payload.len() {
+    let sample_offset = pn_offset.checked_add(4)?;
+    if sample_offset.checked_add(16).map_or(true, |end| end > udp_payload.len()) {
         return None;
     }
 
@@ -181,13 +181,13 @@ fn extract_crypto_frames_into(plaintext: &[u8], crypto_buf: &mut [u8], crypto_ma
         match ftype {
             0x00 | 0x01 => continue, // PADDING / PING
             0x06 => {
-                let Some(offset) = read_varint(plaintext, &mut fp).map(|v| v as usize) else {
+                let Some(offset) = read_varint(plaintext, &mut fp).and_then(|v| usize::try_from(v).ok()) else {
                     break;
                 };
-                let Some(len) = read_varint(plaintext, &mut fp).map(|v| v as usize) else {
+                let Some(len) = read_varint(plaintext, &mut fp).and_then(|v| usize::try_from(v).ok()) else {
                     break;
                 };
-                if fp + len > plaintext.len() {
+                if fp.checked_add(len).map_or(true, |end| end > plaintext.len()) {
                     break;
                 }
                 if offset < crypto_buf.len() {

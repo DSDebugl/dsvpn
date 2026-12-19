@@ -3,14 +3,27 @@ import SwiftUI
 /// Shared dark-frosted Bento design primitives for Settings and all secondary/tertiary pages.
 enum SettingsBentoMetrics {
     static let horizontalPadding: CGFloat = 16
-    static let topPadding: CGFloat = 10
-    static let bottomPadding: CGFloat = 28
-    static let sectionSpacing: CGFloat = 18
+    static let topPadding: CGFloat = 12
+    static let bottomPadding: CGFloat = 32
+    static let sectionSpacing: CGFloat = 20
     static let headerToCardSpacing: CGFloat = 8
     static let cardCornerRadius: CGFloat = 20
     static let rowHorizontalPadding: CGFloat = 16
-    static let rowVerticalPadding: CGFloat = 13
+    static let rowVerticalPadding: CGFloat = 13.5
     static let dividerLeading: CGFloat = 56
+}
+
+/// Unified spring tactile press feedback for cards, pills, and primary CTA buttons.
+struct DSTactileButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
+    var pressedOpacity: Double = 0.90
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .opacity(configuration.isPressed ? pressedOpacity : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.78), value: configuration.isPressed)
+    }
 }
 
 struct SettingsBentoBackground: View {
@@ -46,8 +59,8 @@ struct SettingsBentoCardBorder: View {
             .strokeBorder(
                 LinearGradient(
                     colors: isDark
-                        ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
-                        : [Color.black.opacity(0.06), Color.black.opacity(0.04)],
+                        ? [Color.white.opacity(0.16), Color.white.opacity(0.04)]
+                        : [Color.black.opacity(0.07), Color.black.opacity(0.03)],
                     startPoint: .top,
                     endPoint: .bottom
                 ),
@@ -70,7 +83,7 @@ struct SettingsBentoCardSurface: View {
                     SettingsBentoCardBorder()
                 }
             }
-            .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.05), radius: 12, y: 4)
+            .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.055), radius: 14, y: 5)
     }
 }
 
@@ -135,6 +148,51 @@ struct SettingsCheckCircle: View {
     }
 }
 
+/// Unified frosted-glass floating toast pill for transient feedback across light & dark mode.
+struct DSFloatingToast: View {
+    let text: String
+    var systemImage: String = "checkmark.circle.fill"
+    var tint: Color = DSTheme.emerald
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(tint)
+            Text(text)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Color(.label))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    Capsule()
+                        .fill(isDark ? Color(white: 0.16).opacity(0.42) : Color.white.opacity(0.55))
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            LinearGradient(
+                                colors: isDark
+                                    ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
+                                    : [Color.black.opacity(0.08), Color.black.opacity(0.04)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: 0.75
+                        )
+                )
+        )
+        .shadow(color: Color.black.opacity(isDark ? 0.36 : 0.10), radius: 12, y: 4)
+    }
+}
+
 struct SettingsBentoSection<Content: View>: View {
     let title: String?
     let footer: String?
@@ -154,7 +212,8 @@ struct SettingsBentoSection<Content: View>: View {
         VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
             if let title, !title.isEmpty {
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.footnote.weight(.semibold))
+                    .tracking(0.25)
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
             }

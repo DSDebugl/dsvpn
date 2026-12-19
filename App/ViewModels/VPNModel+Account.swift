@@ -1,9 +1,4 @@
 import Foundation
-import Network
-import NetworkExtension
-import Observation
-import SwiftUI
-import UIKit
 
 extension VPNModel {
     var activeAccountSummary: String {
@@ -17,11 +12,13 @@ extension VPNModel {
     }
 
     func refreshPersonalAccount() {
-        let activePersonal = personalAccounts.loadSafe(.awg) ?? personalAccounts.loadSafe(.wg)
+        let activePersonal = personalAccounts.loadSafe(settings.tunnelProtocol)
+            ?? personalAccounts.loadSafe(.awg)
+            ?? personalAccounts.loadSafe(.wg)
         personalAccount = activePersonal
         var list = personalAccountLibrary.loadAllSafe()
         if let activePersonal, activePersonal.isRegistered,
-           !list.contains(where: { $0.fingerprint == activePersonal.fingerprint || (!activePersonal.id.isEmpty && $0.id == activePersonal.id) }) {
+           !list.contains(where: { $0.identityFingerprint == activePersonal.identityFingerprint || (!activePersonal.id.isEmpty && $0.id == activePersonal.id) }) {
             list = (try? personalAccountLibrary.upsert(activePersonal)) ?? [activePersonal] + list
         }
         savedPersonalAccounts = list
@@ -29,10 +26,10 @@ extension VPNModel {
 
     func setAccountMode(_ mode: UserSettings.AccountMode) throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再切换节点账号。") }
+        refreshPersonalAccount()
         var value = settings
         value.accountMode = mode
         try applySettings(value)
-        refreshPersonalAccount()
     }
 
     func persistPersonalAccount(_ account: WARPAccount) throws {
@@ -45,15 +42,21 @@ extension VPNModel {
         if next != settings {
             try applySettings(next)
         } else {
+            preparationTask?.cancel()
+            secondaryProtocolTask?.cancel()
+            generation = UUID()
+            scanning = false
+            resumablePreparation = false
+            clearOptimizationCompletionBanner()
             completedOptimizationStage = nil
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
-            startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
+            startPreparation(allowOptimization: foreground)
         }
     }
 
     func selectPersonalAccount(_ account: WARPAccount) throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再切换节点账号。") }
-        if personalAccount?.fingerprint == account.fingerprint && settings.accountMode == .personal {
+        if personalAccount?.identityFingerprint == account.identityFingerprint && settings.accountMode == .personal {
             return
         }
         try personalAccounts.save(account.cloned(for: .awg))
@@ -64,9 +67,15 @@ extension VPNModel {
         if next != settings {
             try applySettings(next)
         } else {
+            preparationTask?.cancel()
+            secondaryProtocolTask?.cancel()
+            generation = UUID()
+            scanning = false
+            resumablePreparation = false
+            clearOptimizationCompletionBanner()
             completedOptimizationStage = nil
             cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
-            startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
+            startPreparation(allowOptimization: foreground)
         }
         let label = account.accountLabel.isEmpty ? account.origin.label : account.accountLabel
         message = "已切换至专属账号（\(label)）"
@@ -75,6 +84,9 @@ extension VPNModel {
     func loginZeroTrust(teamName: String, jwtToken: String) async throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再登录专属账号。") }
         let account = try await WARPRegistration().registerZeroTrust(teamName: teamName, jwtToken: jwtToken, kind: settings.tunnelProtocol)
+        guard !active else { throw WARPError.message("请先断开 VPN 连接后再登录专属账号。") }
+        personalAccountHomeSyncTask?.cancel()
+        personalAccountHomeSyncTask = nil
         try persistPersonalAccount(account)
         message = "Zero Trust 专属账号已绑定（\(account.accountLabel)）"
     }
@@ -82,6 +94,9 @@ extension VPNModel {
     func loginWarpPlus(licenseKey: String) async throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再绑定 WARP+ 密钥。") }
         let account = try await WARPRegistration().registerWarpPlus(licenseKey: licenseKey, kind: settings.tunnelProtocol)
+        guard !active else { throw WARPError.message("请先断开 VPN 连接后再绑定 WARP+ 密钥。") }
+        personalAccountHomeSyncTask?.cancel()
+        personalAccountHomeSyncTask = nil
         try persistPersonalAccount(account)
         message = "WARP+ 密钥已绑定（\(account.accountLabel)）"
     }
@@ -124,18 +139,27 @@ extension VPNModel {
                 Diagnostics.record("revoke device failed: \(error.localizedDescription)", process: "app")
             }
         }
-        let remaining = try personalAccountLibrary.remove(fingerprint: account.fingerprint)
+        guard !active else { throw WARPError.message("请先断开 VPN 连接后再退出账号。") }
+        personalAccountHomeSyncTask?.cancel()
+        personalAccountHomeSyncTask = nil
+        let remaining = try personalAccountLibrary.remove(identityFingerprint: account.identityFingerprint)
         savedPersonalAccounts = remaining
-        let removedActive = personalAccount?.fingerprint == account.fingerprint
+        let removedActive = personalAccount?.identityFingerprint == account.identityFingerprint
         if removedActive {
             if let fallback = remaining.first {
                 try personalAccounts.save(fallback.cloned(for: .awg))
                 try personalAccounts.save(fallback.cloned(for: .wg))
                 personalAccount = fallback
                 if settings.accountMode == .personal {
+                    preparationTask?.cancel()
+                    secondaryProtocolTask?.cancel()
+                    generation = UUID()
+                    scanning = false
+                    resumablePreparation = false
+                    clearOptimizationCompletionBanner()
                     completedOptimizationStage = nil
                     cache = nil; endpoints = []; results = [:]; trace = ""; errorMessage = nil
-                    startPreparation(allowOptimization: foreground && settings.autoConnectAfterOptimization)
+                    startPreparation(allowOptimization: foreground)
                 }
                 let label = fallback.accountLabel.isEmpty ? fallback.origin.label : fallback.accountLabel
                 message = remoteRevokeFailed
@@ -165,6 +189,38 @@ extension VPNModel {
         }
     }
 
+    func syncAndRefreshPersonalAccountFromHome() {
+        guard settings.accountMode == .personal else { return }
+        guard !syncingPersonalAccount, !scanning, !switching, !authorizingVPN, !measuring, !disconnectingForOptimization else { return }
+        guard let account = personalAccount, account.isRegistered else {
+            errorMessage = "当前未绑定专属账号，请先前往「设置 → 节点账号」登录或导入。"
+            return
+        }
+        errorMessage = nil
+        message = "正在从 Cloudflare 同步个人账号配置…"
+        let targetFingerprint = account.identityFingerprint
+        let syncToken = UUID()
+        personalAccountHomeSyncTaskToken = syncToken
+        personalAccountHomeSyncTask?.cancel()
+        personalAccountHomeSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.personalAccountHomeSyncTaskToken == syncToken {
+                    self.personalAccountHomeSyncTask = nil
+                }
+            }
+            if account.origin != .imported && !account.token.isEmpty {
+                await self.syncPersonalAccountStatusIfNeeded(force: true)
+            }
+            guard !Task.isCancelled,
+                  self.errorMessage == nil,
+                  self.settings.accountMode == .personal,
+                  self.personalAccount?.identityFingerprint == targetFingerprint else { return }
+            self.autoProtocolAttempted.removeAll()
+            self.startPreparation(force: true, allowOptimization: true, allowWhileConnected: self.connected)
+        }
+    }
+
     func syncPersonalAccountStatusIfNeeded(force: Bool = false) async {
         guard offlineSettingsRoot == nil,
               settings.accountMode == .personal,
@@ -174,7 +230,7 @@ extension VPNModel {
               !account.token.isEmpty,
               account.origin != .imported else { return }
 
-        let syncKey = "personal-device-sync.\(account.fingerprint)"
+        let syncKey = "personal-device-sync.\(account.identityFingerprint)"
         let now = Date().timeIntervalSince1970
         if !force {
             let last = AppGroupPreferences.shared.double(forKey: syncKey)
@@ -191,18 +247,23 @@ extension VPNModel {
                 break
             case .active(let updated, let changed):
                 AppGroupPreferences.shared.set(Date().timeIntervalSince1970, forKey: syncKey)
-                if changed, personalAccount?.fingerprint == account.fingerprint {
-                    try? personalAccounts.save(updated.cloned(for: .awg))
-                    try? personalAccounts.save(updated.cloned(for: .wg))
-                    if let list = try? personalAccountLibrary.upsert(updated) {
-                        savedPersonalAccounts = list
+                if changed, personalAccount?.identityFingerprint == account.identityFingerprint {
+                    do {
+                        try personalAccounts.save(updated.cloned(for: .awg))
+                        try personalAccounts.save(updated.cloned(for: .wg))
+                        savedPersonalAccounts = try personalAccountLibrary.upsert(updated)
+                    } catch {
+                        Diagnostics.record("personal account sync persist failed: \(error.localizedDescription)", process: "app")
                     }
                     personalAccount = updated
                     Diagnostics.record("personal account config synced from Cloudflare", process: "app")
                 }
             case .revoked(let code):
+                guard settings.accountMode == .personal,
+                      personalAccount?.identityFingerprint == account.identityFingerprint else { return }
                 Diagnostics.record("personal account revoked on Cloudflare (HTTP \(code))", process: "app")
-                errorMessage = "当前专属账号凭证已在 Cloudflare 服务端失效（HTTP \(code)），请前往「高级选项 → 节点账号」重新登录。"
+                let text: LocalizedText = "当前专属账号凭证已在 Cloudflare 服务端失效（HTTP \(code)），请前往「高级选项 → 节点账号」重新登录。"
+                errorMessage = text.localized(in: settings.language)
                 message = "专属账号已在服务端失效，请重新登录"
             }
         } catch {

@@ -7,32 +7,52 @@ struct TrafficRatioBar: View {
     let hasData: Bool
     var height: CGFloat = 5
     var isDark: Bool = false
+    var uploadFirst: Bool = false
 
     var body: some View {
         GeometryReader { geo in
             let width = geo.size.width
             let clamped = max(0, min(1, downloadRatio))
-            let gap: CGFloat = (hasData && clamped > 0.02 && clamped < 0.98) ? 2 : 0
+            let uploadRatio = 1.0 - clamped
+            let hasBoth = hasData && clamped > 0.001 && uploadRatio > 0.001
+            let gap: CGFloat = hasBoth ? 2 : 0
             let usable = max(0, width - gap)
-            let dlWidth = hasData ? max(clamped > 0 ? 4 : 0, usable * clamped) : 0
-            let ulWidth = hasData ? max(clamped < 1 ? 4 : 0, usable - dlWidth) : 0
+            let minSeg: CGFloat = uploadFirst ? 6 : 4
+            let ulWidthRaw = hasData ? (uploadRatio > 0.001 ? max(minSeg, usable * uploadRatio) : 0) : 0
+            let dlWidthRaw = hasData ? (clamped > 0.001 ? max(minSeg, usable * clamped) : 0) : 0
+            let ulWidth = uploadFirst ? min(usable, ulWidthRaw) : max(0, usable - min(usable, dlWidthRaw))
+            let dlWidth = uploadFirst ? max(0, usable - ulWidth) : min(usable, dlWidthRaw)
 
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
                 if hasData {
                     HStack(spacing: gap) {
-                        if dlWidth > 0 {
-                            Capsule()
-                                .fill(DSTheme.sapphire)
-                                .frame(width: min(width, dlWidth))
-                        }
-                        if ulWidth > 0 {
-                            Capsule()
-                                .fill(DSTheme.emerald)
-                                .frame(width: min(width, ulWidth))
+                        if uploadFirst {
+                            if ulWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.emerald)
+                                    .frame(width: min(width, ulWidth))
+                            }
+                            if dlWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.sapphire)
+                                    .frame(width: min(width, dlWidth))
+                            }
+                        } else {
+                            if dlWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.sapphire)
+                                    .frame(width: min(width, dlWidth))
+                            }
+                            if ulWidth > 0 {
+                                Capsule()
+                                    .fill(DSTheme.emerald)
+                                    .frame(width: min(width, ulWidth))
+                            }
                         }
                     }
+                    .animation(.easeInOut(duration: 0.35), value: downloadRatio)
                 }
             }
         }
@@ -43,8 +63,10 @@ struct TrafficRatioBar: View {
 struct TrafficStatsView: View {
     var model: VPNModel
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var selectedPeriod: UserSettings.TrafficDisplayPeriod
-    @State private var selectedDayLabel: String?
+    @State private var selectedDayKey: String?
+    @State private var runtimeTelemetry: TunnelRuntimeTelemetry?
 
     init(model: VPNModel) {
         self.model = model
@@ -65,40 +87,50 @@ struct TrafficStatsView: View {
     private struct ChartBarItem: Identifiable {
         let id: String
         let dayKey: String
-        let axisLabel: String
         let direction: String
         let megabytes: Double
     }
 
     private var chartItems: [ChartBarItem] {
         let series = dailySeries
-        let useWeekday = series.count <= 7
+        let dlLabel = t("下载")
+        let ulLabel = t("上传")
         var items: [ChartBarItem] = []
         items.reserveCapacity(series.count * 2)
         for rec in series {
-            let label = Self.axisLabel(for: rec.dayKey, useWeekday: useWeekday)
             items.append(ChartBarItem(
                 id: rec.dayKey + "-dl",
                 dayKey: rec.dayKey,
-                axisLabel: label,
-                direction: "下载",
+                direction: dlLabel,
                 megabytes: Double(rec.rxBytes) / 1_048_576.0
             ))
             items.append(ChartBarItem(
                 id: rec.dayKey + "-ul",
                 dayKey: rec.dayKey,
-                axisLabel: label,
-                direction: "上传",
+                direction: ulLabel,
                 megabytes: Double(rec.txBytes) / 1_048_576.0
             ))
         }
         return items
     }
 
+    private var visibleAxisDayKeys: [String] {
+        let keys = dailySeries.map(\.dayKey)
+        guard keys.count > 7 else { return keys }
+        let step = max(2, Int(ceil(Double(keys.count) / 6.0)))
+        var picked = stride(from: 0, to: keys.count, by: step).map { keys[$0] }
+        if let last = keys.last, picked.last != last {
+            if let prevIdx = keys.firstIndex(of: picked.last ?? ""), keys.count - 1 - prevIdx < max(2, step / 2) {
+                picked.removeLast()
+            }
+            picked.append(last)
+        }
+        return picked
+    }
+
     private var selectedRecord: DailyTrafficRecord? {
-        guard let selectedDayLabel else { return nil }
-        let useWeekday = dailySeries.count <= 7
-        return dailySeries.first { Self.axisLabel(for: $0.dayKey, useWeekday: useWeekday) == selectedDayLabel }
+        guard let selectedDayKey else { return nil }
+        return dailySeries.first { $0.dayKey == selectedDayKey }
     }
 
     private var nonEmptyRecentDays: [DailyTrafficRecord] {
@@ -114,13 +146,16 @@ struct TrafficStatsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: selectedPeriod) { _, _ in selectedDayLabel = nil }
+                .onChange(of: selectedPeriod) { _, _ in selectedDayKey = nil }
 
                 if !model.settings.trafficStatsEnabled {
                     pausedBanner
                 }
 
                 heroSummaryCard
+                if model.connected, let runtimeTelemetry, runtimeTelemetry.isFresh {
+                    runtimeTelemetryCard(runtimeTelemetry)
+                }
                 dailyTrendCard
 
                 if model.settings.trafficSplitNetworkType {
@@ -138,6 +173,18 @@ struct TrafficStatsView: View {
         .background(SettingsBentoBackground())
         .scrollIndicators(.hidden)
         .navigationTitle(t("流量统计"))
+        .task(id: "\(model.connected)-\(scenePhase == .active)") {
+            guard model.connected else {
+                runtimeTelemetry = nil
+                return
+            }
+            runtimeTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+            while !Task.isCancelled && model.connected && scenePhase == .active {
+                do { try await Task.sleep(for: .seconds(5)) } catch { break }
+                if Task.isCancelled { break }
+                runtimeTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+            }
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -153,14 +200,16 @@ struct TrafficStatsView: View {
         .onChange(of: model.settings.trafficDisplayPeriod) { _, newValue in
             selectedPeriod = newValue
         }
-        .task {
+        .task(id: "\(model.connected)-\(model.settings.trafficStatsEnabled)-\(scenePhase == .active)") {
+            await model.refreshTrafficStatsAsync()
+            guard scenePhase == .active && model.connected && model.settings.trafficStatsEnabled else { return }
             while !Task.isCancelled {
-                TrafficStatsStore.shared.touchViewerHeartbeat()
-                model.refreshTrafficStats()
+                await Task.detached(priority: .utility) { TrafficStatsStore.shared.touchViewerHeartbeat() }.value
+                if Task.isCancelled { break }
+                await model.refreshTrafficStatsAsync()
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     private var pausedBanner: some View {
@@ -185,7 +234,7 @@ struct TrafficStatsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if selectedPeriod == .month {
-                    Text("结算日 每月 \(model.settings.trafficBillingDay) 日")
+                    Text("\(t("结算日")) · \(t("每月")) \(model.settings.trafficBillingDay) \(t("日"))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -268,18 +317,18 @@ struct TrafficStatsView: View {
 
             Chart(chartItems) { item in
                 BarMark(
-                    x: .value("日期", item.axisLabel),
+                    x: .value(t("日期"), item.dayKey),
                     y: .value("MB", item.megabytes)
                 )
-                .foregroundStyle(by: .value("方向", item.direction))
+                .foregroundStyle(by: .value(t("方向"), item.direction))
                 .cornerRadius(3)
             }
             .chartForegroundStyleScale([
-                "下载": DSTheme.sapphire,
-                "上传": DSTheme.emerald
+                t("下载"): DSTheme.sapphire,
+                t("上传"): DSTheme.emerald
             ])
             .chartLegend(.hidden)
-            .chartXSelection(value: $selectedDayLabel)
+            .chartXSelection(value: $selectedDayKey)
             .chartYAxis {
                 AxisMarks(position: .trailing, values: .automatic(desiredCount: 4)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -294,10 +343,11 @@ struct TrafficStatsView: View {
                 }
             }
             .chartXAxis {
-                AxisMarks { value in
+                let useWeekday = dailySeries.count <= 7
+                AxisMarks(values: visibleAxisDayKeys) { value in
                     AxisValueLabel {
-                        if let text = value.as(String.self) {
-                            Text(text)
+                        if let key = value.as(String.self) {
+                            Text(Self.axisLabel(for: key, useWeekday: useWeekday, language: model.settings.language))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -330,12 +380,19 @@ struct TrafficStatsView: View {
                 .foregroundStyle(.primary)
 
             GeometryReader { geo in
-                let width = geo.size.width
-                let ratio = summary.wifiRatio
-                let gap: CGFloat = (total > 0 && ratio > 0.02 && ratio < 0.98) ? 2 : 0
+                let width = max(0, geo.size.width)
+                let ratio = min(1, max(0, summary.wifiRatio))
+                let hasWifi = total > 0 && ratio > 0
+                let hasCell = total > 0 && ratio < 1
+                let gap: CGFloat = (hasWifi && hasCell && ratio > 0.02 && ratio < 0.98 && width > 2) ? 2 : 0
                 let usable = max(0, width - gap)
-                let wWidth = total > 0 ? max(ratio > 0 ? 4 : 0, usable * ratio) : 0
-                let cWidth = total > 0 ? max(ratio < 1 ? 4 : 0, usable - wWidth) : 0
+                let minSeg = min(4, usable / 2)
+                let wWidth: CGFloat = hasWifi && hasCell
+                    ? min(max(minSeg, usable * ratio), max(0, usable - minSeg))
+                    : (hasWifi ? usable : 0)
+                let cWidth: CGFloat = hasWifi && hasCell
+                    ? max(0, usable - wWidth)
+                    : (hasCell ? usable : 0)
 
                 ZStack(alignment: .leading) {
                     Capsule().fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
@@ -383,7 +440,7 @@ struct TrafficStatsView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary)
 
-            ForEach(Array(nonEmptyRecentDays.prefix(14).enumerated()), id: \.element.id) { idx, rec in
+            ForEach(Array(nonEmptyRecentDays.prefix(31).enumerated()), id: \.element.id) { idx, rec in
                 if idx > 0 {
                     Divider().opacity(isDark ? 0.25 : 0.6)
                 }
@@ -406,33 +463,128 @@ struct TrafficStatsView: View {
         .background(cardSurface(cornerRadius: 20))
     }
 
-    private func cardSurface(cornerRadius: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(isDark ? Color(red: 0.11, green: 0.11, blue: 0.12) : Color(.secondarySystemGroupedBackground))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.04), lineWidth: 0.5)
-            )
+    private func rssTierColor(_ tier: TunnelRuntimeTelemetry.MemoryTier) -> Color {
+        switch tier {
+        case .normal: return DSTheme.emerald
+        case .elevated: return .orange
+        case .critical: return .red
+        }
     }
 
-    private static func axisLabel(for dayKey: String, useWeekday: Bool) -> String {
+    private func rssTierLabel(_ tier: TunnelRuntimeTelemetry.MemoryTier) -> String {
+        switch tier {
+        case .normal: return t("正常")
+        case .elevated: return t("偏高")
+        case .critical: return t("警戒")
+        }
+    }
+
+    private func runtimeTelemetryCard(_ tel: TunnelRuntimeTelemetry) -> some View {
+        let tierColor = rssTierColor(tel.memoryTier)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "cpu")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(tierColor)
+                Text(t("内核内存与出口遥测"))
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Text(String(format: "%.1f / 50 MiB · %@", tel.rssMiB.isFinite ? tel.rssMiB : 0, rssTierLabel(tel.memoryTier)))
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(tierColor)
+            }
+
+            // 3-tier RSS watermark bar (0-26 MiB green / 26-32 MiB amber / 32-50 MiB red)
+            GeometryReader { geo in
+                let w = geo.size.width
+                let fill = max(4, w * tel.rssFillFraction)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
+                    Capsule()
+                        .fill(tierColor)
+                        .frame(width: min(w, fill))
+                }
+            }
+            .frame(height: 6)
+
+            if !tel.anytlsOutbounds.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(tel.anytlsOutbounds) { item in
+                        HStack(alignment: .center, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.outboundID == 0 ? t("主通道") : "#\(item.outboundID)")
+                                        .font(.caption2.weight(.bold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(DSTheme.sapphire.opacity(0.14)))
+                                        .foregroundStyle(DSTheme.sapphire)
+                                    Text(item.label)
+                                        .font(.caption.weight(.semibold))
+                                        .lineLimit(1)
+                                }
+                                Text("TLS \(item.activeTLSSessions) · " + t("流") + " \(item.activeMuxStreams) · UoT(\((item.uotDowngradeState).uppercased())) NAT \(item.activeUoTNAT) · " + t("QUIC降级") + " \(item.icmp443Rejects)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            Text(item.breakerState == "open" ? t("熔断") : t("健康"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(item.breakerState == "open" ? .red : DSTheme.emerald)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(cardSurface(cornerRadius: 20))
+    }
+
+    private func cardSurface(cornerRadius: CGFloat) -> some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: isDark
+                                ? [Color.white.opacity(0.16), Color.white.opacity(0.04)]
+                                : [Color.black.opacity(0.07), Color.black.opacity(0.03)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.055), radius: 14, y: 5)
+    }
+
+    @MainActor private static var weekdayFormatters: [String: DateFormatter] = [:]
+
+    @MainActor
+    private static func axisLabel(for dayKey: String, useWeekday: Bool, language: AppLanguage) -> String {
         guard let date = TrafficStats.date(from: dayKey) else { return String(dayKey.suffix(5)) }
         if useWeekday {
-            let wd = Calendar.current.component(.weekday, from: date)
-            switch wd {
-            case 1: return "周日"
-            case 2: return "周一"
-            case 3: return "周二"
-            case 4: return "周三"
-            case 5: return "周四"
-            case 6: return "周五"
-            case 7: return "周六"
-            default: return String(dayKey.suffix(2))
-            }
+            let localeID = language.locale.identifier
+            let df = weekdayFormatters[localeID] ?? {
+                let f = DateFormatter()
+                f.locale = language.locale
+                f.dateFormat = "EEE"
+                weekdayFormatters[localeID] = f
+                return f
+            }()
+            return df.string(from: date)
         }
         let parts = dayKey.split(separator: "-")
         guard parts.count == 3, let day = Int(parts[2]) else { return String(dayKey.suffix(2)) }
-        return "\(day)日"
+        let langCode = language.locale.language.languageCode?.identifier ?? ""
+        if langCode == "zh" || langCode == "ja" {
+            return "\(day)日"
+        }
+        return "\(day)"
     }
 
     private static func yAxisLabel(megabytes: Double) -> String {
@@ -447,9 +599,9 @@ struct TrafficStatsView: View {
 struct TrafficStatsSettingsView: View {
     var model: VPNModel
 
-    private enum ClearAction: Identifiable {
+    private enum ClearAction: String, Identifiable {
         case today, month, all
-        var id: Int { hashValue }
+        var id: String { rawValue }
         var title: LocalizedText {
             switch self {
             case .today: return "清除今日流量？"
@@ -489,7 +641,7 @@ struct TrafficStatsSettingsView: View {
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Color(.label))
                             Spacer(minLength: 10)
-                            Toggle("", isOn: setting(\.trafficStatsEnabled))
+                            Toggle(t("开启流量统计"), isOn: setting(\.trafficStatsEnabled))
                                 .labelsHidden()
                                 .tint(DSTheme.sapphire)
                         }
@@ -559,7 +711,7 @@ struct TrafficStatsSettingsView: View {
                                 .font(.body.weight(.medium))
                                 .foregroundStyle(Color(.label))
                             Spacer(minLength: 10)
-                            Toggle("", isOn: setting(\.trafficSplitNetworkType))
+                            Toggle(t("区分 Wi-Fi 与蜂窝"), isOn: setting(\.trafficSplitNetworkType))
                                 .labelsHidden()
                                 .tint(DSTheme.sapphire)
                         }
@@ -609,9 +761,9 @@ struct TrafficStatsSettingsView: View {
                 Button(t("取消"), role: .cancel) { activeAlert = nil }
                 Button(t("确认清除"), role: .destructive) {
                     switch action {
-                    case .today: model.clearTodayTraffic()
-                    case .month: model.clearCurrentMonthTraffic()
-                    case .all: model.clearAllTraffic()
+                    case .today: DSHaptics.warning(); model.clearTodayTraffic()
+                    case .month: DSHaptics.warning(); model.clearCurrentMonthTraffic()
+                    case .all: DSHaptics.warning(); model.clearAllTraffic()
                     }
                     activeAlert = nil
                 }
@@ -623,11 +775,10 @@ struct TrafficStatsSettingsView: View {
         } message: {
             switch activeAlert {
             case .clear(let action): Text(t(action.message))
-            case .validation(let msg): Text(msg)
+            case .validation(let msg): Text(t(LocalizedText(msg)))
             case nil: Text("")
             }
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     private var chevronIcon: some View {

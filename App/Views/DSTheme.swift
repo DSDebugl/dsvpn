@@ -11,24 +11,20 @@ enum DSTheme {
             : UIColor(red: 0.06, green: 0.73, blue: 0.51, alpha: 1)
     })
 
-    static let connectedGradient = LinearGradient(
-        colors: [sapphire, cyan, emerald],
-        startPoint: .topLeading,
-        endPoint: .bottomTrailing
-    )
-
-    static let disconnectedGradient = LinearGradient(
-        colors: [Color(.systemGray4), Color(.systemGray3)],
-        startPoint: .top,
-        endPoint: .bottom
-    )
-
     static func latencyColor(_ ms: Int?) -> Color {
         guard let ms else { return .secondary }
         if ms < 0 { return .red }
         if ms < 120 { return emerald }
         if ms < 250 { return .orange }
         return .red
+    }
+
+    static func latencyQualityLabel(_ ms: Int?) -> LocalizedText {
+        guard let ms else { return "未测" }
+        if ms < 0 { return "超时" }
+        if ms < 120 { return "极佳" }
+        if ms < 250 { return "良好" }
+        return "较慢"
     }
 }
 

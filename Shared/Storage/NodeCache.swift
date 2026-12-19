@@ -13,15 +13,18 @@ struct NodeCache: Codable, Equatable, Sendable {
     private var family: IPAddressFamily?
     private var measurementFingerprint: String?
     private var sampleCount: Int?
+    private var strength: UserSettings.Strength?
     private var qualityProfile: ProbeQualityProfile?
     var addressFamily: IPAddressFamily { family ?? .ipv4 }
     private var measuredStrength: UserSettings.Strength? { UserSettings.Strength.allCases.first { $0.rounds == sampleCount } }
 
     init(account: WARPAccount, results: [ProbeResult], now: Date, family: IPAddressFamily = .ipv4, settings: UserSettings? = nil, previous: NodeCache? = nil) throws {
+        var dedupSeen = Set<String>()
         let usable = results.filter { result in
             result.endpoint.kind == account.kind && result.endpoint.family == family && result.endpoint.isValid && result.median != nil
                 && (settings.map { result.qualifies(settings: $0) } ?? (result.samples.count == 3))
         }.sorted(by: ProbeResult.isBetter)
+        .filter { dedupSeen.insert($0.endpoint.id).inserted }
         guard account.isRegistered, !usable.isEmpty else { throw WARPError.message("没有通过完整验证的节点，未更新缓存。") }
         schema = settings == nil ? 1 : 5
         kind = account.kind; accountFingerprint = account.fingerprint
@@ -32,7 +35,7 @@ struct NodeCache: Codable, Equatable, Sendable {
         createdAt = now
         expiresAt = settings?.cacheExpiry(from: oldestRetainedMeasurement ?? now) ?? now.addingTimeInterval(Self.lifetime)
         self.family = family; qualityProfile = nil
-        measurementFingerprint = settings?.measurementFingerprint; sampleCount = settings?.strength.minimumRounds
+        measurementFingerprint = settings?.measurementFingerprint; sampleCount = settings?.strength.minimumRounds; strength = settings?.strength
     }
 
     static func isRecentHistory(_ result: ProbeResult, now: Date) -> Bool {
@@ -41,6 +44,7 @@ struct NodeCache: Codable, Equatable, Sendable {
     }
 
     fileprivate var optimizationStrength: UserSettings.Strength? {
+        if let strength { return strength }
         if schema == 5 { return UserSettings.Strength.allCases.first { $0.minimumRounds == sampleCount } }
         return qualityProfile?.strength ?? measuredStrength
     }
@@ -50,9 +54,9 @@ struct NodeCache: Codable, Equatable, Sendable {
     private var hasValidRecordedExpiry: Bool {
         if expiresAt == .distantFuture { return true }
         let duration = expiresAt.timeIntervalSince(oldestRetainedMeasurement ?? createdAt)
-        if duration == 6 * 3600 || duration == 12 * 3600 { return true }
+        if abs(duration - 6 * 3600) < 1.0 || abs(duration - 12 * 3600) < 1.0 { return true }
         let days = duration / UserSettings.secondsPerDay
-        return days >= 1 && days <= Double(UserSettings.validCacheDays.upperBound) && days.rounded() == days
+        return days >= 0.9999 && days <= Double(UserSettings.validCacheDays.upperBound) + 1e-4 && abs(days.rounded() - days) < 1e-4
     }
 
     func canExport(for account: WARPAccount, family: IPAddressFamily) -> Bool {
@@ -76,8 +80,10 @@ struct NodeCache: Codable, Equatable, Sendable {
         }
         guard canExport(for: account, family: family), hasValidRecordedExpiry else { return false }
         if configuration.cacheNeverExpires { return true }
-        return measurementFingerprint == configuration.measurementFingerprint && now >= createdAt && now < expiry(settings: configuration)
-            && schema == 5 && sampleCount == configuration.strength.minimumRounds
+        guard schema == 5,
+              measurementFingerprint == configuration.measurementFingerprint,
+              sampleCount == configuration.strength.minimumRounds else { return false }
+        return now >= createdAt && now < expiry(settings: configuration)
     }
 }
 
@@ -105,7 +111,7 @@ struct NodeCacheStore: NodeCacheStoring {
 
     private func url(_ kind: WARPProtocol, family: IPAddressFamily) throws -> URL {
         let directory = try directory()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         return directory.appendingPathComponent("\(kind.storageKey())\(family == .ipv6 ? "-ipv6" : "").json")
     }
     func load(_ kind: WARPProtocol) throws -> NodeCache? {
@@ -123,6 +129,23 @@ struct NodeCacheStore: NodeCacheStoring {
         guard cache.schema == 5, let strength = cache.optimizationStrength else { return }
         do { try historyStore(strength: strength).write(cache) }
         catch { Diagnostics.record("could not save node optimization history: \(error.localizedDescription)", process: "app") }
+        pruneExpiredHistoryFiles()
+    }
+
+    private func pruneExpiredHistoryFiles(maxAge: TimeInterval = 7 * 24 * 3600) {
+        guard let historyRoot = try? directory().appendingPathComponent("history") else { return }
+        let fm = FileManager.default
+        guard let tiers = try? fm.contentsOfDirectory(at: historyRoot, includingPropertiesForKeys: nil) else { return }
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        for tierDir in tiers {
+            guard let files = try? fm.contentsOfDirectory(at: tierDir, includingPropertiesForKeys: [.contentModificationDateKey]) else { continue }
+            for file in files where file.pathExtension == "json" {
+                if let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
+                   modDate < cutoff {
+                    try? fm.removeItem(at: file)
+                }
+            }
+        }
     }
 
     private func flockURL() throws -> URL {

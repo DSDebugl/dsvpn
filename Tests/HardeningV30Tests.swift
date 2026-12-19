@@ -5,12 +5,12 @@ final class HardeningV30Tests: XCTestCase {
     func testSmartPathMTUAutoSelectionAndExplicitOverride() {
         var settings = UserSettings()
         settings.mtu = 0
-        // Backward-compatible property stays 1280
-        XCTAssertEqual(settings.effectiveMTU, 1280)
-        // Safe path MTU: unified 1280 across Wi-Fi and cellular to prevent PMTU blackhole stalls
-        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1280)
+        // Backward-compatible property defaults to 1380 (Wi-Fi / desktop-class default)
+        XCTAssertEqual(settings.effectiveMTU, 1380)
+        // Smart path MTU: 1380 on Wi-Fi for higher throughput, 1280 on cellular to avoid carrier fragmentation
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: true), 1380)
         XCTAssertEqual(settings.effectiveMTU(for: .ipv4, isWiFi: false), 1280)
-        XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: true), 1280)
+        XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: true), 1380)
         XCTAssertEqual(settings.effectiveMTU(for: .ipv6, isWiFi: false), 1280)
 
         settings.mtu = 1420
@@ -112,12 +112,14 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(ids.contains(RuleSubscription.presetOverseasProxyID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetTelegramCIDRID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetAIRulesID))
+        XCTAssertTrue(ids.contains(RuleSubscription.presetAppleID))
         XCTAssertTrue(ids.contains(RuleSubscription.presetAdBlockID))
         XCTAssertFalse(ids.contains(RuleSubscription.presetCNDirectDomainID))
         XCTAssertFalse(ids.contains(RuleSubscription.builtInGeoIPCNID))
         let byID = Dictionary(uniqueKeysWithValues: cfg.subscriptions.map { ($0.id, $0.url) })
         XCTAssertEqual(byID[RuleSubscription.presetAdBlockID], "https://cdn.jsdelivr.net/gh/TG-Twilight/AWAvenue-Ads-Rule@main/Filters/AWAvenue-Ads-Rule-Clash-Classical.yaml")
         XCTAssertEqual(byID[RuleSubscription.presetAIRulesID], "https://ruleset-mirror.skk.moe/Clash/non_ip/ai.txt")
+        XCTAssertEqual(byID[RuleSubscription.presetAppleID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt")
         XCTAssertEqual(byID[RuleSubscription.presetOverseasProxyID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/proxy.txt")
         XCTAssertEqual(byID[RuleSubscription.presetTelegramCIDRID], "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/telegramcidr.txt")
     }
@@ -287,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "3.1.0")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.21")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -334,19 +336,30 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertFalse(excluded.contains("223.5.5.5"))
         XCTAssertFalse(excluded.contains("119.29.29.29"))
 
-        // Split mode with FINAL = DIRECT in strict privacy mode still keeps kernel-bypass
-        // for domestic traffic and excludes domestic DNS resolvers.
+        // Split mode with FINAL = DIRECT in strict privacy mode enforces full-capture Kill Switch
+        // (no domestic DNS bypass); standard privacy mode uses kernel-bypass and excludes domestic DNS.
         let directCompiled = CompiledPacketFilter.make(finalAction: .direct, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "")
         let directIdx = try SplitRuleIndex(data: SplitRuleIndex.encode(directCompiled))
         let strictDirectSettings = try TunnelNetworkSettings.makeNativeL3(
             endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
             preferences: strictSplit, policy: .split(directIdx), useL4FakeIP: true
         )
-        let directIncluded = strictDirectSettings.ipv4Settings?.includedRoutes?.map(\.destinationAddress) ?? []
         let directExcluded = strictDirectSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
-        XCTAssertTrue(directIncluded.contains("198.18.0.0"))
-        XCTAssertTrue(directExcluded.contains("223.5.5.5"))
-        XCTAssertTrue(directExcluded.contains("119.29.29.29"))
+        XCTAssertTrue(directExcluded.contains("127.0.0.0"))
+        XCTAssertFalse(directExcluded.contains("223.5.5.5"))
+        XCTAssertFalse(directExcluded.contains("119.29.29.29"))
+
+        var stdSplit = strictSplit
+        stdSplit.privacyMode = .standard
+        let stdDirectSettings = try TunnelNetworkSettings.makeNativeL3(
+            endpoint: WARPEndpoint.fixtures[0], account: account, mtu: 1280,
+            preferences: stdSplit, policy: .split(directIdx), useL4FakeIP: true
+        )
+        let stdDirectIncluded = stdDirectSettings.ipv4Settings?.includedRoutes?.map(\.destinationAddress) ?? []
+        let stdDirectExcluded = stdDirectSettings.ipv4Settings?.excludedRoutes?.map(\.destinationAddress) ?? []
+        XCTAssertTrue(stdDirectIncluded.contains("198.18.0.0"))
+        XCTAssertTrue(stdDirectExcluded.contains("223.5.5.5"))
+        XCTAssertTrue(stdDirectExcluded.contains("119.29.29.29"))
 
         // P1-2: Custom DNS set to 223.5.5.5 must not be excluded by direct DNS bypass routes.
         var customDirectDNS = UserSettings()
@@ -364,10 +377,10 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(customExcluded.contains("223.6.6.6"))
     }
 
-    func testDomesticFamousDomainsFallbackDirectWithoutIPv6Leak() {
+    func testDomesticFamousDomainsFallbackDirectWithoutIPv6Leak() throws {
         let compiled = CompiledPacketFilter.make(finalAction: .direct, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r1")
-        let index = try! SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
-        let filter = L3PacketFilterRuntime(compiled: index, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+        let index = try SplitRuleIndex(data: SplitRuleIndex.encode(compiled))
+        let filter = L3PacketFilterRuntime(index: index, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
 
         func makeIPv6DNSQuery(domain: String, qtype: UInt16) -> Data {
             var dns = Data([0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
@@ -405,8 +418,8 @@ final class HardeningV30Tests: XCTestCase {
 
         // Pure FINAL policy: .cn domains must NOT be hardcoded to direct when FINAL = .reject.
         let rejectCompiled = CompiledPacketFilter.make(finalAction: .reject, ips: [[], [], []], groups: [], names: [nil, nil, nil], revision: "r2")
-        let rejectIdx = try! SplitRuleIndex(data: SplitRuleIndex.encode(rejectCompiled))
-        let rejectFilter = L3PacketFilterRuntime(compiled: rejectIdx, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
+        let rejectIdx = try SplitRuleIndex(data: SplitRuleIndex.encode(rejectCompiled))
+        let rejectFilter = L3PacketFilterRuntime(index: rejectIdx, isGlobalMode: false, useFakeIP: true, useIPv6FakeIP: false)
         XCTAssertNil(rejectFilter.matchDomainForSNI("example.cn"))
         if case .localReply = rejectFilter.evaluateOutbound(makeIPv6DNSQuery(domain: "example.cn", qtype: 1)) {} else {
             XCTFail("Expected NXDOMAIN localReply for unmatched .cn when FINAL = .reject")
@@ -517,8 +530,26 @@ final class HardeningV30Tests: XCTestCase {
         try store.saveConfigChecked(legacy)
         let migrated = store.loadConfig()
         XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
-        XCTAssertEqual(migrated.subscriptions.last?.id, RuleSubscription.logCustomGroupID)
         XCTAssertEqual(migrated.subscriptions.first?.id, RuleSubscription.presetAdBlockID)
+        XCTAssertEqual(migrated.subscriptions.dropFirst().first?.id, RuleSubscription.logCustomGroupID)
+    }
+
+    func testPresetSeedV8RestoresAppleDirectBeforeOverseasProxy() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-seed-v8-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        var legacy = SplitRuleConfig.default()
+        legacy.presetSeedVersion = 7
+        legacy.subscriptions.removeAll { $0.id == RuleSubscription.presetAppleID }
+        let store = SplitRuleStore(home: tmp)
+        try store.saveConfigChecked(legacy)
+        let migrated = store.loadConfig()
+        XCTAssertEqual(migrated.presetSeedVersion, SplitRuleConfig.currentPresetSeedVersion)
+        let appleIdx = try XCTUnwrap(migrated.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetAppleID }))
+        let overseasIdx = try XCTUnwrap(migrated.subscriptions.firstIndex(where: { $0.id == RuleSubscription.presetOverseasProxyID }))
+        XCTAssertLessThan(appleIdx, overseasIdx)
+        XCTAssertEqual(migrated.subscriptions[appleIdx].action, .direct)
+        XCTAssertEqual(migrated.subscriptions[appleIdx].url, "https://cdn.jsdelivr.net/gh/Loyalsoldier/clash-rules@release/apple.txt")
     }
 
     func testV3084MemoryBudgetsAndAsyncSwitchTransaction() throws {
@@ -552,5 +583,24 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertEqual(RouteCaptureMode.kernelBypass(included: 120, budget: 1500, truncatedReject: 0).summary, "kernel-bypass(included=120/1500)")
         XCTAssertEqual(RouteCaptureMode.kernelBypass(included: 1500, budget: 1500, truncatedReject: 14).summary, "kernel-bypass(included=1500/1500, truncatedReject=14)")
         XCTAssertEqual(RouteCaptureMode.fullCapture(reason: "proxy-cidr-overflow").summary, "full-capture(reason=proxy-cidr-overflow)")
+    }
+
+    func testApplePresetOptionalPushDirectIncludesPushSubdomain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-apple-push-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = SplitRuleStore(home: dir)
+        var appleWithoutPush = RuleSubscription.defaultAppleDirect()
+        appleWithoutPush.includeApplePushDirect = false
+        let cfgOff = SplitRuleConfig(subscriptions: [appleWithoutPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
+        let compiledOff = try store.compileAndPublish(config: cfgOff)
+        XCTAssertFalse(compiledOff.effectiveDomainGroups.contains { $0.suffix.contains("push.apple.com") })
+
+        var appleWithPush = RuleSubscription.defaultAppleDirect()
+        appleWithPush.includeApplePushDirect = true
+        let cfgOn = SplitRuleConfig(subscriptions: [appleWithPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
+        let compiledOn = try store.compileAndPublish(config: cfgOn)
+        XCTAssertTrue(compiledOn.effectiveDomainGroups.contains { group in group.action == RuleAction.direct && group.suffix.contains("push.apple.com") })
     }
 }

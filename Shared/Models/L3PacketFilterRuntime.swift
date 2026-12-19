@@ -25,24 +25,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
 
     private struct LogState {
         var nextSeqID: UInt64 = 1
-        var logVersion: UInt64 = 0
         var logEntries: [SplitRuleLogEntry] = []
-        var proxyCount = 0
-        var directCount = 0
-        var rejectCount = 0
-        var ipToDomain: [UInt32: String] = [:]
-        var dnsCacheOrder: [UInt32] = []
         var activeFlows: [FlowKey: UInt64] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
-        var recentDirectDNS: [String: TimeInterval] = [:]
         // Stable set of domestic IPs learned from in-tunnel traffic. Kernel excludedRoutes
         // consumes this bounded list; the full rule index stays in the data plane.
         var directIPSet: [UInt32] = []
         var directIPSetLookup = Set<UInt32>()
         var directIPCandidateHits: [UInt32: Int] = [:]
-        var directIPVersion: UInt64 = 0
-        var proxyIPSet: [UInt32] = []
-        var proxyIPSetLookup = Set<UInt32>()
         // O(1) per-FakeIP policy decision caches (safe because `index` is immutable per runtime instance).
         var fakeIPv4DecisionCache: [UInt32: (action: RuleAction, detail: String)] = [:]
         var fakeIPv6DecisionCache: [Data: (action: RuleAction, detail: String)] = [:]
@@ -54,6 +44,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     let useIPv6FakeIP: Bool
     let blockExternalDNS: Bool
     let allowedPlainDNSIPs: Set<UInt32>
+    let allowedPlainDNSIPv6s: Set<Data>
     let allowedDoTIPv4s: Set<UInt32>
     let allowedDoTIPv6s: Set<Data>
     let fakeIPPool = FakeIPPool()
@@ -61,12 +52,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private let index: SplitRuleIndex?
     private let stateLock = OSAllocatedUnfairLock(initialState: LogState())
     private let maxLogEntries = 200
-    private let maxDNSCache = 256
     private let maxDirectIPSet = 235
     private let maxDirectIPCandidateHits = 1024
     private let directIPEvictHits = 3
 
-    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
+    init(index: SplitRuleIndex, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedPlainDNSIPv6s: Set<Data> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
         self.index = index
         self.finalAction = index.finalAction
         self.isGlobalMode = isGlobalMode
@@ -74,12 +64,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
         self.allowedPlainDNSIPs = allowedPlainDNSIPs
+        self.allowedPlainDNSIPv6s = allowedPlainDNSIPv6s
         self.allowedDoTIPv4s = allowedDoTIPv4s
         self.allowedDoTIPv6s = allowedDoTIPv6s
     }
 
     /// Compatibility for small in-memory callers. Production split mode opens the file mapping.
-    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
+    init(compiled: CompiledPacketFilter, isGlobalMode: Bool = false, useFakeIP: Bool = false, useIPv6FakeIP: Bool = false, blockExternalDNS: Bool = false, allowedPlainDNSIPs: Set<UInt32> = [], allowedPlainDNSIPv6s: Set<Data> = [], allowedDoTIPv4s: Set<UInt32> = [], allowedDoTIPv6s: Set<Data> = []) {
         let loaded = isGlobalMode ? nil : (try? SplitRuleIndex(data: SplitRuleIndex.encode(compiled)))
         self.index = loaded
         self.finalAction = isGlobalMode ? .proxy : (loaded?.finalAction ?? .reject)
@@ -88,6 +79,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         self.useIPv6FakeIP = useIPv6FakeIP && useFakeIP && !isGlobalMode
         self.blockExternalDNS = blockExternalDNS
         self.allowedPlainDNSIPs = allowedPlainDNSIPs
+        self.allowedPlainDNSIPv6s = allowedPlainDNSIPv6s
         self.allowedDoTIPv4s = allowedDoTIPv4s
         self.allowedDoTIPv6s = allowedDoTIPv6s
     }
@@ -135,58 +127,24 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return index.domainMatch(host)
     }
 
-    /// Promotes a single real IPv4 address (e.g. discovered via SNI dynamic steering on HTTPDNS traffic)
-    /// into the stable domestic direct-IP table.
-    func learnDirectIP(_ ip: UInt32) {
-        stateLock.withLock { st in
-            learnDirectIPsLocked([ip], st: &st)
-        }
-    }
-
     func isLearnedDirectIP(_ ip: UInt32) -> Bool {
         stateLock.withLock { $0.directIPSetLookup.contains(ip) }
     }
 
-    /// Promotes a real IPv4 address discovered via SNI sniffing on direct-candidate traffic
-    /// (e.g. YouTube/Google QUIC or HTTPDNS) into the proxy override set.
-    func learnProxyIP(_ ip: UInt32) {
-        stateLock.withLock { st in
-            if st.proxyIPSetLookup.contains(ip) { return }
-            if st.proxyIPSet.count >= 256 {
-                let removed = st.proxyIPSet.removeFirst()
-                st.proxyIPSetLookup.remove(removed)
-            }
-            st.proxyIPSet.append(ip)
-            st.proxyIPSetLookup.insert(ip)
-        }
-    }
-
-    func isLearnedProxyIP(_ ip: UInt32) -> Bool {
-        stateLock.withLock { $0.proxyIPSetLookup.contains(ip) }
-    }
-
-    func recordExternalEvent(proto: String, host: String, port: UInt16, ip: String, action: RuleAction, detail: String, bytes: UInt64, note: String) {
-        recordLog(proto: proto, host: host, port: port, resolvedIP: ip, action: action, ruleDetail: detail, txDelta: bytes, note: note)
-    }
-    func currentLogVersion() -> UInt64 { stateLock.withLock { $0.logVersion } }
     /// Snapshot of stable learned domestic /32s for kernel `excludedRoutes`.
     func currentDirectIPv4s() -> [IPv4CIDR] {
         stateLock.withLock { st in st.directIPSet.map { IPv4CIDR(network: $0, prefix: 32) } }
     }
-    func directIPVersionValue() -> UInt64 { stateLock.withLock { $0.directIPVersion } }
-
     /// Adds learned domestic IPs to the stable set. Called with `stateLock` already held.
     /// Once full, a new IP must be observed `directIPEvictHits` times before it replaces
     /// the oldest entry; this removes the per-packet add/evict churn seen in earlier builds.
     private func learnDirectIPsLocked(_ ips: [UInt32], st: inout LogState) {
         guard !ips.isEmpty else { return }
-        var changed = false
         for ip in ips {
             if st.directIPSetLookup.contains(ip) { st.directIPCandidateHits.removeValue(forKey: ip); continue }
             if st.directIPSet.count < maxDirectIPSet {
                 st.directIPSet.append(ip)
                 st.directIPSetLookup.insert(ip)
-                changed = true
                 continue
             }
             let hits = (st.directIPCandidateHits[ip] ?? 0) + 1
@@ -196,7 +154,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 st.directIPSet.append(ip)
                 st.directIPSetLookup.insert(ip)
                 st.directIPCandidateHits.removeValue(forKey: ip)
-                changed = true
             } else {
                 if st.directIPCandidateHits[ip] == nil && st.directIPCandidateHits.count >= maxDirectIPCandidateHits {
                     st.directIPCandidateHits.removeAll(keepingCapacity: true)
@@ -204,34 +161,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 st.directIPCandidateHits[ip] = hits
             }
         }
-        if changed { st.directIPVersion &+= 1 }
     }
-
-    /// Preserves existing routing logs, counters, and reverse DNS cache across hot rule reloads.
-    func inheritState(from previous: L3PacketFilterRuntime) {
-        let copied = previous.stateLock.withLock { $0 }
-        stateLock.withLock { $0 = copied }
-    }
-
-    func snapshotLogs() -> SplitRuleLogSnapshot {
-        stateLock.withLock { st in
-            let entries: [SplitRuleLogEntry] = st.logEntries.reversed().map { entry in
-                guard let bytes = st.flowBytes[entry.id] else { return entry }
-                var copy = entry
-                copy.rxBytes = bytes.rx
-                copy.txBytes = bytes.tx
-                return copy
-            }
-            return SplitRuleLogSnapshot(
-                entries: entries,
-                proxyCount: st.proxyCount,
-                directCount: st.directCount,
-                rejectCount: st.rejectCount,
-                totalCount: st.proxyCount + st.directCount + st.rejectCount
-            )
-        }
-    }
-
 
     /// Reclaims bounded runtime caches and FakeIP mappings when iOS signals memory pressure.
     @discardableResult
@@ -250,18 +180,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 st.activeFlows.removeAll(keepingCapacity: false)
                 st.flowBytes.removeAll(keepingCapacity: false)
             }
-            if st.ipToDomain.count > 64 {
-                let dropCount = st.ipToDomain.count - 64
-                for _ in 0..<min(dropCount, st.dnsCacheOrder.count) {
-                    let ip = st.dnsCacheOrder.removeFirst()
-                    st.ipToDomain.removeValue(forKey: ip)
-                }
-                freed += dropCount
-            }
-            if st.recentDirectDNS.count > 32 {
-                freed += st.recentDirectDNS.count
-                st.recentDirectDNS.removeAll(keepingCapacity: false)
-            }
             if !st.fakeIPv4DecisionCache.isEmpty {
                 freed += st.fakeIPv4DecisionCache.count
                 st.fakeIPv4DecisionCache.removeAll(keepingCapacity: false)
@@ -274,30 +192,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 freed += st.directIPCandidateHits.count
                 st.directIPCandidateHits.removeAll(keepingCapacity: false)
             }
-            if st.proxyIPSet.count > 128 {
-                let dropCount = st.proxyIPSet.count - 128
-                for _ in 0..<dropCount {
-                    let ip = st.proxyIPSet.removeFirst()
-                    st.proxyIPSetLookup.remove(ip)
-                }
-                freed += dropCount
-            }
             return freed
         }
         return trimmedV4 + trimmedV6 + trimmedCaches
-    }
-
-    func clearLogs() {
-        stateLock.withLock { st in
-            st.logEntries.removeAll(keepingCapacity: true)
-            st.activeFlows.removeAll(keepingCapacity: true)
-            st.flowBytes.removeAll(keepingCapacity: true)
-            st.recentDirectDNS.removeAll(keepingCapacity: true)
-            st.proxyCount = 0
-            st.directCount = 0
-            st.rejectCount = 0
-            st.logVersion &+= 1
-        }
     }
 
     private static func extractIPv6TransportHeader(packet: Data) -> (proto: UInt8, offset: Int)? {
@@ -315,6 +212,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 offset += hdrLen
             case 44: // Fragment header (fixed 8 bytes)
                 guard packet.count >= offset + 8 else { return nil }
+                let fragOffset = (UInt16(packet[offset + 2]) << 8) | UInt16(packet[offset + 3] & 0xF8)
+                let moreFrags = (packet[offset + 3] & 0x01) != 0
+                guard fragOffset == 0 && !moreFrags else { return nil }
                 nextHdr = packet[offset]
                 offset += 8
             case 51: // Authentication Header
@@ -328,32 +228,53 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 return (nextHdr, offset)
             }
         }
-        return (nextHdr, offset)
+        return nil
     }
 
-    func evaluateOutbound(_ packet: Data) -> Decision {
+    func evaluateOutbound(_ rawPacket: Data) -> Decision {
+        let packet = rawPacket.startIndex == 0 ? rawPacket : Data(rawPacket)
         guard packet.count >= 20 else { return .drop }
         if packet[0] >> 4 == 6 {
             guard packet.count >= 40 else { return .drop }
-            if blockExternalDNS, let (nextHdr, l4Offset) = Self.extractIPv6TransportHeader(packet: packet), packet.count >= l4Offset + 4 {
+            let v6Transport = Self.extractIPv6TransportHeader(packet: packet)
+            if v6Transport == nil && (blockExternalDNS || (!isGlobalMode && useFakeIP)) {
+                return .drop
+            }
+            if blockExternalDNS, let (nextHdr, l4Offset) = v6Transport, packet.count >= l4Offset + 4 {
                 let v6DstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
                 if nextHdr == 6 && (v6DstPort == 53 || v6DstPort == 853) {
-                    if isGlobalMode && v6DstPort == 853 && !allowedDoTIPv6s.isEmpty {
-                        let dstV6 = Data(packet[24..<40])
-                        if allowedDoTIPv6s.contains(dstV6) {
-                            return .allow
+                    if isGlobalMode {
+                        if v6DstPort == 853 && !allowedDoTIPv6s.isEmpty {
+                            let dstV6 = Data(packet[24..<40])
+                            if allowedDoTIPv6s.contains(dstV6) {
+                                return .allow
+                            }
+                        } else if v6DstPort == 53 && !allowedPlainDNSIPv6s.isEmpty {
+                            let dstV6 = Data(packet[24..<40])
+                            if allowedPlainDNSIPv6s.contains(dstV6) {
+                                return .allow
+                            }
                         }
                     }
                     return .drop
                 }
-                if isGlobalMode && nextHdr == 17 && (v6DstPort == 53 || v6DstPort == 853) {
-                    if v6DstPort == 53, packet.count >= l4Offset + 20, let reply = Self.buildIPv6NXDomainResponse(request: packet, l4Offset: l4Offset) {
+                if nextHdr == 17 && v6DstPort == 853 {
+                    return .drop
+                }
+                if isGlobalMode && nextHdr == 17 && v6DstPort == 53 {
+                    if !allowedPlainDNSIPv6s.isEmpty {
+                        let dstV6 = Data(packet[24..<40])
+                        if allowedPlainDNSIPv6s.contains(dstV6) {
+                            return .allow
+                        }
+                    }
+                    if packet.count >= l4Offset + 20, let reply = Self.buildIPv6NXDomainResponse(request: packet, l4Offset: l4Offset) {
                         return .localReply(reply, AF_INET6)
                     }
                     return .drop
                 }
             }
-            if !isGlobalMode, let (dnsNextHdr, dnsL4Offset) = Self.extractIPv6TransportHeader(packet: packet),
+            if !isGlobalMode, let (dnsNextHdr, dnsL4Offset) = v6Transport,
                dnsNextHdr == 17, packet.count >= dnsL4Offset + 20,
                packet[dnsL4Offset + 2] == 0, packet[dnsL4Offset + 3] == 53,
                let (q, qtype) = Self.extractDNSQuery(packet: packet, dnsOffset: dnsL4Offset + 8) {
@@ -400,19 +321,34 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     if let reply = Self.buildIPv6NoDataResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
                     return .drop
                 }
+                if blockExternalDNS {
+                    let dstV6 = Data(packet[24..<40])
+                    if !allowedPlainDNSIPv6s.contains(dstV6) {
+                        recordLog(proto: "DNS", host: q, port: 53, resolvedIP: "", action: .reject, ruleDetail: "PRIVACY-DNS", txDelta: UInt64(packet.count), note: "隐私保护已拦截明文 DNS (IPv6)")
+                        if let reply = Self.buildIPv6NXDomainResponse(request: packet, l4Offset: dnsL4Offset) { return .localReply(reply, AF_INET6) }
+                        return .drop
+                    }
+                }
+            } else if !isGlobalMode, (useFakeIP || blockExternalDNS),
+                      let (dnsNextHdr, dnsL4Offset) = v6Transport,
+                      dnsNextHdr == 17, packet.count >= dnsL4Offset + 4,
+                      packet[dnsL4Offset + 2] == 0, packet[dnsL4Offset + 3] == 53 {
+                return .drop
             }
             if useIPv6FakeIP, packet.count >= 44 {
                 let dstV6 = Data(packet[24..<40])
                 if FakeIPv6Pool.isFakeIPv6(dstV6) {
-                    let nextHdr = packet[6]
+                    guard let (nextHdr, l4Offset) = v6Transport, packet.count >= l4Offset + 4 else {
+                        return .drop
+                    }
                     guard let qname = fakeIPv6Pool.domain(for: dstV6) else {
                         if nextHdr == 6, let rst = Self.buildTCPRstResponse(request: packet) {
                             return .localReply(rst, AF_INET6)
                         }
                         return .drop
                     }
-                    let v6SrcPort = (UInt16(packet[40]) << 8) | UInt16(packet[41])
-                    let v6DstPort = (UInt16(packet[42]) << 8) | UInt16(packet[43])
+                    let v6SrcPort = (UInt16(packet[l4Offset]) << 8) | UInt16(packet[l4Offset + 1])
+                    let v6DstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
                     let cached = cachedOrEvaluateFakeIPv6(dstV6, qname: qname)
                     let effective = cached.action
                     let detail = cached.detail
@@ -424,7 +360,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                         }
                         return .drop
                     case .direct:
-                        if nextHdr == 6, v6DstPort != 0, packet.count >= 60 {
+                        if nextHdr == 6, v6DstPort != 0, packet.count >= l4Offset + 20 {
                             recordLog(proto: "TCP6", host: qname, port: v6DstPort, resolvedIP: "", action: .direct, ruleDetail: detail, txDelta: UInt64(packet.count), note: "L4 IPv6 直连")
                             return .directTCPv6(host: qname, targetIPv6: dstV6, targetPort: v6DstPort, originalPacket: packet)
                         }
@@ -442,8 +378,46 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     }
                 }
             }
+            // Evaluate IPv6 CIDR rules for non-FakeIPv6 packets before falling through to finalAction.
+            if !isGlobalMode, let index, packet.count >= 40 {
+                let dstV6 = Data(packet[24..<40])
+                if let ipDecision = index.ipMatchDecision(ipv6: dstV6) {
+                    if ipDecision.action == .reject {
+                        if let (nextHdr, _) = v6Transport, nextHdr == 6, let rst = Self.buildTCPRstResponse(request: packet) {
+                            return .localReply(rst, AF_INET6)
+                        }
+                        return .drop
+                    }
+                    if ipDecision.action == .direct {
+                        if !useIPv6FakeIP {
+                            return .drop
+                        }
+                        if let (nextHdr, l4Offset) = v6Transport, nextHdr == 6, packet.count >= l4Offset + 20 {
+                            let dstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
+                            if dstPort != 0 {
+                                return .directTCPv6(host: nil, targetIPv6: dstV6, targetPort: dstPort, originalPacket: packet)
+                            }
+                        }
+                        return .drop
+                    }
+                    return .allow
+                }
+            }
             // In IPv4-only split mode, drop non-FakeIPv6 traffic so iOS Happy Eyeballs falls back to IPv4 split routing.
-            if !isGlobalMode && !useIPv6FakeIP && finalAction == .direct {
+            if !isGlobalMode && !useIPv6FakeIP {
+                if let (nextHdr, _) = v6Transport, nextHdr == 6, let rst = Self.buildTCPRstResponse(request: packet) {
+                    return .localReply(rst, AF_INET6)
+                }
+                return .drop
+            }
+            if !isGlobalMode && useIPv6FakeIP && finalAction == .direct, packet.count >= 40 {
+                if let (nextHdr, l4Offset) = v6Transport, nextHdr == 6, packet.count >= l4Offset + 20 {
+                    let dstV6 = Data(packet[24..<40])
+                    let dstPort = (UInt16(packet[l4Offset + 2]) << 8) | UInt16(packet[l4Offset + 3])
+                    if dstPort != 0 {
+                        return .directTCPv6(host: nil, targetIPv6: dstV6, targetPort: dstPort, originalPacket: packet)
+                    }
+                }
                 return .drop
             }
             return finalAction == .reject ? .drop : .allow
@@ -451,7 +425,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let ihl = Int(packet[0] & 15) * 4
         guard packet[0] >> 4 == 4, ihl >= 20, packet.count >= ihl else { return .drop }
         let proto = packet[9], ip = (UInt32(packet[16]) << 24) | (UInt32(packet[17]) << 16) | (UInt32(packet[18]) << 8) | UInt32(packet[19])
-        let whole = packet[6] & 0x1f == 0 && packet[7] == 0
+        let whole = (packet[6] & 0x3F) == 0 && packet[7] == 0
+        if !whole && (blockExternalDNS || (!isGlobalMode && useFakeIP)) {
+            return .drop
+        }
         let srcPort: UInt16 = whole && (proto == 6 || proto == 17) && packet.count >= ihl+4 ? UInt16(packet[ihl]) << 8 | UInt16(packet[ihl+1]) : 0
         let port: UInt16 = whole && (proto == 6 || proto == 17) && packet.count >= ihl+4 ? UInt16(packet[ihl+2]) << 8 | UInt16(packet[ihl+3]) : 0
         let size = UInt64(packet.count)
@@ -534,6 +511,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 }
                 return .drop
             }
+            if proto == 17, port == 53, whole {
+                if blockExternalDNS {
+                    recordLog(proto: "DNS", host: "", port: 53, resolvedIP: Self.ipString(ip), action: .reject, ruleDetail: "PRIVACY-DNS", txDelta: UInt64(packet.count), note: "隐私保护已拦截异常 DNS")
+                }
+                return .drop
+            }
 
             if FakeIPPool.isFakeIP(ip) {
                 guard let qname = fakeIPPool.domain(for: ip) else {
@@ -581,8 +564,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                 if proto == 6 || proto == 17 { log(.proxy, "WARP-PROBE", "隧道连通验证") }
                 return .allow
             }
-            if index.contains(ip, action: .proxy) || isLearnedProxyIP(ip) {
-                if proto == 6 || proto == 17 { log(.proxy, index.contains(ip, action: .proxy) ? "IP-CIDR" : "SNI-PROXY", "") }
+            if index.contains(ip, action: .proxy) {
+                if proto == 6 || proto == 17 { log(.proxy, "IP-CIDR", "") }
                 return .allow
             }
             let directIP = index.contains(ip, action: .direct)
@@ -597,7 +580,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                     log(.direct, detail, "UDP 直连")
                     return .directUDP(host: nil, targetIP: ip, targetPort: port, originalPacket: packet, ihl: ihl)
                 }
-                return .drop
+                return .allow
             }
             if finalAction == .reject {
                 log(.reject, "FINAL", "已拦截")
@@ -609,6 +592,14 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         }
 
         // Legacy L3 path (preserved for unit-test compatibility)
+        if blockExternalDNS, whole, (proto == 6 && (port == 53 || port == 853)) || (proto == 17 && port == 853) {
+            let isAllowedUserDNS = (proto == 6 && port == 853 && allowedDoTIPv4s.contains(ip))
+            if !isAllowedUserDNS {
+                log(.reject, "PRIVACY-DNS", "隐私保护已拦截外置 DNS")
+                if proto == 6, let rst = Self.buildTCPRstResponse(request: packet) { return .localReply(rst, AF_INET) }
+                return .drop
+            }
+        }
         if index.contains(ip, action: .reject) { log(.reject, "IP-CIDR", "已拦截"); return .drop }
         let explicitProxy = index.contains(ip, action: .proxy)
         if proto == 17, port == 53, packet.count >= ihl+20,
@@ -642,46 +633,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return .allow
     }
 
-    /// Passively inspects inbound decrypted IPv4 packets with O(1) flow byte attribution.
-    func observeInbound(_ packet: Data) {
-        guard packet.count >= 20, (packet[0] >> 4) == 4 else { return }
-        let ihl = Int(packet[0] & 0x0F) * 4
-        guard ihl >= 20, packet.count >= ihl + 4 else { return }
-        let proto = packet[9]
-        guard proto == 6 || proto == 17 else { return }
-        let srcIP = (UInt32(packet[12]) << 24) | (UInt32(packet[13]) << 16) | (UInt32(packet[14]) << 8) | UInt32(packet[15])
-        let srcPort = (UInt16(packet[ihl]) << 8) | UInt16(packet[ihl + 1])
-
-        // DNS response snooping (UDP srcPort == 53)
-        if proto == 17, srcPort == 53, packet.count >= ihl + 8 + 12 {
-            if let (qname, ips) = Self.extractDNSResponseIPv4s(packet: packet, dnsOffset: ihl + 8), !ips.isEmpty {
-                stateLock.withLock { st in for ip in ips { cacheDomain(qname, ip: ip, state: &st) } }
-            }
-            return
-        }
-        let key = FlowKey(proto: proto, ip: srcIP, port: srcPort)
-        stateLock.withLock { st in
-            if let id = st.activeFlows[key], var bytes = st.flowBytes[id] {
-                bytes.rx &+= UInt64(packet.count); st.flowBytes[id] = bytes
-            }
-        }
-    }
-
-    private func cacheDomain(_ host: String, ip: UInt32, state st: inout LogState) {
-        if st.ipToDomain[ip] == nil {
-            st.dnsCacheOrder.append(ip)
-            if st.dnsCacheOrder.count > maxDNSCache { let old = st.dnsCacheOrder.removeFirst(); st.ipToDomain.removeValue(forKey: old) }
-        }
-        st.ipToDomain[ip] = host
-    }
-
     private func recordFlowOutbound(protoNum: UInt8, dstIP: UInt32, dstPort: UInt16, action: RuleAction, ruleDetail: String, bytes: UInt64, note: String, hostOverride: String? = nil) {
         let key = FlowKey(proto: protoNum, ip: dstIP, port: dstPort)
         stateLock.withLock { st in
             if let id = st.activeFlows[key], var b = st.flowBytes[id] {
                 b.tx &+= bytes; st.flowBytes[id] = b; return
             }
-            let ip = Self.ipString(dstIP), host = hostOverride ?? st.ipToDomain[dstIP] ?? ip
+            let ip = Self.ipString(dstIP), host = hostOverride ?? ip
             let id = appendEntry(state: &st, proto: protoNum == 6 ? "TCP" : protoNum == 17 ? "UDP" : "IP", host: host, port: dstPort, ip: ip, action: action, detail: ruleDetail, bytes: bytes, note: note)
             if st.activeFlows.count >= 256 { st.activeFlows.removeAll(keepingCapacity: true) }
             st.activeFlows[key] = id; st.flowBytes[id] = (0, bytes)
@@ -693,9 +651,12 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private func appendEntry(state st: inout LogState, proto: String, host: String, port: UInt16, ip: String, action: RuleAction, detail: String, bytes: UInt64, note: String) -> UInt64 {
         let id = st.nextSeqID; st.nextSeqID &+= 1
         st.logEntries.append(SplitRuleLogEntry(id: id, timestamp: Date().timeIntervalSince1970, proto: proto, host: host, port: port, resolvedIP: ip, action: action, ruleDetail: detail, rxBytes: 0, txBytes: bytes, note: note))
-        if st.logEntries.count > maxLogEntries { let old = st.logEntries.removeFirst(); st.flowBytes.removeValue(forKey: old.id) }
-        switch action { case .direct: st.directCount += 1; case .proxy: st.proxyCount += 1; case .reject: st.rejectCount += 1 }
-        st.logVersion &+= 1; return id
+        if st.logEntries.count > maxLogEntries {
+            let old = st.logEntries.removeFirst()
+            st.flowBytes.removeValue(forKey: old.id)
+            st.activeFlows = st.activeFlows.filter { $0.value != old.id }
+        }
+        return id
     }
     private static func ipString(_ ip: UInt32) -> String { "\(ip >> 24).\((ip >> 16) & 255).\((ip >> 8) & 255).\(ip & 255)" }
     private static func word(_ p: Data, _ i: Int) -> Int { Int(p[i]) << 8 | Int(p[i+1]) }
@@ -705,9 +666,13 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
     private static func question(_ p: Data, at d: Int) -> (host: String, end: Int)? {
         guard p.count >= d+12, word(p,d+4) == 1 else { return nil }
         var i = d+12, labels = [String]()
-        while i < p.count, i-(d+12) <= 253 {
+        while i < p.count, i-(d+12) <= 255 {
             let len = Int(p[i]); i += 1
-            if len == 0 { return !labels.isEmpty && i+4 <= p.count ? (labels.joined(separator: ".").lowercased(), i+4) : nil }
+            if len == 0 {
+                guard !labels.isEmpty, i+4 <= p.count else { return nil }
+                let host = labels.joined(separator: ".").lowercased()
+                return host.utf8.count <= 253 ? (host, i+4) : nil
+            }
             guard len <= 63, i+len <= p.count else { return nil }
             let bytes = p[i..<i+len]
             guard bytes.allSatisfy({ (33...126).contains($0) && $0 != 46 }) else { return nil }
@@ -719,23 +684,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         guard packet.count >= dnsOffset+12, packet[dnsOffset+2] & 0xf8 == 0 else { return nil }
         return question(packet, at: dnsOffset)?.host
     }
-    private static func extractDNSResponseIPv4s(packet p: Data, dnsOffset d: Int) -> (String, [UInt32])? {
-        guard p.count >= d+12, p[d+2] & 0x80 != 0, p[d+3] & 15 == 0, let q = question(p,at:d) else { return nil }
-        let answers = word(p,d+6); guard (1...32).contains(answers) else { return nil }
-        var i = q.end, ips = [UInt32]()
-        for _ in 0..<answers {
-            while true {
-                guard i < p.count else { return nil }; let len = Int(p[i]); i += 1
-                if len == 0 { break }; if len & 192 == 192 { i += 1; break }
-                guard len <= 63, i+len <= p.count else { return nil }; i += len
-            }
-            guard i+10 <= p.count else { return nil }
-            let type = word(p,i), klass = word(p,i+2), len = word(p,i+8); i += 10
-            guard i+len <= p.count else { return nil }
-            if type == 1, klass == 1, len == 4 { ips.append(p[i..<i+4].reduce(UInt32(0)) { ($0<<8) | UInt32($1) }) }; i += len
-        }; return (q.host, ips)
-    }
-
     private static func extractDNSQuery(packet: Data, dnsOffset: Int) -> (host: String, qtype: UInt16)? {
         guard packet.count >= dnsOffset + 12, (packet[dnsOffset + 2] & 0xf8) == 0,
               let q = question(packet, at: dnsOffset), q.end >= dnsOffset + 16 else { return nil }
@@ -747,7 +695,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let d = ihl + 8
         guard let end = findDNSQuestionEnd(packet: request, dnsOffset: d) else { return nil }
         var dns = Data(request[d..<end])
-        dns[2] = 0x81 | (dns[2] & 1) // QR=1, RA=1
+        dns[2] = 0x80 | (dns[2] & 0x01) // QR=1, preserve RD
         dns[3] = 0x80                // NOERROR
         dns[6] = 0; dns[7] = 1       // ANCOUNT = 1
         dns[8] = 0; dns[9] = 0; dns[10] = 0; dns[11] = 0
@@ -770,7 +718,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let d = ihl + 8
         guard let end = findDNSQuestionEnd(packet: request, dnsOffset: d) else { return nil }
         var dns = Data(request[d..<end])
-        dns[2] = 0x81 | (dns[2] & 1)
+        dns[2] = 0x80 | (dns[2] & 0x01)
         dns[3] = 0x80
         for i in 6..<12 { dns[i] = 0 }
         return wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dns)
@@ -780,7 +728,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let dnsOffset = l4Offset + 8
         guard let questionEnd = findDNSQuestionEnd(packet: request, dnsOffset: dnsOffset) else { return nil }
         var dns = Data(request[dnsOffset..<questionEnd])
-        dns[2] = 0x81 | (dns[2] & 0x01)
+        dns[2] = 0x80 | (dns[2] & 0x01)
         dns[3] = 0x80 // RCODE=0 (NOERROR)
         for j in 6..<12 { dns[j] = 0 }
         return wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dns)
@@ -802,23 +750,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         for i in 6..<12 { dns[i] = 0 }
         return wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dns)
     }
-    /// An A record is diagnostic only, never evidence that a shared IP may bypass the tunnel.
-    func recordDirectDNSAnswer(qname: String, dnsPayload: Data) {
-        guard let (name, ips) = Self.extractDNSResponseIPv4s(packet: dnsPayload, dnsOffset: 0), name == qname.lowercased() else { return }
-        let now = Date().timeIntervalSince1970
-        let shouldLog = stateLock.withLock { st -> Bool in
-            for ip in ips { cacheDomain(name, ip: ip, state: &st) }
-            if let last = st.recentDirectDNS[name], now-last < 15 { return false }
-            if st.recentDirectDNS.count >= 128 { st.recentDirectDNS.removeAll(keepingCapacity: true) }
-            st.recentDirectDNS[name] = now; return true
-        }
-        if shouldLog { recordLog(proto: "DNS", host: name, port: 53, resolvedIP: ips.first.map(Self.ipString) ?? "", action: .direct, ruleDetail: "DOMAIN", txDelta: 0, note: "仅此 DNS 查询直连") }
-    }
-
     /// Wraps a raw UDP payload (received from a user-space UDP NAT session) back into a valid
     /// IPv4 + UDP reply packet addressed to the original flow source. Generalized from the
     /// domestic-DNS forwarder: swaps src/dst IP + ports and recomputes the IPv4 header checksum.
-    static func wrapIPv4UDPResponse(request: Data, ihl: Int, udpPayload: Data) -> Data? {
+    static func wrapIPv4UDPResponse(request rawRequest: Data, ihl: Int, udpPayload: Data) -> Data? {
+        let request = rawRequest.startIndex == 0 ? rawRequest : Data(rawRequest)
         let totalCount = ihl + 8 + udpPayload.count
         guard request.count >= ihl + 8, totalCount <= Int(UInt16.max) else { return nil }
         var reply = Data(capacity: totalCount)
@@ -828,6 +764,8 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         let totalLen = UInt16(totalCount)
         reply[2] = UInt8(totalLen >> 8)
         reply[3] = UInt8(totalLen & 0xFF)
+        reply[6] = 0x40
+        reply[7] = 0x00
 
         for i in 0..<4 {
             let tmp = reply[12 + i]
@@ -859,14 +797,10 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         return reply
     }
 
-    /// Wraps a raw DNS response payload (received from 223.5.5.5:53) back into a valid IPv4 + UDP reply packet.
-    static func wrapIPv4DNSResponse(request: Data, ihl: Int, dnsPayload: Data) -> Data? {
-        wrapIPv4UDPResponse(request: request, ihl: ihl, udpPayload: dnsPayload)
-    }
-
     /// Unified IPv6 + UDP response wrapper with mandatory RFC 8200 pseudo-header checksum.
     /// Strips any IPv6 extension headers from the request and emits a clean 40-byte IPv6 header (Next Header = 17).
-    static func wrapIPv6UDPResponse(request: Data, l4Offset: Int = 40, udpPayload: Data) -> Data? {
+    static func wrapIPv6UDPResponse(request rawRequest: Data, l4Offset: Int = 40, udpPayload: Data) -> Data? {
+        let request = rawRequest.startIndex == 0 ? rawRequest : Data(rawRequest)
         guard l4Offset >= 40, request.count >= l4Offset + 8 else { return nil }
         let payloadLenInt = 8 + udpPayload.count
         guard payloadLenInt <= Int(UInt16.max) else { return nil }
@@ -913,11 +847,6 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         reply[46] = UInt8(csum >> 8)
         reply[47] = UInt8(csum & 0xFF)
         return reply
-    }
-
-    /// Wraps a raw DNS response payload back into a valid IPv6 + UDP reply packet with RFC 8200 checksum.
-    static func wrapIPv6DNSResponse(request: Data, l4Offset: Int = 40, dnsPayload: Data) -> Data? {
-        wrapIPv6UDPResponse(request: request, l4Offset: l4Offset, udpPayload: dnsPayload)
     }
 
     /// Builds an IPv6/UDP DNS Type-A reply carrying a 4-byte IPv4 FakeIP (TTL=1s).

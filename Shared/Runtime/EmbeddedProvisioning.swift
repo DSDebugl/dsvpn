@@ -50,11 +50,20 @@ enum EmbeddedProvisioning {
         }
         let appGroups = ((ent["com.apple.security.application-groups"] as? [String]) ?? []).sorted()
         let keychainGroups = (ent["keychain-access-groups"] as? [String]) ?? []
-        var teamID = ent["com.apple.developer.team-identifier"] as? String
+        // P1-5: Resolve 10-char App ID prefix in strict order:
+        // ApplicationIdentifierPrefix -> application-identifier prefix -> com.apple.developer.team-identifier.
+        var teamID: String?
+        if let prefixes = root["ApplicationIdentifierPrefix"] as? [String],
+           let first = prefixes.first, first.count == 10 {
+            teamID = first
+        }
         if teamID == nil, let appID = ent["application-identifier"] as? String,
            let dot = appID.firstIndex(of: ".") {
             let prefix = String(appID[..<dot])
             if prefix.count == 10 { teamID = prefix }
+        }
+        if teamID == nil {
+            teamID = ent["com.apple.developer.team-identifier"] as? String
         }
         return Entitlements(teamID: teamID, appGroups: appGroups, keychainGroups: keychainGroups)
     }

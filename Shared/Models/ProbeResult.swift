@@ -77,7 +77,11 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
     private var mean: Int32 {
         let ok = successes
-        return ok.isEmpty ? .max : Int32((Double(ok.reduce(Int64(0)) { $0 + Int64($1) }) / Double(ok.count)).rounded())
+        guard !ok.isEmpty else { return .max }
+        let rounded = (Double(ok.reduce(Int64(0)) { $0 + Int64($1) }) / Double(ok.count)).rounded()
+        guard rounded.isFinite else { return .max }
+        let clamped = min(Double(Int32.max), max(Double(Int32.min), rounded))
+        return Int32(clamping: Int64(clamped))
     }
     private var qualityWindowStart: Int { qualityVersion == 3 ? max(0, samples.count - (qualityProfile?.strength.minimumRounds ?? samples.count)) : 0 }
     var successes: [Int32] { samples.filter { $0 > 0 } }
@@ -97,32 +101,112 @@ struct ProbeResult: Codable, Equatable, Sendable {
         return latency
     }
     var label: String { localizedLabel.source }
+
+    /// Asian nearby Cloudflare PoP IATA codes receiving a -15 ms preference bonus.
+    static let asianPreferredPoPs: Set<String> = ["HKG", "NRT", "SIN", "TPE", "KIX", "ICN"]
+    /// Trans-continental European PoP IATA codes receiving a +80 ms detour penalty.
+    static let europePenaltyPoPs: Set<String> = ["AMS", "FRA", "LHR", "CDG", "MAD", "WAW", "ARN", "ZRH"]
+
+    var normalizedColo: String? {
+        guard let raw = exitColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var popGeoPenaltyMs: Double {
+        guard let colo = normalizedColo else { return 0.0 }
+        if Self.asianPreferredPoPs.contains(colo) { return -15.0 }
+        if Self.europePenaltyPoPs.contains(colo) { return 80.0 }
+        return 0.0
+    }
+
+    var p95Ms: Int32 {
+        let values = successes.sorted()
+        guard !values.isEmpty else { return .max }
+        let idx = min(values.count - 1, max(0, Int(ceil(Double(values.count) * 0.95)) - 1))
+        return values[idx]
+    }
+
+    var lossRate: Double {
+        guard !samples.isEmpty else { return 1.0 }
+        return Double(samples.count - successes.count) / Double(samples.count)
+    }
+
+    /// M3 3-round composite quality score (lower is better):
+    /// `0.50 * RTT_p50 + 0.30 * Jitter_(p95 - p50) + 0.20 * (LossRate * 1000) + PoPGeoPenalty`
+    var compositeScoreMs: Double {
+        guard let p50 = median else { return Double.greatestFiniteMagnitude }
+        let jitterSpread = Double(max(0, Int(p95Ms) - Int(p50)))
+        return 0.50 * Double(p50)
+            + 0.30 * jitterSpread
+            + 0.20 * (lossRate * 1000.0)
+            + popGeoPenaltyMs
+    }
+
+    var isDetourPoP: Bool {
+        guard let colo = normalizedColo else { return false }
+        return Self.europePenaltyPoPs.contains(colo)
+    }
+
+    var isNearbyPoP: Bool {
+        guard let colo = normalizedColo else { return false }
+        return Self.asianPreferredPoPs.contains(colo)
+    }
+
+    private var quantizedCompositeScore: Int64 {
+        let score = compositeScoreMs
+        guard score.isFinite else { return Int64.max }
+        let scaled = (score * 1000.0).rounded()
+        guard scaled.isFinite, scaled < Double(Int64.max), scaled > Double(Int64.min) else {
+            return scaled >= 0 ? Int64.max : Int64.min
+        }
+        return Int64(scaled)
+    }
+
+    private var geoPenaltyOffsetMs: Int64 {
+        Int64(popGeoPenaltyMs.rounded())
+    }
+
     static func isBetter(_ lhs: ProbeResult, _ rhs: ProbeResult) -> Bool {
-        if lhs.qualityVersion == 4 && rhs.qualityVersion == 4 {
-            let left = (lhs.successes.count + 1) * (rhs.samples.count + 2)
-            let right = (rhs.successes.count + 1) * (lhs.samples.count + 2)
-            if left != right { return left > right }
-            let leftBand = (lhs.median ?? .max) / 100
-            let rightBand = (rhs.median ?? .max) / 100
-            if leftBand != rightBand { return leftBand < rightBand }
-            if lhs.jitterBand != rhs.jitterBand { return lhs.jitterBand < rhs.jitterBand }
-            if lhs.p90 != rhs.p90 { return lhs.p90 < rhs.p90 }
-            if lhs.mean != rhs.mean { return lhs.mean < rhs.mean }
-            return lhs.endpoint.id < rhs.endpoint.id
-        }
-        if lhs.qualityVersion == 3, rhs.qualityVersion == 3,
-           let left = lhs.qualityProfile, let right = rhs.qualityProfile,
-           lhs.qualifies(left), rhs.qualifies(right) {
-            if lhs.median != rhs.median { return (lhs.median ?? .max) < (rhs.median ?? .max) }
-            if lhs.jitter != rhs.jitter { return lhs.jitter < rhs.jitter }
-            return lhs.endpoint.id < rhs.endpoint.id
-        }
-        if lhs.successes.count != rhs.successes.count { return lhs.successes.count > rhs.successes.count }
-        if lhs.median != rhs.median { return (lhs.median ?? .max) < (rhs.median ?? .max) }
+        // Strict weak ordering: uniform lexicographic comparison across all candidates (no pairwise branch switching).
+        let lhsReachable = lhs.median != nil
+        let rhsReachable = rhs.median != nil
+        if lhsReachable != rhsReachable { return lhsReachable }
+
+        // Exact rational comparison of Laplace-smoothed reliability: (successes + 1) / (samples + 2).
+        let leftRel = Int64(lhs.successes.count + 1) * Int64(rhs.samples.count + 2)
+        let rightRel = Int64(rhs.successes.count + 1) * Int64(lhs.samples.count + 2)
+        if leftRel != rightRel { return leftRel > rightRel }
+
+        let lhsGeo = lhs.geoPenaltyOffsetMs
+        let rhsGeo = rhs.geoPenaltyOffsetMs
+        let leftBand = lhs.median.map { max(Int64(0), Int64($0) + lhsGeo) / 100 } ?? Int64.max
+        let rightBand = rhs.median.map { max(Int64(0), Int64($0) + rhsGeo) / 100 } ?? Int64.max
+        if leftBand != rightBand { return leftBand < rightBand }
+
+        if lhs.jitterBand != rhs.jitterBand { return lhs.jitterBand < rhs.jitterBand }
+
+        let lhsP90 = lhs.p90 == .max ? Int64.max : Int64(lhs.p90) + lhsGeo
+        let rhsP90 = rhs.p90 == .max ? Int64.max : Int64(rhs.p90) + rhsGeo
+        if lhsP90 != rhsP90 { return lhsP90 < rhsP90 }
+
+        let lhsQuant = lhs.quantizedCompositeScore
+        let rhsQuant = rhs.quantizedCompositeScore
+        if lhsQuant != rhsQuant { return lhsQuant < rhsQuant }
+
+        let lhsMean = lhs.mean == .max ? Int64.max : Int64(lhs.mean) + lhsGeo
+        let rhsMean = rhs.mean == .max ? Int64.max : Int64(rhs.mean) + rhsGeo
+        if lhsMean != rhsMean { return lhsMean < rhsMean }
+
         return lhs.endpoint.id < rhs.endpoint.id
     }
     static func fastest(_ results: [ProbeResult]) -> WARPEndpoint? {
-        results.filter { $0.median != nil }.min {
+        let reachable = results.filter { $0.median != nil }
+        if reachable.contains(where: { $0.normalizedColo != nil }) {
+            return reachable.min { isBetter($0, $1) }?.endpoint
+        }
+        return reachable.min {
             if $0.median != $1.median { return ($0.median ?? .max) < ($1.median ?? .max) }
             return isBetter($0, $1)
         }?.endpoint

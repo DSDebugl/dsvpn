@@ -106,7 +106,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertTrue(saved.isValid(for: account(), now: now, settings: value))
         value = initial; value.mtu = 1400; XCTAssertFalse(saved.isValid(for: account(), now: now, settings: value))
         value = initial; value.probeTimeout = 7; XCTAssertFalse(saved.isValid(for: account(), now: now, settings: value))
-        value = initial; value.customDNS = "8.8.8.8"; XCTAssertFalse(saved.isValid(for: account(), now: now, settings: value))
+        value = initial; value.customDNS = "8.8.8.8"; XCTAssertTrue(saved.isValid(for: account(), now: now, settings: value))
         value = initial; value.strength = .high; XCTAssertFalse(saved.isValid(for: account(), now: now, settings: value))
     }
 
@@ -147,8 +147,8 @@ final class SettingsTests: XCTestCase {
         let settings = try TunnelNetworkSettings.make(endpoint: WARPEndpoint.fixtures[0], mtu: 1400, dnsAddress: "198.18.0.2", preferences: value,
             systemDNS: ["192.168.1.1", "2606:4700:4700::1111"])
         XCTAssertNil(settings.dnsSettings)
-        XCTAssertEqual(settings.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["0.0.0.0", "128.0.0.0"])
-        XCTAssertEqual(settings.ipv6Settings?.includedRoutes?.map(\.destinationNetworkPrefixLength), [1, 1])
+        XCTAssertEqual(settings.ipv4Settings?.includedRoutes?.map(\.destinationAddress), ["0.0.0.0"])
+        XCTAssertEqual(settings.ipv6Settings?.includedRoutes?.map(\.destinationNetworkPrefixLength), [0])
         XCTAssertTrue(settings.ipv4Settings!.excludedRoutes!.contains { $0.destinationAddress == "192.168.1.1" })
         XCTAssertTrue(settings.ipv6Settings!.excludedRoutes!.contains { $0.destinationAddress == "2606:4700:4700::1111" })
         let result = try config(value)
@@ -238,7 +238,8 @@ final class SettingsTests: XCTestCase {
         for language in [AppLanguage.simplifiedChinese, .english, .traditionalChinese, .persian] {
             let label = value.localizedLabel(in: language)
             XCTAssertFalse(label.contains("："))
-            XCTAssertTrue(label.contains("🇯🇵"))
+            XCTAssertFalse(label.isEmpty)
+            XCTAssertFalse(label.unicodeScalars.contains { (0x1F1E6...0x1F1FF).contains($0.value) })
         }
     }
 
@@ -256,7 +257,11 @@ final class SettingsTests: XCTestCase {
         try chosen.save(root: root)
         XCTAssertEqual(try UserSettings.load(root: root).language, .english)
         try Data(#"{"language":"system"}"#.utf8).write(to: url)
-        let migrated = try UserSettings.load(root: root)
+        let readOnly = try UserSettings.load(root: root)
+        XCTAssertEqual(readOnly.language, AppLanguage.system.resolved)
+        XCTAssertEqual(try JSONDecoder().decode(UserSettings.self, from: Data(contentsOf: url)).language, .system)
+
+        let migrated = try UserSettings.load(root: root, persistResolvedLanguage: true)
         XCTAssertEqual(migrated.language, AppLanguage.system.resolved)
         XCTAssertNotEqual(try JSONDecoder().decode(UserSettings.self, from: Data(contentsOf: url)).language, .system)
     }
@@ -331,6 +336,29 @@ final class SettingsTests: XCTestCase {
         settings.customDNS = "https://dns.google/dns-query"
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().ip, "8.8.8.8")
         XCTAssertEqual(settings.preferredInTunnelDoTEndpoint().sni, "dns.google")
+    }
+
+    func testAnyTLSQUICPolicyDefaultLegacyFallbackAndRoundTrip() throws {
+        let fresh = UserSettings()
+        XCTAssertEqual(fresh.anytlsQUICPolicy, .fastFallbackTCP)
+
+        // Legacy settings JSON without `anytlsQUICPolicy` must default to `.fastFallbackTCP`.
+        let legacyJSON = Data(#"{"mtu":1280,"autoFailover":true}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(UserSettings.self, from: legacyJSON)
+        XCTAssertEqual(decodedLegacy.anytlsQUICPolicy, .fastFallbackTCP)
+
+        // Unknown raw value must also safely fall back to `.fastFallbackTCP`.
+        let unknownJSON = Data(#"{"anytlsQUICPolicy":"future_mode"}"#.utf8)
+        let decodedUnknown = try JSONDecoder().decode(UserSettings.self, from: unknownJSON)
+        XCTAssertEqual(decodedUnknown.anytlsQUICPolicy, .fastFallbackTCP)
+
+        for mode in UserSettings.AnyTLSQUICPolicy.allCases {
+            var s = UserSettings()
+            s.anytlsQUICPolicy = mode
+            let data = try JSONEncoder().encode(s)
+            let restored = try JSONDecoder().decode(UserSettings.self, from: data)
+            XCTAssertEqual(restored.anytlsQUICPolicy, mode)
+        }
     }
 
 }

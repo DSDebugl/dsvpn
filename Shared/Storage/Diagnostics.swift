@@ -4,24 +4,40 @@ import os
 enum Diagnostics {
     private static let ioQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).diagnostics.io", qos: .utility)
     private static let logger = Logger(subsystem: AppIdentity.diagnosticsSubsystem, category: "WARP")
-    private static let dateFormatter = ISO8601DateFormatter()
-    private static let maxBytes: UInt64 = 32_000
+    /// Total ring-buffer disk cap per process (active + single rotated archive = 256 KiB).
+    static let ringBufferLimitBytes: UInt64 = 256 * 1024
+    private static let maxBytes: UInt64 = ringBufferLimitBytes / 2
+    private static let maxEntryBytes = 4096
+
+    private static func sanitizeProcess(_ raw: String) -> String {
+        let clean = raw.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_" }
+        let result = String(String.UnicodeScalarView(clean))
+        return result.isEmpty ? "app" : result
+    }
+
+    private static func truncateEntry(_ message: String) -> String {
+        guard message.utf8.count > maxEntryBytes else { return message }
+        let suffix = "…[truncated]"
+        let limit = max(0, maxEntryBytes - suffix.utf8.count)
+        var bytes = 0
+        var out = ""
+        for ch in message {
+            let chBytes = ch.utf8.count
+            if bytes + chBytes > limit { break }
+            out.append(ch)
+            bytes += chBytes
+        }
+        return out + suffix
+    }
+    private static var lastRecordedByProcess: [String: (message: String, timestamp: Date)] = [:]
+    private static let duplicateCoalesceWindow: TimeInterval = 2.0
 
     private static func tryWithFileLock<T>(root: URL, process: String, _ body: () -> T) -> T? {
-        CrossProcessFileLock.tryWithLock(at: root.appendingPathComponent(".\(process).log.lock"), body)
+        let safe = sanitizeProcess(process)
+        return CrossProcessFileLock.tryWithLock(at: root.appendingPathComponent(".\(safe).log.lock"), body)
     }
 
-    static let defaultProcesses = ["app", "probe", "tunnel"]
-
-    static func reset(_ process: String) {
-        ioQueue.sync {
-            guard let root = try? WARPConfiguration.container() else { return }
-            _ = tryWithFileLock(root: root, process: process) {
-                try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log"))
-                try? FileManager.default.removeItem(at: root.appendingPathComponent("\(process).log.1"))
-            }
-        }
-    }
+    static let defaultProcesses = ["app", "probe", "tunnel", "shared"]
 
     static func resetAll(_ processes: [String] = defaultProcesses) {
         ioQueue.sync {
@@ -32,6 +48,9 @@ enum Diagnostics {
                     try? fm.removeItem(at: root.appendingPathComponent("\(process).log"))
                     try? fm.removeItem(at: root.appendingPathComponent("\(process).log.1"))
                 }
+            }
+            _ = tryWithFileLock(root: root, process: "snapshot") {
+                try? fm.removeItem(at: root.appendingPathComponent("last-tunnel-snapshot.txt"))
             }
         }
     }
@@ -50,11 +69,17 @@ enum Diagnostics {
                     }
                 }
             }
+            let snapshotURL = root.appendingPathComponent("last-tunnel-snapshot.txt")
+            if fm.fileExists(atPath: snapshotURL.path),
+               let size = (try? snapshotURL.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+               size > 0 {
+                return true
+            }
             return false
         }
     }
 
-    static func rotatePreservingTail(_ process: String, maxLines: Int = 40) {
+    static func rotatePreservingTail(_ process: String, maxLines: Int = 200) {
         ioQueue.sync {
             guard let root = try? WARPConfiguration.container() else { return }
             _ = tryWithFileLock(root: root, process: process) {
@@ -68,11 +93,37 @@ enum Diagnostics {
                     return
                 }
                 let tail = lines.suffix(maxLines).joined(separator: "\n")
-                let header = "--- previous tunnel tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n--- new tunnel session ---\n"
+                let ts = formatISO(Date())
+                let header = "\(ts) --- previous \(process) tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n\(ts) --- new \(process) session ---\n"
                 if let data = header.data(using: .utf8) {
                     try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
             }
+        }
+    }
+
+    static func saveLastTunnelSnapshot(_ text: String) {
+        ioQueue.async {
+            guard let root = try? WARPConfiguration.container() else { return }
+            _ = tryWithFileLock(root: root, process: "snapshot") {
+                let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
+                let payload = "\(formatISO(Date())) \(text.prefix(60_000))"
+                if let data = payload.data(using: .utf8), data.count <= 64 * 1024 {
+                    try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }
+            }
+        }
+    }
+
+    static func loadLastTunnelSnapshot() -> String? {
+        ioQueue.sync {
+            guard let root = try? WARPConfiguration.container() else { return nil }
+            let raw = tryWithFileLock(root: root, process: "snapshot") { () -> String in
+                let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
+                return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            }
+            let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
         }
     }
 
@@ -81,11 +132,19 @@ enum Diagnostics {
         logger.notice("\(process, privacy: .public): \(message, privacy: .public)")
         let timestamp = Date()
         ioQueue.async {
+            if let previous = lastRecordedByProcess[process],
+               previous.message == message,
+               timestamp.timeIntervalSince(previous.timestamp) < duplicateCoalesceWindow {
+                return
+            }
+            lastRecordedByProcess[process] = (message, timestamp)
             guard let root = try? WARPConfiguration.container() else { return }
             _ = tryWithFileLock(root: root, process: process) {
-                let url = root.appendingPathComponent("\(process).log")
-                let archive = root.appendingPathComponent("\(process).log.1")
-                let line = "\(dateFormatter.string(from: timestamp)) \(message)\n"
+                let safeProcess = sanitizeProcess(process)
+                let boundedMessage = truncateEntry(message)
+                let url = root.appendingPathComponent("\(safeProcess).log")
+                let archive = root.appendingPathComponent("\(safeProcess).log.1")
+                let line = "\(formatISO(timestamp)) \(boundedMessage)\n"
                 guard let data = line.data(using: .utf8) else { return }
                 let fm = FileManager.default
                 if fm.fileExists(atPath: url.path) {
@@ -156,17 +215,65 @@ enum Diagnostics {
 
     private static func readUnlocked(_ process: String) -> String {
         guard let root = try? WARPConfiguration.container() else { return "" }
-        let archive = (try? String(contentsOf: root.appendingPathComponent("\(process).log.1"), encoding: .utf8)) ?? ""
-        let current = (try? String(contentsOf: root.appendingPathComponent("\(process).log"), encoding: .utf8)) ?? ""
-        let combined = archive + current
+        let lockURL = root.appendingPathComponent(".\(process).log.lock")
+        let combined: String = CrossProcessFileLock.withLock(at: lockURL) {
+            let archive = (try? String(contentsOf: root.appendingPathComponent("\(process).log.1"), encoding: .utf8)) ?? ""
+            let current = (try? String(contentsOf: root.appendingPathComponent("\(process).log"), encoding: .utf8)) ?? ""
+            return archive + current
+        }
         if combined.utf8.count > Int(maxBytes) {
-            let tail = String(combined.suffix(Int(maxBytes)))
+            let tail = String(decoding: combined.utf8.suffix(Int(maxBytes)), as: UTF8.self)
             if let nl = tail.firstIndex(of: "\n") {
                 return String(tail[tail.index(after: nl)...])
             }
             return tail
         }
         return combined
+    }
+
+
+    private static let formatterLock = NSLock()
+    private static let cachedISOFormatter = ISO8601DateFormatter()
+
+    private static func formatISO(_ date: Date) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        return cachedISOFormatter.string(from: date)
+    }
+    private static let cachedLocalFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.calendar = Calendar(identifier: .gregorian)
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return df
+    }()
+
+    static func formatLocalTimestamp(_ date: Date, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if cachedLocalFormatter.timeZone != timeZone {
+            cachedLocalFormatter.timeZone = timeZone
+        }
+        return cachedLocalFormatter.string(from: date)
+    }
+
+    static func localizeTimestamps(in text: String, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        guard !text.isEmpty else { return text }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if cachedLocalFormatter.timeZone != timeZone {
+            cachedLocalFormatter.timeZone = timeZone
+        }
+        return text
+            .components(separatedBy: "\n")
+            .map { line -> String in
+                guard let ts = isoTimestampPrefix(line), let date = cachedISOFormatter.date(from: ts) else {
+                    return line
+                }
+                let rest = line[line.index(line.startIndex, offsetBy: 20)...]
+                return cachedLocalFormatter.string(from: date) + rest
+            }
+            .joined(separator: "\n")
     }
 
     private static func isoTimestampPrefix(_ line: String) -> String? {

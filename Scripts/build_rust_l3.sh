@@ -20,13 +20,20 @@ fi
 
 rustup target add "$TARGET"
 
-export SDKROOT="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+SDKROOT="$(xcrun --sdk "$SDK_NAME" --show-sdk-path)"
+export SDKROOT
 export IPHONEOS_DEPLOYMENT_TARGET="26.0"
+
+LOCK_ARGS=()
+if [[ -f "RustL3/Cargo.lock" ]]; then
+  LOCK_ARGS+=(--locked)
+fi
 
 echo "Building RustL3 ($TARGET) with SDKROOT=$SDKROOT..."
 cargo build \
   --manifest-path RustL3/Cargo.toml \
   --release \
+  "${LOCK_ARGS[@]}" \
   --target "$TARGET"
 
 cp -f "RustL3/target/$TARGET/release/libdsvpn_l3.a" "$OUT_DIR/libdsvpn_l3.a"

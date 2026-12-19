@@ -12,6 +12,14 @@ enum FastHandshakeScreener {
         let retried: Bool
     }
 
+    struct ScreeningUnavailableError: LocalizedError, Sendable {
+        let errnoCode: Int32
+        var errorDescription: String? {
+            let text: LocalizedText = "当前网络未就绪或未授予网络权限（UDP errno \(errnoCode)）"
+            return text.localized()
+        }
+    }
+
     // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
     private static let awgI1Suffix: [UInt8] = [
         0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
@@ -30,6 +38,7 @@ enum FastHandshakeScreener {
         let firstSentAt: TimeInterval
         var retrySentAt: TimeInterval?
         var verifiedRTT: Int?
+        var failed = false
 
         var retried: Bool { retrySentAt != nil }
 
@@ -53,7 +62,8 @@ enum FastHandshakeScreener {
         account: WARPAccount,
         timeout: TimeInterval = 1.8,
         maxWinners: Int = 12,
-        bindInterface: String? = nil
+        bindInterface: String? = nil,
+        pacingMicroseconds: useconds_t = 200
     ) async throws -> [Match] {
         guard !endpoints.isEmpty else { return [] }
         guard let privData = Data(base64Encoded: account.privateKey), privData.count == 32,
@@ -61,8 +71,22 @@ enum FastHandshakeScreener {
             return []
         }
 
-        return try await Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
+        final class ScreenerCancelFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func cancel() { lock.lock(); value = true; lock.unlock() }
+            var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let cancelFlag = ScreenerCancelFlag()
+        let workQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).fast-screener", qos: .userInitiated)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                workQueue.async {
+                    if cancelFlag.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
             let r0: UInt8 = account.reserved.count == 3 ? account.reserved[0] : 0
             let r1: UInt8 = account.reserved.count == 3 ? account.reserved[1] : 0
             let r2: UInt8 = account.reserved.count == 3 ? account.reserved[2] : 0
@@ -74,12 +98,21 @@ enum FastHandshakeScreener {
             var slots: [Slot] = []
             slots.reserveCapacity(endpoints.count)
             var scratch = [UInt8](repeating: 0, count: 2048)
+            var attemptedCount = 0
+            var lastSocketErrno: Int32 = 0
 
             let startUptime = ProcessInfo.processInfo.systemUptime
 
             for endpoint in endpoints {
+                if cancelFlag.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 guard endpoint.kind == .wg || endpoint.kind == .awg else { continue }
-                guard let fd = makeConnectedUDPSocket(host: endpoint.host, port: UInt16(endpoint.port), isIPv6: endpoint.family == .ipv6, ifIndex: ifIndex) else {
+                attemptedCount += 1
+                let sockResult = makeConnectedUDPSocket(host: endpoint.host, port: UInt16(clamping: endpoint.port), isIPv6: endpoint.family == .ipv6, ifIndex: ifIndex)
+                guard let fd = sockResult.fd else {
+                    if sockResult.errnoCode != 0 { lastSocketErrno = sockResult.errnoCode }
                     continue
                 }
                 let index = UInt32.random(in: 1...0x00FF_FFFF)
@@ -107,12 +140,21 @@ enum FastHandshakeScreener {
                 let sentAt = ProcessInfo.processInfo.systemUptime
                 sendInitiation(fd: fd, kind: endpoint.kind, initPacket: initPkt)
                 slots.append(Slot(endpoint: endpoint, fd: fd, handle: handle, initPacket: initPkt, sentAt: sentAt))
-                if slots.count % 4 == 0 {
-                    Darwin.usleep(200)
+                if pacingMicroseconds > 500 {
+                    Darwin.usleep(pacingMicroseconds)
+                } else if slots.count % 4 == 0 {
+                    Darwin.usleep(pacingMicroseconds)
                 }
             }
 
-            guard !slots.isEmpty else { return [] }
+            if slots.isEmpty {
+                if attemptedCount > 0 && lastSocketErrno != 0 {
+                    continuation.resume(throwing: ScreeningUnavailableError(errnoCode: lastSocketErrno))
+                    return
+                }
+                continuation.resume(returning: [])
+                return
+            }
 
             let deadline = startUptime + max(0.8, timeout)
             let retryAt = startUptime + min(0.85, timeout * 0.45)
@@ -126,7 +168,10 @@ enum FastHandshakeScreener {
             activeIndices.reserveCapacity(slots.count)
 
             while true {
-                try Task.checkCancellation()
+                if cancelFlag.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now >= deadline { break }
                 if let g = graceDeadline, now >= g { break }
@@ -134,7 +179,7 @@ enum FastHandshakeScreener {
                 pfds.removeAll(keepingCapacity: true)
                 activeIndices.removeAll(keepingCapacity: true)
 
-                for (i, slot) in slots.enumerated() where slot.verifiedRTT == nil {
+                for (i, slot) in slots.enumerated() where slot.verifiedRTT == nil && !slot.failed {
                     if slot.retrySentAt == nil && now >= retryAt {
                         slot.retrySentAt = now
                         sendInitiation(fd: slot.fd, kind: slot.endpoint.kind, initPacket: slot.initPacket)
@@ -152,10 +197,27 @@ enum FastHandshakeScreener {
                 if ready <= 0 { continue }
 
                 let recvNow = ProcessInfo.processInfo.systemUptime
-                for (pIdx, pfd) in pfds.enumerated() where (pfd.revents & Int16(POLLIN)) != 0 {
+                for (pIdx, pfd) in pfds.enumerated() {
+                    let hasIn = (pfd.revents & Int16(POLLIN)) != 0
+                    let hasErr = (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0
+                    guard hasIn || hasErr else { continue }
                     let slot = slots[activeIndices[pIdx]]
+                    if hasErr && !hasIn {
+                        var errCode: Int32 = 0
+                        var errLen = socklen_t(MemoryLayout<Int32>.size)
+                        _ = Darwin.getsockopt(slot.fd, SOL_SOCKET, SO_ERROR, &errCode, &errLen)
+                        slot.failed = true
+                        continue
+                    }
                     let n = recvBuf.withUnsafeMutableBufferPointer { buf in
                         Darwin.recv(slot.fd, buf.baseAddress, buf.count, 0)
+                    }
+                    if n < 0 {
+                        let e = errno
+                        if hasErr || e == ECONNREFUSED || e == EHOSTUNREACH || e == ENETUNREACH || e == EBADF {
+                            slot.failed = true
+                        }
+                        continue
                     }
                     guard n >= 92 else { continue }
                     // WireGuard Handshake Response message type is 2 in byte 0.
@@ -186,73 +248,74 @@ enum FastHandshakeScreener {
                 }
             }
 
+            if cancelFlag.isCancelled {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
             // Always rank first-try (non-retried) low-RTT nodes strictly ahead of retried nodes.
-            return slots.compactMap { slot -> Match? in
+            let ranked = slots.compactMap { slot -> Match? in
                 guard let rtt = slot.verifiedRTT else { return nil }
                 return Match(endpoint: slot.endpoint, rttMS: rtt, retried: slot.retried)
             }.sorted {
                 if $0.retried != $1.retried { return !$0.retried }
                 return $0.rttMS < $1.rttMS
             }
-        }.value
+            continuation.resume(returning: ranked)
+                }
+            }
+        } onCancel: {
+            cancelFlag.cancel()
+        }
     }
 
-    private static func makeConnectedUDPSocket(host: String, port: UInt16, isIPv6: Bool, ifIndex: UInt32) -> Int32? {
-        let family: Int32 = isIPv6 ? AF_INET6 : AF_INET
-        let fd = Darwin.socket(family, SOCK_DGRAM, IPPROTO_UDP)
-        guard fd >= 0 else { return nil }
+    private static func makeConnectedUDPSocket(host: String, port: UInt16, isIPv6: Bool, ifIndex: UInt32) -> (fd: Int32?, errnoCode: Int32) {
+        var hints = addrinfo(
+            ai_flags: AI_DEFAULT,
+            ai_family: isIPv6 ? AF_INET6 : AF_UNSPEC,
+            ai_socktype: SOCK_DGRAM,
+            ai_protocol: IPPROTO_UDP,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var res: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, String(port), &hints, &res)
+        guard status == 0, let first = res else { return (nil, EINVAL) }
+        defer { freeaddrinfo(res) }
 
-        // Non-blocking + prevent SIGPIPE
-        let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-        var noSigPipe: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-
-        if ifIndex > 0 {
-            var idx = ifIndex
-            if isIPv6 {
-                _ = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
-            } else {
-                _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+        var lastErrno: Int32 = EINVAL
+        var cursor: UnsafeMutablePointer<addrinfo>? = first
+        while let info = cursor {
+            cursor = info.pointee.ai_next
+            let fd = Darwin.socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
+            guard fd >= 0 else {
+                lastErrno = errno
+                continue
             }
-        }
+            // Non-blocking + prevent SIGPIPE
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-        let connected: Int32
-        if isIPv6 {
-            var addr = sockaddr_in6()
-            addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            addr.sin6_family = sa_family_t(AF_INET6)
-            addr.sin6_port = port.bigEndian
-            guard inet_pton(AF_INET6, host, &addr.sin6_addr) == 1 else {
-                Darwin.close(fd)
-                return nil
-            }
-            connected = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            if ifIndex > 0 {
+                var idx = ifIndex
+                if info.pointee.ai_family == AF_INET6 {
+                    _ = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
+                } else {
+                    _ = setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, socklen_t(MemoryLayout<UInt32>.size))
                 }
             }
-        } else {
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
-                Darwin.close(fd)
-                return nil
-            }
-            connected = withUnsafePointer(to: &addr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                }
-            }
-        }
 
-        if connected != 0 && errno != EINPROGRESS {
+            let connected = Darwin.connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
+            if connected == 0 || errno == EINPROGRESS {
+                return (fd, 0)
+            }
+            lastErrno = errno
             Darwin.close(fd)
-            return nil
         }
-        return fd
+        return (nil, lastErrno)
     }
 
     private static func sendInitiation(fd: Int32, kind: WARPProtocol, initPacket: [UInt8]) {

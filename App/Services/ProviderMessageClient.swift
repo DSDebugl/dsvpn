@@ -4,17 +4,37 @@ import os
 
 @MainActor
 enum VPNConnectionAwaiter {
-    static func wait(timeout: TimeInterval = 30, pollIntervalNanoseconds: UInt64 = 100_000_000, status: () -> NEVPNStatus, refresh: () -> Void) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
+    static func wait(
+        timeout: TimeInterval = 30,
+        pollIntervalNanoseconds: UInt64 = 100_000_000,
+        status: () -> NEVPNStatus,
+        refresh: () -> Void,
+        retryStart: ((Int) -> Void)? = nil,
+        onTimeout: ((NEVPNStatus, Bool) -> Void)? = nil
+    ) async throws {
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let deadline = startedAt + timeout
         var started = false
+        var retryCount = 0
+        let retryThresholds: [TimeInterval] = [2.0, 5.0]
         while true {
             try Task.checkCancellation(); refresh()
             let current = status()
             if current == .connected { return }
             if [.connecting, .reasserting].contains(current) { started = true }
             if started && [.disconnected, .invalid].contains(current) { throw WARPError.message("无法建立 VPN 隧道。") }
-            guard ProcessInfo.processInfo.systemUptime < deadline else { throw WARPError.message("等待 VPN 连接超时。") }
-            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+            let now = ProcessInfo.processInfo.systemUptime
+            if !started && current == .disconnected,
+               retryCount < retryThresholds.count,
+               (now - startedAt) >= retryThresholds[retryCount] {
+                retryCount += 1
+                retryStart?(retryCount)
+            }
+            guard now < deadline else {
+                onTimeout?(current, started)
+                throw WARPError.message("等待 VPN 连接超时。")
+            }
+            try await Task.sleep(for: .nanoseconds(pollIntervalNanoseconds))
         }
     }
 }
@@ -28,7 +48,8 @@ enum ProviderMessageClient {
             try await withCheckedThrowingContinuation { continuation in
                 response.attach(continuation)
                 let deadlineTask = Task {
-                    do { try await Task.sleep(nanoseconds: UInt64(max(0, timeout) * 1_000_000_000)) } catch { return }
+                    let safeTimeout = timeout.isFinite ? max(0, timeout) : 20
+                    do { try await Task.sleep(for: .seconds(safeTimeout)) } catch { return }
                     response.finish(.failure(WARPError.message("隧道响应超时。")))
                 }
                 response.setDeadline(deadlineTask)
@@ -48,8 +69,8 @@ enum ProviderMessageClient {
 
 @MainActor
 enum DisconnectedPreparation {
-    static func run(disconnect: () -> Void, waitUntilDisconnected: () async throws -> Void, prepare: () -> Void) async throws {
-        disconnect()
+    static func run(disconnect: () async -> Void, waitUntilDisconnected: () async throws -> Void, prepare: () -> Void) async throws {
+        await disconnect()
         try await waitUntilDisconnected()
         prepare()
     }

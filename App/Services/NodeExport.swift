@@ -6,14 +6,6 @@ enum NodeExportFormat: String, CaseIterable, Identifiable, Sendable {
     var id: String { rawValue }
     var label: String { switch self { case .v2ray: return "V2Ray"; case .clash: return "Clash"; case .singBox: return "sing-box" } }
     static func available(for kind: WARPProtocol) -> [Self] { kind == .wg ? allCases : [.clash] }
-    func detail(for kind: WARPProtocol) -> String {
-        switch self {
-        case .v2ray: return "适用于 v2rayN / v2rayNG 的 WireGuard 分享链接，每行一个节点。"
-        case .clash:
-            return "Clash YAML 节点配置块，合并到现有配置使用。"
-        case .singBox: return "sing-box 1.11+ 的 WireGuard 节点配置块，合并到现有配置使用。"
-        }
-    }
 }
 
 struct NodeExportPayload: Sendable {

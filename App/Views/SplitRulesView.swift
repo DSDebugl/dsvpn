@@ -20,10 +20,43 @@ struct SplitRulesView: View {
     }
 
     @State private var activeSheet: ActiveSheet?
-    @State private var statusBanner: String?
+    @State private var statusBanner: SplitRuleRefreshResult?
+    @State private var pendingDeleteRule: RuleSubscription?
 
     private var isDark: Bool { colorScheme == .dark }
+
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
+
+    private func localizedRuleSubtitle(_ sub: RuleSubscription) -> String {
+        if sub.isCustom {
+            let total = sub.customEntries.count
+            if sub.hasMixedActions {
+                let proxyCount = sub.customEntries.filter { $0.action == .proxy }.count
+                let directCount = sub.customEntries.filter { $0.action == .direct }.count
+                let rejectCount = sub.customEntries.filter { $0.action == .reject }.count
+                var parts: [String] = []
+                if proxyCount > 0 { parts.append("\(t("代理")) \(proxyCount)") }
+                if directCount > 0 { parts.append("\(t("直连")) \(directCount)") }
+                if rejectCount > 0 { parts.append("\(t("拒绝")) \(rejectCount)") }
+                return "\(total) \(t("条规则")) · \(parts.joined(separator: " / "))"
+            }
+            return "\(total) \(t("条规则")) · \(t("本地生效"))"
+        }
+        let countText: String
+        if sub.ipCount > 0 && sub.domainCount > 0 {
+            countText = "\(sub.ipCount + sub.domainCount) \(t("条规则"))"
+        } else if sub.ipCount > 0 {
+            countText = "\(sub.ipCount) \(t("条 IP"))"
+        } else if sub.domainCount > 0 {
+            countText = "\(sub.domainCount) \(t("条域名"))"
+        } else if sub.isBuiltIn {
+            countText = t("内置 \(CNExcludedRoutes.cnCIDRs.count) 条兜底 IP")
+        } else {
+            countText = t("待同步")
+        }
+        let intervalText = t(sub.updateInterval.shortDescription(customHours: sub.customIntervalHours))
+        return "\(countText) · \(intervalText)"
+    }
 
     var body: some View {
         ZStack {
@@ -40,6 +73,7 @@ struct SplitRulesView: View {
                 .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
         }
         .navigationTitle(t("分流规则"))
         .navigationBarTitleDisplayMode(.inline)
@@ -96,9 +130,26 @@ struct SplitRulesView: View {
                     )
                 }
             }
-            .preferredColorScheme(model.settings.theme.colorScheme)
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
+        .alert(
+            t("删除分流规则？"),
+            isPresented: Binding(
+                get: { pendingDeleteRule != nil },
+                set: { if !$0 { pendingDeleteRule = nil } }
+            )
+        ) {
+            Button(t("取消"), role: .cancel) { pendingDeleteRule = nil }
+            Button(t("删除"), role: .destructive) {
+                if let target = pendingDeleteRule {
+                    DSHaptics.warning()
+                    model.deleteSplitRule(id: target.id)
+                    statusBanner = SplitRuleRefreshResult(message: "已删除规则组", isIssue: false)
+                }
+                pendingDeleteRule = nil
+            }
+        } message: {
+            Text(pendingDeleteRule.map { "「\($0.name)」\(t("将被永久删除，无法恢复。"))" } ?? "")
+        }
     }
 
     // MARK: - Top Hero Summary & FINAL Policy Card
@@ -129,6 +180,7 @@ struct SplitRulesView: View {
 
                 Button {
                     Task {
+                        DSHaptics.tap()
                         let summary = await model.refreshAllSplitRules(onlyDue: false)
                         statusBanner = summary
                     }
@@ -144,8 +196,9 @@ struct SplitRulesView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Capsule().fill(DSTheme.sapphire.opacity(isDark ? 0.22 : 0.12)))
+                    .animation(.easeInOut(duration: 0.2), value: model.updatingSplitRules)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(DSTactileButtonStyle(scale: 0.95))
                 .disabled(model.updatingSplitRules)
             }
 
@@ -164,18 +217,20 @@ struct SplitRulesView: View {
             }
 
             if let issue = model.splitRuleIssue {
-                Label(issue, systemImage: "exclamationmark.triangle.fill")
+                Label(t(LocalizedText(issue)), systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if let banner = statusBanner, !banner.isEmpty {
+            if let banner = statusBanner, !banner.message.key.isEmpty {
+                let isIssueBanner = banner.isIssue
+                let bannerTint: Color = isIssueBanner ? .orange : DSTheme.emerald
                 HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: isIssueBanner ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(DSTheme.emerald)
-                    Text(banner)
+                        .foregroundStyle(bannerTint)
+                    Text(t(banner.message))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -189,13 +244,14 @@ struct SplitRulesView: View {
                             .padding(6)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(DSTactileButtonStyle())
+                    .accessibilityLabel(t("关闭"))
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(DSTheme.emerald.opacity(isDark ? 0.16 : 0.08))
+                        .fill(bannerTint.opacity(isDark ? 0.16 : 0.08))
                 )
             }
 
@@ -220,6 +276,7 @@ struct SplitRulesView: View {
                         let selected = model.splitRuleConfig.finalAction == action
                         Button {
                             withAnimation(.snappy(duration: 0.2)) {
+                                DSHaptics.selection()
                                 model.setFinalSplitAction(action)
                             }
                         } label: {
@@ -233,7 +290,7 @@ struct SplitRulesView: View {
                                         .fill(selected ? actionColor(action) : Color.clear)
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DSTactileButtonStyle())
                     }
                 }
                 .padding(3)
@@ -318,15 +375,27 @@ struct SplitRulesView: View {
                                         Capsule().fill(isDark ? Color.white.opacity(0.10) : Color(.systemGray5))
                                     )
                             }
+                            let hasProxyAction = sub.isCustom ? sub.customEntries.contains(where: { $0.action == .proxy }) : (sub.action == .proxy)
+                            if hasProxyAction {
+                                if let boundLabel = model.ruleBindingDisplayLabel(forRuleID: sub.id.uuidString) {
+                                    Text("\(t("唯一走："))\(t(LocalizedText(boundLabel)))")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.purple)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.purple.opacity(isDark ? 0.22 : 0.12)))
+                                        .lineLimit(1)
+                                }
+                            }
                         }
 
                         if let err = sub.lastError, !err.isEmpty {
-                            Text(err)
+                            Text(t(LocalizedText(err)))
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                                 .lineLimit(1)
                         } else {
-                            Text(sub.summarySubtitle)
+                            Text(localizedRuleSubtitle(sub))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -337,11 +406,12 @@ struct SplitRulesView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DSTactileButtonStyle())
 
-            Toggle("", isOn: Binding(
+            Toggle(sub.name, isOn: Binding(
                 get: { sub.enabled },
                 set: { enabled in
+                    DSHaptics.selection()
                     model.toggleSplitRule(id: sub.id, enabled: enabled)
                 }
             ))
@@ -363,6 +433,7 @@ struct SplitRulesView: View {
             }
             if canMoveUp {
                 Button {
+                    DSHaptics.selection()
                     model.moveSplitRule(id: sub.id, offset: -1)
                 } label: {
                     Label(t("上移优先级"), systemImage: "arrow.up")
@@ -370,6 +441,7 @@ struct SplitRulesView: View {
             }
             if canMoveDown {
                 Button {
+                    DSHaptics.selection()
                     model.moveSplitRule(id: sub.id, offset: 1)
                 } label: {
                     Label(t("下移优先级"), systemImage: "arrow.down")
@@ -377,7 +449,7 @@ struct SplitRulesView: View {
             }
             if !sub.isBuiltIn {
                 Button(role: .destructive) {
-                    model.deleteSplitRule(id: sub.id)
+                    pendingDeleteRule = sub
                 } label: {
                     Label(t("删除"), systemImage: "trash")
                 }
@@ -407,7 +479,7 @@ struct SplitRulesView: View {
                         .fill(DSTheme.sapphire.opacity(isDark ? 0.18 : 0.10))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DSTactileButtonStyle())
 
             Button {
                 activeSheet = .addCustom
@@ -427,7 +499,7 @@ struct SplitRulesView: View {
                         .fill(DSTheme.sapphire.opacity(isDark ? 0.18 : 0.10))
                 )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DSTactileButtonStyle())
         }
         .padding(.top, 4)
     }
@@ -456,10 +528,14 @@ struct SplitRulesView: View {
         }
     }
 
-    private func formatRuleCount(_ count: Int) -> String {
+    private static let ruleCountFormatter: NumberFormatter = {
         let f = NumberFormatter()
         f.numberStyle = .decimal
-        return f.string(from: NSNumber(value: count)) ?? "\(count)"
+        return f
+    }()
+
+    private func formatRuleCount(_ count: Int) -> String {
+        Self.ruleCountFormatter.string(from: NSNumber(value: count)) ?? "\(count)"
     }
 }
 
@@ -472,13 +548,23 @@ private struct RuleSubscriptionEditorSheet: View {
     let canMoveDown: Bool
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    private var rowBackground: Color {
+        colorScheme == .dark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+    }
     @State private var name: String
     @State private var url: String
     @State private var action: RuleAction
     @State private var updateInterval: RuleUpdateInterval
     @State private var customHoursText: String
+    @State private var includeApplePushDirect: Bool
+    @State private var outboundID: UInt16
+    @State private var fallbackPolicy: UInt8
     @State private var saving = false
+    @State private var saveTaskToken = UUID()
     @State private var errorMessage: String?
+    @State private var showDeleteConfirm = false
+    @State private var saveTask: Task<Void, Never>?
 
     init(model: VPNModel, existing: RuleSubscription?, canMoveUp: Bool, canMoveDown: Bool) {
         self.model = model
@@ -490,6 +576,9 @@ private struct RuleSubscriptionEditorSheet: View {
         _action = State(initialValue: existing?.action ?? .reject)
         _updateInterval = State(initialValue: existing?.updateInterval ?? .daily)
         _customHoursText = State(initialValue: String(existing?.customIntervalHours ?? 24))
+        _includeApplePushDirect = State(initialValue: existing?.effectiveIncludeApplePushDirect ?? false)
+        _outboundID = State(initialValue: existing?.outboundID ?? 0)
+        _fallbackPolicy = State(initialValue: existing?.fallbackPolicy ?? 0)
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -517,6 +606,7 @@ private struct RuleSubscriptionEditorSheet: View {
                 } header: {
                     Text(t("规则信息"))
                 }
+                .listRowBackground(rowBackground)
 
                 Section {
                     HStack(spacing: 4) {
@@ -534,7 +624,7 @@ private struct RuleSubscriptionEditorSheet: View {
                                         Capsule().fill(selected ? colorFor(item) : Color.clear)
                                     )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DSTactileButtonStyle())
                         }
                     }
                     .padding(3)
@@ -545,6 +635,9 @@ private struct RuleSubscriptionEditorSheet: View {
                 } footer: {
                     Text(t("IP 规则支持代理/直连/拒绝（按列表顺序优先生效）；域名规则在原生 L3 模式下仅支持 DNS 拦截（拒绝）。"))
                 }
+                .listRowBackground(rowBackground)
+
+
 
                 Section {
                     NavigationLink {
@@ -579,36 +672,52 @@ private struct RuleSubscriptionEditorSheet: View {
                 } footer: {
                     Text(t("支持 12 小时 / 每天 / 每 3 天 / 每周 / 仅手动 / 自定义小时。"))
                 }
+                .listRowBackground(rowBackground)
+
+                if existing?.id == RuleSubscription.presetAppleID {
+                    Section {
+                        Toggle(t("包含推送子域 (push.apple.com)"), isOn: $includeApplePushDirect)
+                    } header: {
+                        Text(t("Apple 推送补充"))
+                    } footer: {
+                        Text(t("社区 apple.txt 默认排除 push.apple.com 推送子域（走海外代理）。开启后将把 push.apple.com 一并纳入 Apple 直连。"))
+                    }
+                    .listRowBackground(rowBackground)
+                }
 
                 if let existing {
                     if canMoveUp || canMoveDown {
                         Section {
                             if canMoveUp {
                                 Button {
+                                    DSHaptics.selection()
                                     model.moveSplitRule(id: existing.id, offset: -1)
                                     dismiss()
                                 } label: {
                                     Label(t("上移优先级"), systemImage: "arrow.up")
                                 }
+                                .disabled(saving)
                             }
                             if canMoveDown {
                                 Button {
+                                    DSHaptics.selection()
                                     model.moveSplitRule(id: existing.id, offset: 1)
                                     dismiss()
                                 } label: {
                                     Label(t("下移优先级"), systemImage: "arrow.down")
                                 }
+                                .disabled(saving)
                             }
                         } header: {
                             Text(t("匹配顺序"))
                         }
+                        .listRowBackground(rowBackground)
                     }
 
                     if !existing.isBuiltIn {
                         Section {
                             Button(role: .destructive) {
-                                model.deleteSplitRule(id: existing.id)
-                                dismiss()
+                                showDeleteConfirm = true
                             } label: {
                                 HStack {
                                     Spacer()
@@ -616,18 +725,24 @@ private struct RuleSubscriptionEditorSheet: View {
                                     Spacer()
                                 }
                             }
+                            .disabled(saving)
                         }
+                        .listRowBackground(rowBackground)
                     }
                 }
 
                 Section {
                     Button {
-                        Task { await saveAndFetch() }
+                        saveTask?.cancel()
+                        saveTask = Task { await saveAndFetch() }
                     } label: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Spacer()
                             if saving {
-                                ProgressView().tint(.white)
+                                ProgressView().tint(.white).controlSize(.small)
+                                Text(t("正在验证并保存…"))
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
                             } else {
                                 Text(t(existing == nil ? "下载并验证规则" : "保存并立即更新"))
                                     .font(.headline)
@@ -637,24 +752,47 @@ private struct RuleSubscriptionEditorSheet: View {
                         }
                         .padding(.vertical, 6)
                     }
+                    .buttonStyle(DSTactileButtonStyle(scale: 0.98))
                     .listRowBackground(DSTheme.sapphire)
                     .disabled(saving || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(SettingsBentoBackground())
             .navigationTitle(t(existing == nil ? "添加规则订阅" : "编辑规则订阅"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button(t("取消")) { dismiss() }
-                        .disabled(saving)
+                    Button(t("取消")) {
+                        saveTask?.cancel()
+                        saving = false
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(t("保存")) {
-                        Task { await saveOnly() }
+                        saveTask?.cancel()
+                        saveTask = Task { await saveOnly() }
                     }
                     .disabled(saving || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+            }
+            .alert(
+                t("删除此规则订阅？"),
+                isPresented: $showDeleteConfirm
+            ) {
+                Button(t("取消"), role: .cancel) {}
+                Button(t("删除"), role: .destructive) {
+                    if let existing {
+                        DSHaptics.warning()
+                        model.deleteSplitRule(id: existing.id)
+                    }
+                    dismiss()
+                }
+            } message: {
+                Text(existing.map { "「\($0.name)」\(t("将被永久删除，无法恢复。"))" } ?? "")
             }
             .alert(
                 t("规则订阅提示"),
@@ -665,7 +803,10 @@ private struct RuleSubscriptionEditorSheet: View {
             ) {
                 Button(t("好")) { errorMessage = nil }
             } message: {
-                Text(errorMessage ?? "")
+                Text(errorMessage.map { t(LocalizedText($0)) } ?? "")
+            }
+            .onDisappear {
+                saveTask?.cancel()
             }
         }
     }
@@ -673,7 +814,7 @@ private struct RuleSubscriptionEditorSheet: View {
     private func buildSubscription() -> RuleSubscription {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fallbackName = URL(string: trimmedURL)?.lastPathComponent.nilIfEmpty ?? "自定义规则"
+        let fallbackName = URL(string: trimmedURL)?.lastPathComponent.nilIfEmpty ?? t("自定义规则")
         let hours = max(1, min(720, Int(customHoursText.trimmingCharacters(in: .whitespaces)) ?? 24))
         return RuleSubscription(
             id: existing?.id ?? UUID(),
@@ -687,23 +828,49 @@ private struct RuleSubscriptionEditorSheet: View {
             lastUpdatedAt: existing?.lastUpdatedAt,
             ipCount: existing?.ipCount ?? 0,
             domainCount: existing?.domainCount ?? 0,
-            lastError: nil
+            lastError: nil,
+            includeApplePushDirect: existing?.id == RuleSubscription.presetAppleID ? includeApplePushDirect : existing?.includeApplePushDirect,
+            outboundID: action == .proxy ? outboundID : 0,
+            fallbackPolicy: fallbackPolicy
         )
     }
 
+    private func cleanUpNonProxyBindingIfNeeded(_ sub: RuleSubscription) {
+        guard sub.action != .proxy,
+              let target = model.gladosRuleBindings[sub.id.uuidString] else { return }
+        let remaining = Set(model.boundRuleIDs(for: target).filter { $0 != sub.id.uuidString })
+        model.updateRuleBindings(for: target, selectedRuleIDs: remaining)
+    }
+
     private func saveOnly() async {
+        let token = UUID()
+        saveTaskToken = token
+        saving = true
+        defer { if saveTaskToken == token { saving = false } }
         let sub = buildSubscription()
-        await model.saveSplitRule(sub, fetchNow: existing == nil)
-        dismiss()
+        let urlChanged = existing == nil || existing?.url != sub.url
+        if let err = await model.saveSplitRule(sub, fetchNow: urlChanged) {
+            guard !Task.isCancelled, saveTaskToken == token else { return }
+            errorMessage = err
+        } else {
+            cleanUpNonProxyBindingIfNeeded(sub)
+            guard !Task.isCancelled, saveTaskToken == token else { return }
+            dismiss()
+        }
     }
 
     private func saveAndFetch() async {
+        let token = UUID()
+        saveTaskToken = token
         saving = true
-        defer { saving = false }
+        defer { if saveTaskToken == token { saving = false } }
         let sub = buildSubscription()
         if let err = await model.saveSplitRule(sub, fetchNow: true) {
+            guard !Task.isCancelled, saveTaskToken == token else { return }
             errorMessage = err
         } else {
+            cleanUpNonProxyBindingIfNeeded(sub)
+            guard !Task.isCancelled, saveTaskToken == token else { return }
             dismiss()
         }
     }
@@ -749,8 +916,13 @@ private struct CustomSplitRuleEditorSheet: View {
     @State private var name: String
     @State private var rows: [EditableRow]
     @State private var invalidRowIDs: Set<UUID> = []
+    @State private var showDeleteGroupConfirm = false
+    @State private var outboundID: UInt16
+    @State private var fallbackPolicy: UInt8
     @State private var errorMessage: String?
     @State private var saving = false
+    @State private var saveTaskToken = UUID()
+    @State private var saveTask: Task<Void, Never>?
 
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -765,6 +937,8 @@ private struct CustomSplitRuleEditorSheet: View {
             EditableRow(id: $0.id, pattern: $0.pattern, matchType: $0.matchType, action: $0.action)
         }
         _rows = State(initialValue: initial.isEmpty ? [EditableRow()] : initial)
+        _outboundID = State(initialValue: existing?.outboundID ?? 0)
+        _fallbackPolicy = State(initialValue: existing?.fallbackPolicy ?? 0)
     }
 
     var body: some View {
@@ -827,7 +1001,7 @@ private struct CustomSplitRuleEditorSheet: View {
                                         )
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DSTactileButtonStyle())
 
                             Text(t("支持域名后缀、精确域名、关键词及 IPv4 / CIDR；粘贴完整网址将自动提取域名。"))
                                 .font(.caption)
@@ -835,14 +1009,16 @@ private struct CustomSplitRuleEditorSheet: View {
                         }
 
                         if let errorMessage {
-                            Text(errorMessage)
+                            Text(t(LocalizedText(errorMessage)))
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
 
                         // Save CTA
                         Button {
-                            Task { await saveGroup() }
+                            guard !saving else { return }
+                            saveTask?.cancel()
+                            saveTask = Task { await saveGroup() }
                         } label: {
                             HStack(spacing: 6) {
                                 if saving {
@@ -866,7 +1042,7 @@ private struct CustomSplitRuleEditorSheet: View {
                                     .shadow(color: DSTheme.sapphire.opacity(0.28), radius: 8, y: 3)
                             )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(DSTactileButtonStyle())
                         .disabled(saving)
 
                         // Ordering & Delete controls for existing group
@@ -874,6 +1050,7 @@ private struct CustomSplitRuleEditorSheet: View {
                             HStack(spacing: 10) {
                                 if canMoveUp {
                                     Button {
+                                        DSHaptics.selection()
                                         model.moveSplitRule(id: existing.id, offset: -1)
                                         dismiss()
                                     } label: {
@@ -884,10 +1061,12 @@ private struct CustomSplitRuleEditorSheet: View {
                                             .padding(.vertical, 10)
                                             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DSTactileButtonStyle())
+                                    .disabled(saving)
                                 }
                                 if canMoveDown {
                                     Button {
+                                        DSHaptics.selection()
                                         model.moveSplitRule(id: existing.id, offset: 1)
                                         dismiss()
                                     } label: {
@@ -898,11 +1077,11 @@ private struct CustomSplitRuleEditorSheet: View {
                                             .padding(.vertical, 10)
                                             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(DSTactileButtonStyle())
+                                    .disabled(saving)
                                 }
                                 Button(role: .destructive) {
-                                    model.deleteSplitRule(id: existing.id)
-                                    dismiss()
+                                    showDeleteGroupConfirm = true
                                 } label: {
                                     Label(t("删除整组"), systemImage: "trash")
                                         .font(.caption.weight(.semibold))
@@ -911,7 +1090,8 @@ private struct CustomSplitRuleEditorSheet: View {
                                         .padding(.vertical, 10)
                                         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.red.opacity(isDark ? 0.16 : 0.09)))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(DSTactileButtonStyle())
+                                .disabled(saving)
                             }
                             .padding(.top, 2)
                         }
@@ -919,6 +1099,7 @@ private struct CustomSplitRuleEditorSheet: View {
                     .padding(20)
                 }
                 .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle(t(existing == nil ? "添加自定义规则" : "编辑自定义规则"))
             .navigationBarTitleDisplayMode(.inline)
@@ -931,8 +1112,28 @@ private struct CustomSplitRuleEditorSheet: View {
                             .font(.footnote.weight(.bold))
                             .foregroundStyle(.secondary)
                     }
+                    .accessibilityLabel(t("关闭"))
                 }
             }
+        }
+        .alert(
+            t("删除自定义规则组？"),
+            isPresented: $showDeleteGroupConfirm
+        ) {
+            Button(t("取消"), role: .cancel) {}
+            Button(t("删除整组"), role: .destructive) {
+                if let existing {
+                    DSHaptics.warning()
+                    model.deleteSplitRule(id: existing.id)
+                }
+                dismiss()
+            }
+        } message: {
+            Text(existing.map { "「\($0.name)」\(t("中的所有自定义规则将被移除，无法恢复。"))" } ?? "")
+        }
+        .onDisappear {
+            saveTask?.cancel()
+            saveTask = nil
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -953,13 +1154,15 @@ private struct CustomSplitRuleEditorSheet: View {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             rows.removeAll { $0.id == row.id }
                             invalidRowIDs.remove(row.id)
+                            errorMessage = nil
                         }
                     } label: {
                         Image(systemName: "minus.circle.fill")
                             .font(.title3)
                             .foregroundStyle(.red)
                     }
-                    .buttonStyle(.plain)
+                    .accessibilityLabel(t("删除"))
+                    .buttonStyle(DSTactileButtonStyle())
                 }
             }
 
@@ -1036,6 +1239,7 @@ private struct CustomSplitRuleEditorSheet: View {
                 guard let idx = rows.firstIndex(where: { $0.id == id }) else { return }
                 rows[idx].pattern = newValue
                 invalidRowIDs.remove(id)
+                errorMessage = nil
                 if rows[idx].matchType != .ip && CustomSplitRuleHelper.detectIPv4(newValue) {
                     rows[idx].matchType = .ip
                 }
@@ -1047,6 +1251,7 @@ private struct CustomSplitRuleEditorSheet: View {
         guard let idx = rows.firstIndex(where: { $0.id == id }) else { return }
         rows[idx].matchType = mode
         invalidRowIDs.remove(id)
+        errorMessage = nil
     }
 
     private func setAction(_ action: RuleAction, for id: UUID) {
@@ -1126,15 +1331,29 @@ private struct CustomSplitRuleEditorSheet: View {
             domainCount: validated.filter { $0.matchType != .ip }.count,
             lastError: nil,
             isCustom: true,
-            customEntries: validated
+            customEntries: validated,
+            outboundID: validated.contains(where: { $0.action == .proxy }) ? outboundID : 0,
+            fallbackPolicy: fallbackPolicy
         )
 
+        let token = UUID()
+        saveTaskToken = token
         saving = true
+        defer {
+            if saveTaskToken == token {
+                saving = false
+                saveTask = nil
+            }
+        }
         let issue = await model.saveCustomSplitRuleGroup(group)
-        saving = false
+        guard !Task.isCancelled, saveTaskToken == token else { return }
         if let issue {
             errorMessage = issue
         } else {
+            if !validated.contains(where: { $0.action == .proxy }), let target = model.gladosRuleBindings[group.id.uuidString] {
+                let remaining = Set(model.boundRuleIDs(for: target).filter { $0 != group.id.uuidString })
+                model.updateRuleBindings(for: target, selectedRuleIDs: remaining)
+            }
             dismiss()
         }
     }

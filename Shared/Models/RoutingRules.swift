@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 enum RoutingMode: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -24,7 +23,7 @@ struct RoutingPreferences: Codable, Equatable, Sendable {
     var region: RoutingRegion = .cn
 }
 
-/// Digest & hash helpers retained for split-rule revision validation.
+/// Digest helper retained for split-rule revision validation.
 enum RoutingManifest {
     static let host = "raw.githubusercontent.com"
 
@@ -32,7 +31,4 @@ enum RoutingManifest {
         value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    static func hash(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
 }

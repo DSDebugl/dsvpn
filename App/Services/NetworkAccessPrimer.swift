@@ -10,10 +10,10 @@ final class NetworkAccessPrimer {
         guard !started else { return }
         started = true
         let options = URLSessionConfiguration.ephemeral
-        options.waitsForConnectivity = true
+        options.waitsForConnectivity = false
         options.allowsCellularAccess = true
-        options.timeoutIntervalForRequest = 15
-        options.timeoutIntervalForResource = 60
+        options.timeoutIntervalForRequest = 8
+        options.timeoutIntervalForResource = 10
         let session = URLSession(configuration: options)
         self.session = session
         guard let url = URL(string: WARPConfiguration.testURL) else {
@@ -26,7 +26,11 @@ final class NetworkAccessPrimer {
         session.dataTask(with: request) { [weak self] _, response, error in
             if let error { Diagnostics.record("network access request: \(error.localizedDescription)", process: "app") }
             else { Diagnostics.record("network access response=\((response as? HTTPURLResponse)?.statusCode ?? 0)", process: "app") }
+            let shouldRetryLater = (error != nil)
             Task { @MainActor [weak self] in
+                if shouldRetryLater {
+                    self?.started = false
+                }
                 self?.session?.finishTasksAndInvalidate(); self?.session = nil
             }
         }.resume()

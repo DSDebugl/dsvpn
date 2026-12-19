@@ -10,7 +10,25 @@ final class TunnelWatchdog {
     private var lastInterfaceKey: String?
     private var startedAt: TimeInterval = 0
     private var consecutiveFailures = 0
+    private var failoverInFlight = false
+    private var failoverGeneration = 0
+    private var lastFailoverAt: TimeInterval? = nil
     private var running = false
+
+    private func triggerFailoverIfAllowed(_ failover: @escaping @MainActor () async -> Void) async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let cooldownElapsed = lastFailoverAt.map { (now - $0) >= 15 } ?? true
+        guard running, !failoverInFlight, cooldownElapsed else { return }
+        failoverInFlight = true
+        lastFailoverAt = now
+        let gen = failoverGeneration
+        defer {
+            if failoverGeneration == gen {
+                failoverInFlight = false
+            }
+        }
+        await failover()
+    }
 
     func start(
         checkInterval: TimeInterval = 60,
@@ -25,9 +43,10 @@ final class TunnelWatchdog {
         failoverHandler = onFailoverNeeded
 
         healthTask = Task { [weak self] in
-            let intervalNS = UInt64(max(15, checkInterval) * 1_000_000_000)
+            let clampedSec = checkInterval.isFinite ? min(max(15, checkInterval), 3600) : 60
+            let intervalNS = UInt64(clampedSec * 1_000_000_000)
             while !Task.isCancelled {
-                do { try await Task.sleep(nanoseconds: intervalNS) } catch { break }
+                do { try await Task.sleep(for: .nanoseconds(intervalNS)) } catch { break }
                 guard let self, self.running, let probe = self.probeHandler, let failover = self.failoverHandler else { break }
                 let ok = await probe()
                 guard self.running, !Task.isCancelled else { break }
@@ -38,7 +57,7 @@ final class TunnelWatchdog {
                     Diagnostics.record("watchdog probe failed (\(self.consecutiveFailures)/3)", process: "app")
                     if self.consecutiveFailures >= 3 {
                         self.consecutiveFailures = 0
-                        await failover()
+                        await self.triggerFailoverIfAllowed(failover)
                     }
                 }
             }
@@ -57,20 +76,25 @@ final class TunnelWatchdog {
 
         transitionTask?.cancel()
         transitionTask = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
             guard let self, self.running, !Task.isCancelled,
                   let probe = self.probeHandler, let failover = self.failoverHandler else { return }
-            let ok = await probe()
+            let firstOK = await probe()
+            guard self.running, !Task.isCancelled, !firstOK else { return }
+            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
             guard self.running, !Task.isCancelled else { return }
-            if !ok {
-                await failover()
-            }
+            let secondOK = await probe()
+            guard self.running, !Task.isCancelled, !secondOK else { return }
+            await self.triggerFailoverIfAllowed(failover)
         }
     }
 
     func stop() {
         running = false
         consecutiveFailures = 0
+        failoverGeneration &+= 1
+        failoverInFlight = false
+        lastFailoverAt = nil
         lastInterfaceKey = nil
         probeHandler = nil
         failoverHandler = nil
@@ -78,5 +102,10 @@ final class TunnelWatchdog {
         transitionTask = nil
         healthTask?.cancel()
         healthTask = nil
+    }
+
+    deinit {
+        transitionTask?.cancel()
+        healthTask?.cancel()
     }
 }

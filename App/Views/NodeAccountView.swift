@@ -32,10 +32,6 @@ struct NodeAccountView: View {
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
-    private var cardBackground: Color {
-        colorScheme == .dark ? Color(red: 0.095, green: 0.102, blue: 0.125) : Color(.secondarySystemGroupedBackground)
-    }
-
     private var cardBorder: Color {
         colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.06)
     }
@@ -59,7 +55,7 @@ struct NodeAccountView: View {
                                 let selected = model.settings.accountMode == mode
                                 Button {
                                     guard model.settings.accountMode != mode else { return }
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    DSHaptics.selection()
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
                                         do {
                                             try model.setAccountMode(mode)
@@ -112,12 +108,12 @@ struct NodeAccountView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         sectionHeader("已保存的个人账号")
                         VStack(spacing: 0) {
-                            ForEach(Array(model.savedPersonalAccounts.enumerated()), id: \.element.fingerprint) { idx, acct in
-                                let isCurrent = model.personalAccount?.fingerprint == acct.fingerprint
+                            ForEach(Array(model.savedPersonalAccounts.enumerated()), id: \.element.identityFingerprint) { idx, acct in
+                                let isCurrent = model.personalAccount?.identityFingerprint == acct.identityFingerprint
                                 HStack(spacing: 12) {
                                     Button {
                                         guard !isCurrent else { return }
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        DSHaptics.selection()
                                         withAnimation(.spring(response: 0.25, dampingFraction: 0.86)) {
                                             do {
                                                 try model.selectPersonalAccount(acct)
@@ -238,11 +234,11 @@ struct NodeAccountView: View {
                             }
 
                             Button {
-                                Task { await startZeroTrustLogin() }
+                                runAccountAction { await startZeroTrustLogin() }
                             } label: {
                                 HStack(spacing: 8) {
                                     if busy { ProgressView().tint(.white).controlSize(.small) }
-                                    Text(t("前往 Cloudflare 邮箱登录"))
+                                    Text(t(busy ? "正在打开登录…" : "前往 Cloudflare 邮箱登录"))
                                         .font(.subheadline.weight(.semibold))
                                 }
                                 .foregroundStyle(.white)
@@ -257,7 +253,7 @@ struct NodeAccountView: View {
                                         .shadow(color: DSTheme.sapphire.opacity(0.32), radius: 8, y: 3)
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DSTactileButtonStyle(scale: 0.975))
                             .disabled(busy || model.active)
                             .opacity(busy || model.active ? 0.6 : 1)
                             .accessibilityIdentifier("zeroTrustLoginButton")
@@ -275,15 +271,26 @@ struct NodeAccountView: View {
                                         .textInputAutocapitalization(.never)
                                         .padding(10)
                                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(inputBackground))
-                                    Button(t("验证并绑定")) {
-                                        Task { await bindPastedZeroTrustToken() }
+                                    Button {
+                                        triggerBindPastedZeroTrustToken()
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            if busy {
+                                                ProgressView()
+                                                    .tint(DSTheme.sapphire)
+                                                    .controlSize(.small)
+                                            }
+                                            Text(t(busy ? "验证中…" : "验证并绑定"))
+                                                .font(.subheadline.weight(.semibold))
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DSTheme.sapphire.opacity(0.18)))
+                                        .foregroundStyle(DSTheme.sapphire)
                                     }
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 10)
-                                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DSTheme.sapphire.opacity(0.18)))
-                                    .foregroundStyle(DSTheme.sapphire)
+                                    .buttonStyle(DSTactileButtonStyle(scale: 0.975))
                                     .disabled(busy || model.active)
+                                    .opacity(busy || model.active ? 0.65 : 1)
                                 }
                                 .padding(.top, 8)
                             }
@@ -314,11 +321,11 @@ struct NodeAccountView: View {
                             }
 
                             Button {
-                                Task { await bindWarpPlusLicense() }
+                                runAccountAction { await bindWarpPlusLicense() }
                             } label: {
                                 HStack(spacing: 8) {
                                     if busy { ProgressView().tint(.white).controlSize(.small) }
-                                    Text(t("绑定 WARP+ 密钥"))
+                                    Text(t(busy ? "绑定中…" : "绑定 WARP+ 密钥"))
                                         .font(.subheadline.weight(.semibold))
                                 }
                                 .foregroundStyle(.white)
@@ -333,7 +340,7 @@ struct NodeAccountView: View {
                                         .shadow(color: DSTheme.sapphire.opacity(0.32), radius: 8, y: 3)
                                 )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(DSTactileButtonStyle(scale: 0.975))
                             .disabled(busy || model.active)
                             .opacity(busy || model.active ? 0.6 : 1)
                             .accessibilityIdentifier("warpPlusBindButton")
@@ -388,13 +395,13 @@ struct NodeAccountView: View {
             Button(t("仅本机退出"), role: .destructive) {
                 let target = accountPendingLogout
                 accountPendingLogout = nil
-                Task { await performLogout(target, revokeRemote: false) }
+                runAccountAction { await performLogout(target, revokeRemote: false) }
             }
             if let acct = accountPendingLogout ?? model.personalAccount, acct.origin != .imported, !acct.token.isEmpty {
                 Button(t("退出并注销 Cloudflare 后台设备"), role: .destructive) {
                     let target = accountPendingLogout
                     accountPendingLogout = nil
-                    Task { await performLogout(target, revokeRemote: true) }
+                    runAccountAction { await performLogout(target, revokeRemote: true) }
                 }
             }
             Button(t("取消"), role: .cancel) {
@@ -403,7 +410,7 @@ struct NodeAccountView: View {
         } message: {
             if let target = accountPendingLogout,
                model.savedPersonalAccounts.count > 1 {
-                if model.personalAccount?.fingerprint == target.fingerprint {
+                if model.personalAccount?.identityFingerprint == target.identityFingerprint {
                     Text(t("移除当前账号后将自动切换到其他已保存账号。"))
                 } else {
                     Text(t("将从本机已保存账号列表中移除该账号。"))
@@ -415,7 +422,7 @@ struct NodeAccountView: View {
         .alert(t("账号提示"), isPresented: Binding(get: { statusAlert != nil }, set: { if !$0 { statusAlert = nil } })) {
             Button(t("好")) { statusAlert = nil }
         } message: {
-            Text(statusAlert ?? "")
+            Text(statusAlert.map { t(LocalizedText($0)) } ?? "")
         }
     }
 
@@ -430,19 +437,30 @@ struct NodeAccountView: View {
         SettingsBentoCardSurface()
     }
 
-    private func startZeroTrustLogin() async {
+    @MainActor
+    private func runAccountAction(_ operation: @escaping @MainActor () async -> Void) {
+        guard !busy, !model.active else { return }
         busy = true
-        defer { busy = false }
+        Task { @MainActor in
+            defer { busy = false }
+            await operation()
+        }
+    }
+
+    private func startZeroTrustLogin() async {
         do {
             let (team, jwt) = try await authHelper.authenticate(teamName: teamName)
             try await model.loginZeroTrust(teamName: team, jwtToken: jwt)
             statusAlert = t("登录成功，已切换为您的 Zero Trust 专属账号。")
         } catch {
+            if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return }
             statusAlert = error.localizedDescription
         }
     }
 
-    private func bindPastedZeroTrustToken() async {
+    @MainActor
+    private func triggerBindPastedZeroTrustToken() {
+        guard !busy, !model.active else { return }
         let team = CloudflareAccessAuth.normalizedTeamName(teamName)
         guard CloudflareAccessAuth.isValidTeamName(team) else {
             statusAlert = t("请先填写有效的团队名称。")
@@ -452,21 +470,19 @@ struct NodeAccountView: View {
             statusAlert = t("未识别到有效的登录令牌，请粘贴完整的回调链接或 eyJ... 令牌。")
             return
         }
-        busy = true
-        defer { busy = false }
-        do {
-            try await model.loginZeroTrust(teamName: team, jwtToken: jwt)
-            pastedToken = ""
-            showTokenFallback = false
-            statusAlert = t("绑定成功，已切换为您的 Zero Trust 专属账号。")
-        } catch {
-            statusAlert = error.localizedDescription
+        runAccountAction {
+            do {
+                try await model.loginZeroTrust(teamName: team, jwtToken: jwt)
+                pastedToken = ""
+                showTokenFallback = false
+                statusAlert = t("绑定成功，已切换为您的 Zero Trust 专属账号。")
+            } catch {
+                statusAlert = error.localizedDescription
+            }
         }
     }
 
     private func bindWarpPlusLicense() async {
-        busy = true
-        defer { busy = false }
         do {
             try await model.loginWarpPlus(licenseKey: licenseKey)
             licenseKey = ""
@@ -477,13 +493,14 @@ struct NodeAccountView: View {
     }
 
     private func performLogout(_ target: WARPAccount?, revokeRemote: Bool) async {
-        busy = true
-        defer { busy = false }
         do {
             if let target {
                 try await model.removePersonalAccount(target, revokeRemote: revokeRemote)
             } else {
                 try await model.logoutPersonalAccount(revokeRemote: revokeRemote)
+            }
+            if revokeRemote && (model.message.key.contains("未能通知") || model.message.key.contains("注销失败")) {
+                statusAlert = t(model.message)
             }
         } catch {
             statusAlert = error.localizedDescription
@@ -496,6 +513,7 @@ struct NodeAccountView: View {
 private struct ManualCredentialSheet: View {
     var model: VPNModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var label = ""
     @State private var privateKey = ""
     @State private var ipv4 = "172.16.0.2"
@@ -503,6 +521,10 @@ private struct ManualCredentialSheet: View {
     @State private var reserved = ""
     @State private var peerPublicKey = ""
     @State private var errorText: String?
+
+    private var rowBackground: Color {
+        colorScheme == .dark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+    }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -516,6 +538,7 @@ private struct ManualCredentialSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
+                .listRowBackground(rowBackground)
                 Section(t("可选参数（留空使用默认）")) {
                     TextField("IPv4 (172.16.0.2)", text: $ipv4)
                         .font(.system(.caption, design: .monospaced))
@@ -534,13 +557,21 @@ private struct ManualCredentialSheet: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                 }
+                .listRowBackground(rowBackground)
                 if let errorText {
                     Section {
-                        Text(errorText).font(.caption).foregroundStyle(.red)
+                        Text(t(LocalizedText(errorText))).font(.caption).foregroundStyle(.red)
                     }
+                    .listRowBackground(rowBackground)
                 }
             }
+            .onChange(of: [privateKey, ipv4, ipv6, reserved, peerPublicKey]) { _, _ in
+                errorText = nil
+            }
             .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollContentBackground(.hidden)
+            .background(SettingsBentoBackground())
             .navigationTitle(t("手动导入凭证"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -559,6 +590,7 @@ private struct ManualCredentialSheet: View {
                             errorText = error.localizedDescription
                         }
                     }
+                    .disabled(privateKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.active)
                 }
             }
         }
@@ -599,6 +631,7 @@ struct ResolverSettingsView: View {
 
     @State private var editorTarget: EditorTarget?
     @State private var errorMessage: String?
+    @State private var pendingDeleteEntry: UserSettings.CustomDNSEntry?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
@@ -608,7 +641,8 @@ struct ResolverSettingsView: View {
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
-    private var activeSelectedID: String {
+    private var activeSelectedID: String? {
+        guard !model.settings.doNotSetDNS else { return nil }
         let id = model.settings.selectedDNSID
         if Self.presets.contains(where: { $0.id == id }) { return id }
         if model.settings.customDNSEntries.contains(where: { $0.id.uuidString == id }) { return id }
@@ -622,6 +656,18 @@ struct ResolverSettingsView: View {
             SettingsBentoBackground()
 
             List {
+                if model.settings.doNotSetDNS {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(DSTheme.sapphire)
+                            Text(t("当前已启用「跟随系统 DNS」，以下预设与自定义 DNS 暂未接管；点选任一配置将自动恢复接管。"))
+                                .font(.caption)
+                                .foregroundStyle(Color(.secondaryLabel))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
                 // Section 1: Read-only built-in presets
                 Section {
                     ForEach(Self.presets) { preset in
@@ -690,9 +736,9 @@ struct ResolverSettingsView: View {
                                 ? DSTheme.sapphire.opacity(isDark ? 0.14 : 0.07)
                                 : (isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
                         )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                deleteCustomEntry(entry)
+                                pendingDeleteEntry = entry
                             } label: {
                                 Label(t("删除"), systemImage: "trash")
                             }
@@ -710,7 +756,7 @@ struct ResolverSettingsView: View {
                                 Label(t("编辑"), systemImage: "square.and.pencil")
                             }
                             Button(role: .destructive) {
-                                deleteCustomEntry(entry)
+                                pendingDeleteEntry = entry
                             } label: {
                                 Label(t("删除"), systemImage: "trash")
                             }
@@ -741,7 +787,7 @@ struct ResolverSettingsView: View {
                 } footer: {
                     VStack(alignment: .leading, spacing: 6) {
                         if let errorMessage {
-                            Text(errorMessage)
+                            Text(t(LocalizedText(errorMessage)))
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
@@ -766,6 +812,23 @@ struct ResolverSettingsView: View {
                 .accessibilityLabel(t("添加自定义地址"))
             }
         }
+        .alert(
+            t("删除自定义解析服务？"),
+            isPresented: Binding(
+                get: { pendingDeleteEntry != nil },
+                set: { if !$0 { pendingDeleteEntry = nil } }
+            )
+        ) {
+            Button(t("取消"), role: .cancel) { pendingDeleteEntry = nil }
+            Button(t("删除"), role: .destructive) {
+                if let target = pendingDeleteEntry {
+                    deleteCustomEntry(target)
+                }
+                pendingDeleteEntry = nil
+            }
+        } message: {
+            Text(pendingDeleteEntry.map { "「\($0.name)」\(t("将被删除；如当前正在使用，将自动切回默认解析服务。"))" } ?? "")
+        }
         .sheet(item: $editorTarget) { target in
             CustomDNSEditorSheet(
                 language: model.settings.language,
@@ -774,14 +837,12 @@ struct ResolverSettingsView: View {
                     return nil
                 }()
             ) { savedEntry in
-                upsertCustomEntry(savedEntry, isNew: {
+                try upsertCustomEntry(savedEntry, isNew: {
                     if case .create = target { return true }
                     return false
                 }())
             }
-            .preferredColorScheme(model.settings.theme.colorScheme)
         }
-        .preferredColorScheme(model.settings.theme.colorScheme)
     }
 
     private func entrySubtitle(_ entry: UserSettings.CustomDNSEntry) -> String {
@@ -794,33 +855,39 @@ struct ResolverSettingsView: View {
 
     private func selectPreset(_ preset: Preset) {
         var next = model.settings
+        next.doNotSetDNS = false
         next.selectedDNSID = preset.id
         next.customDNS = preset.value
+        guard next != model.settings else { errorMessage = nil; return }
         apply(next)
     }
 
     private func selectCustomEntry(_ entry: UserSettings.CustomDNSEntry) {
         var next = model.settings
+        next.doNotSetDNS = false
         next.selectedDNSID = entry.id.uuidString
         next.customDNS = entry.joinedValue
+        guard next != model.settings else { errorMessage = nil; return }
         apply(next)
     }
 
-    private func upsertCustomEntry(_ entry: UserSettings.CustomDNSEntry, isNew: Bool) {
+    private func upsertCustomEntry(_ entry: UserSettings.CustomDNSEntry, isNew: Bool) throws {
         var next = model.settings
         if let idx = next.customDNSEntries.firstIndex(where: { $0.id == entry.id }) {
             next.customDNSEntries[idx] = entry
             if next.selectedDNSID == entry.id.uuidString {
+                next.doNotSetDNS = false
                 next.customDNS = entry.joinedValue
             }
         } else {
             next.customDNSEntries.append(entry)
             if isNew {
+                next.doNotSetDNS = false
                 next.selectedDNSID = entry.id.uuidString
                 next.customDNS = entry.joinedValue
             }
         }
-        apply(next)
+        try applyThrowing(next)
     }
 
     private func deleteCustomEntry(_ entry: UserSettings.CustomDNSEntry) {
@@ -833,11 +900,15 @@ struct ResolverSettingsView: View {
         apply(next)
     }
 
+    private func applyThrowing(_ next: UserSettings) throws {
+        _ = try next.dnsServers()
+        try model.applySettings(next)
+        errorMessage = nil
+    }
+
     private func apply(_ next: UserSettings) {
         do {
-            _ = try next.dnsServers()
-            try model.applySettings(next)
-            errorMessage = nil
+            try applyThrowing(next)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -852,7 +923,7 @@ private struct CustomDNSEditorSheet: View {
 
     let language: AppLanguage
     let existingEntry: UserSettings.CustomDNSEntry?
-    let onSave: (UserSettings.CustomDNSEntry) -> Void
+    let onSave: (UserSettings.CustomDNSEntry) throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -864,7 +935,7 @@ private struct CustomDNSEditorSheet: View {
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
 
-    init(language: AppLanguage, existingEntry: UserSettings.CustomDNSEntry?, onSave: @escaping (UserSettings.CustomDNSEntry) -> Void) {
+    init(language: AppLanguage, existingEntry: UserSettings.CustomDNSEntry?, onSave: @escaping (UserSettings.CustomDNSEntry) throws -> Void) {
         self.language = language
         self.existingEntry = existingEntry
         self.onSave = onSave
@@ -920,12 +991,14 @@ private struct CustomDNSEditorSheet: View {
                                             withAnimation(.easeInOut(duration: 0.18)) {
                                                 rows.removeAll { $0.id == row.id }
                                                 invalidRowIDs.remove(row.id)
+                                                errorMessage = nil
                                             }
                                         } label: {
                                             Image(systemName: "minus.circle.fill")
                                                 .font(.title3)
                                                 .foregroundStyle(.red)
                                         }
+                                        .accessibilityLabel(t("删除"))
                                         .buttonStyle(.plain)
                                     }
                                 }
@@ -964,7 +1037,7 @@ private struct CustomDNSEditorSheet: View {
                         }
 
                         if let errorMessage {
-                            Text(errorMessage)
+                            Text(t(LocalizedText(errorMessage)))
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
@@ -1005,6 +1078,7 @@ private struct CustomDNSEditorSheet: View {
                     } label: {
                         Image(systemName: "xmark")
                     }
+                    .accessibilityLabel(t("关闭"))
                 }
             }
         }
@@ -1019,6 +1093,7 @@ private struct CustomDNSEditorSheet: View {
                 if let idx = rows.firstIndex(where: { $0.id == id }) {
                     rows[idx].text = newValue
                     invalidRowIDs.remove(id)
+                    errorMessage = nil
                 }
             }
         )
@@ -1043,14 +1118,17 @@ private struct CustomDNSEditorSheet: View {
         for row in rows {
             let trimmed = row.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
-            var probe = UserSettings()
-            probe.customDNS = trimmed
-            do {
-                _ = try probe.dnsServers()
-                nonEmpty.append(trimmed)
-            } catch {
-                invalidRowIDs.insert(row.id)
-                if firstError == nil { firstError = error.localizedDescription }
+            let tokens = trimmed.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init)
+            for token in tokens {
+                var probe = UserSettings()
+                probe.customDNS = token
+                do {
+                    _ = try probe.dnsServers()
+                    nonEmpty.append(token)
+                } catch {
+                    invalidRowIDs.insert(row.id)
+                    if firstError == nil { firstError = error.localizedDescription }
+                }
             }
         }
         if let firstError {
@@ -1073,7 +1151,11 @@ private struct CustomDNSEditorSheet: View {
                 name: resolvedName,
                 addresses: validated
             )
-            onSave(entry)
+            if let existingEntry, entry == existingEntry {
+                dismiss()
+                return
+            }
+            try onSave(entry)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

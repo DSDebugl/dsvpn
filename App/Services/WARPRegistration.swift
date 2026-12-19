@@ -28,9 +28,9 @@ struct WARPRegistration: WARPRegistering {
 
     private static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 90
-        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 25
+        configuration.waitsForConnectivity = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: configuration)
     }()
@@ -87,7 +87,7 @@ struct WARPRegistration: WARPRegistering {
             payload: payload,
             extraHeaders: ["CF-Access-Jwt-Assertion": cleanJWT]
         )
-        account = try Self.apply(regData, to: account, requireIdentity: true)
+        account = try await Self.applyAsync(regData, to: account, requireIdentity: true)
         account.state = .enrolling
 
         do {
@@ -97,7 +97,7 @@ struct WARPRegistration: WARPRegistering {
                 token: account.token,
                 payload: ["warp_enabled": true]
             )
-            account = try Self.apply(patchData, to: account, requireIdentity: false)
+            account = try await Self.applyAsync(patchData, to: account, requireIdentity: false)
             try Self.validateRegistered(account)
             account.state = .registered
             account.origin = .zeroTrust
@@ -121,7 +121,7 @@ struct WARPRegistration: WARPRegistering {
         }
         var account = WARPAccount.make(kind: kind, origin: .warpPlus)
         let regData = try await request(url: Self.baseURL, method: "POST", token: nil, payload: ["key": account.publicKey])
-        account = try Self.apply(regData, to: account, requireIdentity: true)
+        account = try await Self.applyAsync(regData, to: account, requireIdentity: true)
         account.state = .enrolling
 
         do {
@@ -134,7 +134,7 @@ struct WARPRegistration: WARPRegistering {
                 token: account.token,
                 payload: ["warp_enabled": true]
             )
-            account = try Self.apply(patchData, to: account, requireIdentity: false)
+            account = try await Self.applyAsync(patchData, to: account, requireIdentity: false)
             try Self.validateRegistered(account)
             account.state = .registered
             account.origin = .warpPlus
@@ -227,10 +227,10 @@ struct WARPRegistration: WARPRegistering {
         if response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 404 {
             return .revoked(statusCode: response.statusCode)
         }
-        try Self.validateStatus(response, method: "GET")
+        try Self.validateStatus(response)
         guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
 
-        var updated = try Self.apply(data, to: account, requireIdentity: false)
+        var updated = try await Self.applyAsync(data, to: account, requireIdentity: false)
         try Self.validateRegistered(updated)
         updated.state = .registered
         return .active(updated, changed: updated != account)
@@ -281,7 +281,7 @@ struct WARPRegistration: WARPRegistering {
             let payload: [String: Any] = ["key": account.publicKey]
             await progress(.init(stage: .registering, fraction: 0.12, title: "向 Cloudflare 创建注册", detail: "正在提交 \(kind.label) 设备公钥"))
             let response = try await request(url: Self.baseURL, method: "POST", token: nil, payload: payload)
-            account = try Self.apply(response, to: account, requireIdentity: true)
+            account = try await Self.applyAsync(response, to: account, requireIdentity: true)
             account.state = .enrolling
             try checkpoint(account)
         }
@@ -289,7 +289,7 @@ struct WARPRegistration: WARPRegistering {
         await progress(.init(stage: .enrolling, fraction: 0.18, title: "激活隧道身份", detail: "正在启用 WireGuard 设备身份"))
         let response = try await request(url: Self.baseURL.appendingPathComponent(account.id), method: "PATCH",
             token: account.token, payload: ["warp_enabled": true])
-        account = try Self.apply(response, to: account, requireIdentity: false)
+        account = try await Self.applyAsync(response, to: account, requireIdentity: false)
         await progress(.init(stage: .validating, fraction: 0.22, title: "校验注册结果", detail: "检查分配地址、对端公钥与设备身份"))
         try Self.validateRegistered(account)
         account.state = .registered
@@ -315,11 +315,12 @@ struct WARPRegistration: WARPRegistering {
         let request = try buildRequest(url: url, method: method, token: token, payload: payload, extraHeaders: extraHeaders)
         let pathLabel = Self.sanitizedPathLabel(url)
         let started = ProcessInfo.processInfo.systemUptime
+        Diagnostics.record("warp-api \(method) \(pathLabel) started", process: "app")
         let (data, response) = try await executeWithRetry(request, method: method, pathLabel: pathLabel)
         let elapsedMs = max(1, Int((ProcessInfo.processInfo.systemUptime - started) * 1000))
         Diagnostics.record("warp-api \(method) \(pathLabel) status=\(response.statusCode) elapsed=\(elapsedMs)ms", process: "app")
 
-        try Self.validateStatus(response, method: method)
+        try Self.validateStatus(response)
         guard data.count <= 128 * 1024 else { throw WARPError.message("注册服务响应过大。") }
         return data
     }
@@ -360,7 +361,7 @@ struct WARPRegistration: WARPRegistering {
                     let delay = backoffNS[min(attempt, backoffNS.count - 1)]
                     Diagnostics.record("warp-api retry \(attempt + 1) \(method) \(pathLabel) status=\(http.statusCode)", process: "app")
                     attempt += 1
-                    try await Task.sleep(nanoseconds: delay)
+                    try await Task.sleep(for: .nanoseconds(delay))
                     continue
                 }
                 return (data, http)
@@ -371,7 +372,7 @@ struct WARPRegistration: WARPRegistering {
                     let delay = backoffNS[min(attempt, backoffNS.count - 1)]
                     Diagnostics.record("warp-api retry \(attempt + 1) \(method) \(pathLabel) err=\(error.localizedDescription)", process: "app")
                     attempt += 1
-                    try await Task.sleep(nanoseconds: delay)
+                    try await Task.sleep(for: .nanoseconds(delay))
                     continue
                 }
                 throw lastError ?? error
@@ -423,7 +424,7 @@ struct WARPRegistration: WARPRegistering {
             || urlError.code == .timedOut
     }
 
-    private static func validateStatus(_ response: HTTPURLResponse, method: String) throws {
+    private static func validateStatus(_ response: HTTPURLResponse) throws {
         guard (200..<300).contains(response.statusCode) else {
             if response.statusCode == 401 || response.statusCode == 403 {
                 throw WARPError.message("身份验证失败或令牌已过期（HTTP \(response.statusCode)），请重新登录或检查密钥。")
@@ -477,18 +478,21 @@ struct WARPRegistration: WARPRegistering {
         return nil
     }
 
+    private static let directTLSVerifyQueue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.tls.verify")
+    private static let directDoHHTTPQueue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.doh.http")
+
     private static func performDirectHTTPSRequest(_ request: URLRequest, resolvedIP: String) async throws -> (Data, URLResponse) {
         guard let url = request.url, let host = url.host else {
             throw WARPError.message("无效的请求地址。")
         }
-        let portNum = UInt16(url.port ?? 443)
+        let portNum = UInt16(clamping: url.port ?? 443)
         guard let nwPort = NWEndpoint.Port(rawValue: portNum) else {
             throw WARPError.message("无效的端口。")
         }
 
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
-        let verifyQueue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.tls.verify")
+        let verifyQueue = Self.directTLSVerifyQueue
         sec_protocol_options_set_verify_block(tls.securityProtocolOptions, { _, trust, complete in
             let ref = sec_trust_copy_ref(trust).takeRetainedValue()
             let policy = SecPolicyCreateSSL(true, host as CFString)
@@ -507,7 +511,7 @@ struct WARPRegistration: WARPRegistering {
 
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
         let conn = NWConnection(host: NWEndpoint.Host(resolvedIP), port: nwPort, using: params)
-        let queue = DispatchQueue(label: AppIdentity.effectiveBundleID + ".reg.doh.http")
+        let queue = Self.directDoHHTTPQueue
 
         var path = url.path.isEmpty ? "/" : url.path
         if let query = url.query, !query.isEmpty { path += "?\(query)" }
@@ -527,23 +531,58 @@ struct WARPRegistration: WARPRegistering {
         var rawReq = Data(head.utf8)
         rawReq.append(body)
 
+        struct DirectRequestState: @unchecked Sendable {
+            var finished = false
+            var timeoutWorkItem: DispatchWorkItem?
+            var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+            var pendingResult: Result<(Data, URLResponse), Error>?
+        }
+        let state = OSAllocatedUnfairLock<DirectRequestState>(initialState: DirectRequestState())
+        let finish: @Sendable (Result<(Data, URLResponse), Error>) -> Void = { result in
+            let (work, cont) = state.withLock { s -> (DispatchWorkItem?, CheckedContinuation<(Data, URLResponse), Error>?) in
+                if s.finished { return (nil, nil) }
+                s.finished = true
+                let w = s.timeoutWorkItem
+                s.timeoutWorkItem = nil
+                if let c = s.continuation {
+                    s.continuation = nil
+                    return (w, c)
+                } else {
+                    s.pendingResult = result
+                    return (w, nil)
+                }
+            }
+            work?.cancel()
+            conn.stateUpdateHandler = nil
+            conn.cancel()
+            cont?.resume(with: result)
+        }
+
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let finished = OSAllocatedUnfairLock<Bool>(initialState: false)
-                let finish: (Result<(Data, URLResponse), Error>) -> Void = { result in
-                    let shouldResume = finished.withLock { done -> Bool in
-                        if done { return false }
-                        done = true
-                        return true
+                let earlyResult = state.withLock { s -> Result<(Data, URLResponse), Error>? in
+                    if let pending = s.pendingResult {
+                        s.pendingResult = nil
+                        return pending
                     }
-                    guard shouldResume else { return }
-                    conn.cancel()
-                    continuation.resume(with: result)
+                    s.continuation = continuation
+                    return nil
+                }
+                if let earlyResult {
+                    continuation.resume(with: earlyResult)
+                    return
                 }
 
-                queue.asyncAfter(deadline: .now() + 18) {
+                let timeoutWork = DispatchWorkItem {
                     finish(.failure(URLError(.timedOut)))
                 }
+                let scheduled = state.withLock { s -> Bool in
+                    if s.finished { return false }
+                    s.timeoutWorkItem = timeoutWork
+                    return true
+                }
+                guard scheduled else { return }
+                queue.asyncAfter(deadline: .now() + 10, execute: timeoutWork)
 
                 var buffer = Data()
                 func receiveLoop() {
@@ -555,11 +594,11 @@ struct WARPRegistration: WARPRegistering {
                                 return
                             }
                         }
-                        if isComplete || error != nil {
-                            if buffer.isEmpty, let error {
-                                finish(.failure(error))
-                                return
-                            }
+                        if let error {
+                            finish(.failure(error))
+                            return
+                        }
+                        if isComplete {
                             do {
                                 let parsed = try parseHTTP1Response(buffer, url: url)
                                 finish(.success(parsed))
@@ -572,8 +611,8 @@ struct WARPRegistration: WARPRegistering {
                     }
                 }
 
-                conn.stateUpdateHandler = { state in
-                    switch state {
+                conn.stateUpdateHandler = { connState in
+                    switch connState {
                     case .ready:
                         conn.send(content: rawReq, completion: .contentProcessed { sendErr in
                             if let sendErr {
@@ -590,10 +629,14 @@ struct WARPRegistration: WARPRegistering {
                         break
                     }
                 }
+                if Task.isCancelled {
+                    finish(.failure(CancellationError()))
+                    return
+                }
                 conn.start(queue: queue)
             }
         } onCancel: {
-            conn.cancel()
+            finish(.failure(CancellationError()))
         }
     }
 
@@ -624,33 +667,80 @@ struct WARPRegistration: WARPRegistering {
             }
         }
         let rawBody = Data(raw[range.upperBound...])
-        let body = isChunked ? decodeChunkedBody(rawBody) : rawBody
+        let body: Data
+        if isChunked {
+            guard let decoded = decodeChunkedBody(rawBody) else {
+                throw WARPError.message("注册服务分块响应不完整或格式无效。")
+            }
+            body = decoded
+        } else {
+            body = rawBody
+        }
         guard let http = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
             throw WARPError.message("无法构造 HTTP 响应。")
         }
         return (body, http)
     }
 
-    private static func decodeChunkedBody(_ data: Data) -> Data {
+    private static func decodeChunkedBody(_ data: Data) -> Data? {
         var out = Data()
         var idx = data.startIndex
         let crlf = Data("\r\n".utf8)
         while idx < data.endIndex {
-            guard let lineEnd = data[idx...].range(of: crlf) else { break }
+            guard let lineEnd = data[idx...].range(of: crlf) else { return nil }
             let sizeHex = String(decoding: data[idx..<lineEnd.lowerBound], as: UTF8.self)
                 .split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkLen = Int(sizeHex, radix: 16) else { break }
+            guard let chunkLen = Int(sizeHex, radix: 16), chunkLen >= 0 else { return nil }
             idx = lineEnd.upperBound
-            if chunkLen == 0 { break }
-            guard idx + chunkLen <= data.endIndex else { break }
+            if chunkLen == 0 {
+                if data.endIndex - idx >= 2, data[idx] == 0x0D, data[idx + 1] == 0x0A {
+                    return out
+                }
+                if data[idx...].range(of: Data("\r\n\r\n".utf8)) != nil {
+                    return out
+                }
+                return nil
+            }
+            let remaining = data.endIndex - idx
+            guard chunkLen <= remaining else { return nil }
             out.append(data[idx..<(idx + chunkLen)])
             idx += chunkLen
-            if idx + 2 <= data.endIndex { idx += 2 }
+            guard data.endIndex - idx >= 2, data[idx] == 0x0D, data[idx + 1] == 0x0A else { return nil }
+            idx += 2
         }
-        return out
+        return nil
+    }
+
+    static func applyAsync(_ data: Data, to existing: WARPAccount, requireIdentity: Bool) async throws -> WARPAccount {
+        let base = try apply(data, to: existing, requireIdentity: requireIdentity, allowBlockingDNS: false)
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return base
+        }
+        let object = root["result"] as? [String: Any] ?? root
+        guard let config = object["config"] as? [String: Any],
+              let peer = (config["peers"] as? [[String: Any]])?.first,
+              let endpoint = peer["endpoint"] as? [String: Any] else {
+            return base
+        }
+        var parsed: [WARPEndpoint] = []
+        for key in ["v4", "v6"] {
+            guard let address = endpoint[key] as? String else { continue }
+            if let direct = WARPEndpoint.parse(address, kind: base.kind) {
+                parsed.append(direct)
+            } else if let resolved = await Self.resolveHostnameEndpointAsync(address, kind: base.kind) {
+                parsed.append(resolved)
+            }
+        }
+        var updated = base
+        if !parsed.isEmpty { updated.endpoints = parsed }
+        return updated
     }
 
     static func apply(_ data: Data, to existing: WARPAccount, requireIdentity: Bool) throws -> WARPAccount {
+        try apply(data, to: existing, requireIdentity: requireIdentity, allowBlockingDNS: true)
+    }
+
+    private static func apply(_ data: Data, to existing: WARPAccount, requireIdentity: Bool, allowBlockingDNS: Bool) throws -> WARPAccount {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw WARPError.message("Cloudflare 注册响应无法解析。")
         }
@@ -661,7 +751,9 @@ struct WARPRegistration: WARPRegistering {
         if requireIdentity && (account.id.isEmpty || account.token.isEmpty) {
             throw WARPError.message("Cloudflare 未返回完整注册身份。")
         }
-        if let clientID = object["client_id"] as? String, let bytes = Data(base64Encoded: clientID), bytes.count == 3 {
+        let configObj = object["config"] as? [String: Any]
+        if let clientID = (object["client_id"] as? String) ?? (configObj?["client_id"] as? String),
+           let bytes = Data(base64Encoded: clientID), bytes.count == 3 {
             account.reserved = Array(bytes)
         }
         if let config = object["config"] as? [String: Any] {
@@ -674,12 +766,59 @@ struct WARPRegistration: WARPRegistering {
                 if let endpoint = peer["endpoint"] as? [String: Any] {
                     let parsed = ["v4", "v6"].compactMap { key -> WARPEndpoint? in
                         guard let address = endpoint[key] as? String else { return nil }
-                        return WARPEndpoint.parse(address, kind: account.kind)
+                        if let direct = WARPEndpoint.parse(address, kind: account.kind) {
+                            return direct
+                        }
+                        return allowBlockingDNS ? Self.resolveHostnameEndpoint(address, kind: account.kind) : nil
                     }
                     if !parsed.isEmpty { account.endpoints = parsed }
                 }
             }
         }
         return account
+    }
+
+    private static func resolveHostnameEndpoint(_ address: String, kind: WARPProtocol) -> WARPEndpoint? {
+        guard let parts = URLComponents(string: "udp://\(address)"),
+              let rawHost = parts.host,
+              let port = parts.port,
+              (1...65535).contains(port) else {
+            return nil
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let resolvedIPs = TunnelNetworkSettings.resolveServerIPs(host, timeout: 2.5)
+        for ip in resolvedIPs {
+            let ep = WARPEndpoint(host: ip, port: port, kind: kind)
+            if ep.isValid {
+                return ep
+            }
+        }
+        return nil
+    }
+
+    private static func resolveHostnameEndpointAsync(_ address: String, kind: WARPProtocol) async -> WARPEndpoint? {
+        guard let parts = URLComponents(string: "udp://\(address)"),
+              let rawHost = parts.host,
+              let port = parts.port,
+              (1...65535).contains(port) else {
+            return nil
+        }
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let resolvedIPs: [String] = await withCheckedContinuation { continuation in
+            TunnelNetworkSettings.resolveServerIPsAsync(
+                host,
+                timeout: 2.5,
+                callbackQueue: DispatchQueue.global(qos: .userInitiated)
+            ) { ips in
+                continuation.resume(returning: ips)
+            }
+        }
+        for ip in resolvedIPs {
+            let ep = WARPEndpoint(host: ip, port: port, kind: kind)
+            if ep.isValid {
+                return ep
+            }
+        }
+        return nil
     }
 }

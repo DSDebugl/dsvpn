@@ -57,7 +57,27 @@ final class SplitRuleIndexTests: XCTestCase {
         XCTAssertNotEqual(oldRevision,newRevision); XCTAssertEqual(try store.currentRevision(), newRevision)
         XCTAssertEqual(old.domainMatch("old.test")?.action, .direct); XCTAssertNil(old.domainMatch("new.test"))
         let new = try store.loadIndex(); XCTAssertNil(new.domainMatch("old.test")); XCTAssertEqual(new.domainMatch("new.test")?.action, .direct)
-        try save(String(repeating:"x",count:254)); XCTAssertThrowsError(try store.compileAndPublish(config:config)); XCTAssertEqual(try store.loadIndex().revision,newRevision)
+        var overflowSubs: [RuleSubscription] = []
+        for idx in 0..<(SplitRuleIndex.maxGroups + 1) {
+            let s = RuleSubscription(
+                id: UUID(),
+                name: "g\(idx)",
+                url: "https://example.invalid/\(idx).list",
+                action: .direct,
+                enabled: true,
+                updateInterval: .days3,
+                customIntervalHours: 72,
+                isBuiltIn: false,
+                lastUpdatedAt: nil,
+                ipCount: 0,
+                domainCount: 1,
+                lastError: nil
+            )
+            try store.saveParsedChecked(.init(ipv4CIDRs: [], exactDomains: ["g\(idx).test"], domainSuffixes: [], domainKeywords: []), id: s.id)
+            overflowSubs.append(s)
+        }
+        XCTAssertThrowsError(try store.compileAndPublish(config: SplitRuleConfig(subscriptions: overflowSubs, finalAction: .proxy)))
+        XCTAssertEqual(try store.loadIndex().revision, newRevision)
     }
 
     func testCorruptAndTruncatedIndexRejectedEvenWithValidBodyChecksum() throws {

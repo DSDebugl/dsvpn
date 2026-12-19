@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import XCTest
 @testable import DSVPN
@@ -137,19 +136,37 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertThrowsError(try s.transaction().perform()) { XCTAssertEqual(($0 as? TunnelSwitchFailure)?.restored, true) }
         XCTAssertEqual(s.events, ["union", "close", "reload-new", "routes-old"])
     }
-    func testUnknownReloadOutcomeRestoresOldCoreBeforeOldRoutes() {
+    func testUnknownReloadOutcomeRestoresOldRoutesBeforeOldCore() {
         let s = Steps(); s.failing = ["reload-new"]; s.uncertain = true
         XCTAssertThrowsError(try s.transaction().perform()) { XCTAssertEqual(($0 as? TunnelSwitchFailure)?.restored, true) }
-        XCTAssertEqual(s.events, ["union", "close", "reload-new", "close", "reload-old", "routes-old"])
+        XCTAssertEqual(s.events, ["union", "close", "reload-new", "close", "routes-old", "reload-old"])
     }
     func testFailedStateCommitRollsBackCoreRoutesAndPersistedSelection() {
         let s = Steps(); s.failing = ["save-new"]
         XCTAssertThrowsError(try s.transaction().perform()) { XCTAssertEqual(($0 as? TunnelSwitchFailure)?.restored, true) }
-        XCTAssertEqual(Array(s.events.suffix(4)), ["close", "reload-old", "routes-old", "save-old"])
+        XCTAssertEqual(Array(s.events.suffix(4)), ["close", "routes-old", "reload-old", "save-old"])
     }
     func testUnrecoverableRollbackRequiresStoppingTheVPN() {
         let s = Steps(); s.failing = ["routes-new", "reload-old"]
         XCTAssertThrowsError(try s.transaction().perform()) { XCTAssertEqual(($0 as? TunnelSwitchFailure)?.restored, false) }
+    }
+    func testAsyncRollbackMarksNotRestoredWhenReloadPreviousFails() {
+        let s = Steps(); s.failing = ["routes-new", "reload-old"]
+        var captured: Error?
+        let exp = expectation(description: "async rollback")
+        s.transaction().performAsync(
+            installUnionRoutesAsync: { cb in cb(nil) },
+            installTargetRoutesAsync: { cb in
+                do { try s.step("routes-new"); cb(nil) } catch { cb(error) }
+            },
+            installPreviousRoutesAsync: { cb in
+                do { try s.step("routes-old"); cb(nil) } catch { cb(error) }
+            },
+            completion: { err in captured = err; exp.fulfill() }
+        )
+        wait(for: [exp], timeout: 1.0)
+        XCTAssertEqual((captured as? TunnelSwitchFailure)?.restored, false)
+        XCTAssertEqual(Array(s.events.suffix(3)), ["close", "routes-old", "reload-old"])
     }
     @MainActor
     func testNoCachePreparationWaitsForCompletedDisconnectAndDoesNotReconnect() async throws {
@@ -177,5 +194,123 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertEqual(response, expected)
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, _ in }; XCTFail("Expected timeout") } catch {}
         do { _ = try await ProviderMessageClient.send(Data(), timeout: 0.01) { _, callback in callback(nil) }; XCTFail("Expected missing reply") } catch {}
+    }
+    func testTunnelSwitchRequestPreservesFailedEndpointIDsAndBackwardCompatibility() throws {
+        let active = state()
+        let target = WARPEndpoint.fixtures[1]
+        let legacyJSON = try JSONEncoder().encode(
+            TunnelSwitchRequest(id: UUID(), sessionID: active.sessionID, expectedRevision: 0, endpoint: target, automatic: true)
+        )
+        let decodedLegacy = try JSONDecoder().decode(TunnelSwitchRequest.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.failedEndpointIDs)
+
+        let failed = [WARPEndpoint.fixtures[0].id, "wg:8.35.211.99:4500"]
+        let withFailed = TunnelSwitchRequest(
+            id: UUID(), sessionID: active.sessionID, expectedRevision: 0,
+            endpoint: target, automatic: true, failedEndpointIDs: failed
+        )
+        let decodedWithFailed = try JSONDecoder().decode(TunnelSwitchRequest.self, from: try JSONEncoder().encode(withFailed))
+        XCTAssertEqual(decodedWithFailed.failedEndpointIDs, failed)
+    }
+
+    func testWatchdogFailedEndpointTableSyncsAppRejectionsExcludesTargetAndExpiresByTTL() {
+        var table = WatchdogFailedEndpointTable(ttl: 600)
+        let candidates = WARPEndpoint.fixtures(for: .wg).prefix(3).map { $0 }
+        XCTAssertEqual(candidates.count, 3)
+        let current = candidates[0]
+        let appRejected = candidates[1]
+        let healthy = candidates[2]
+
+        table.markFailed([appRejected.id, current.id], now: 100, excluding: current.id)
+        XCTAssertNil(table.entries[current.id])
+        XCTAssertNotNil(table.entries[appRejected.id])
+
+        // Failover from current must skip appRejected and pick healthy.
+        let picked = table.selectFailoverCandidate(in: candidates, current: current, preferences: settings, now: 120)
+        XCTAssertEqual(picked?.id, healthy.id)
+
+        // Switching back to a previously failed endpoint clears its entry.
+        table.clear(appRejected.id)
+        XCTAssertNil(table.entries[appRejected.id])
+
+        // Entries older than TTL expire automatically (current was marked at 120, appRejected at 100).
+        table.markFailed([appRejected.id], now: 100)
+        XCTAssertEqual(Set(table.activeIDs(now: 699)), Set([appRejected.id, current.id]))
+        XCTAssertEqual(table.activeIDs(now: 700), [current.id])
+        XCTAssertTrue(table.activeIDs(now: 720).isEmpty)
+    }
+
+    func testLegacyActiveTunnelStateDecodesWithoutTargetAndDerivesTunnelTarget() throws {
+        let ep = WARPEndpoint(host: "162.159.192.1", port: 2408, kind: .awg)
+        let original = ActiveTunnelState(
+            sessionID: UUID(),
+            startedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            endpoint: ep,
+            settings: UserSettings(),
+            automatic: false,
+            gladosNodeID: "sg-node-1",
+            gladosNodeName: "SG-Express-1",
+            gladosServer: "sg1.example.com",
+            gladosPort: 443
+        )
+        let encoded = try JSONEncoder().encode(original)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        json.removeValue(forKey: "target")
+        let legacyData = try JSONSerialization.data(withJSONObject: json)
+        let decoded = try JSONDecoder().decode(ActiveTunnelState.self, from: legacyData)
+        XCTAssertTrue(decoded.isRunningGLaDOS)
+        XCTAssertEqual(decoded.effectiveEndpointID, "glados:SG-Express-1")
+        if case .glados(let nodeID, let nodeName, let server, let port)? = decoded.target {
+            XCTAssertEqual(nodeID, "sg-node-1")
+            XCTAssertEqual(nodeName, "SG-Express-1")
+            XCTAssertEqual(server, "sg1.example.com")
+            XCTAssertEqual(port, 443)
+        } else {
+            XCTFail("Expected derived .glados target from legacy ActiveTunnelState")
+        }
+    }
+
+    func testTunnelControlChannelUsesDynamicAppIdentityAndAtomicRoundTrip() throws {
+        XCTAssertEqual(
+            TunnelControlChannel.darwinNotificationName,
+            "\(AppIdentity.effectiveBundleID).control.updated"
+        )
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-ctrl-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let channel = TunnelControlChannel(root: tempDir)
+        let env1 = try channel.send(.reloadOutbounds, postDarwinNotification: false)
+        let env2 = try channel.send(.switchAnyTLS(nodeID: "sg-02"), postDarwinNotification: false)
+        XCTAssertEqual(env2.seq, env1.seq + 1)
+        let loaded = channel.loadLatestEnvelope()
+        XCTAssertEqual(loaded?.seq, env2.seq)
+        XCTAssertEqual(loaded?.command, .switchAnyTLS(nodeID: "sg-02"))
+
+        channel.writeAck(TunnelControlAck(seq: env2.seq, success: true, error: nil, completedAt: Date()))
+        let ack = channel.loadAck(forSeq: env2.seq)
+        XCTAssertEqual(ack?.success, true)
+    }
+
+    func testWatchdogExponentialBackoffSchedule() {
+        var table = WatchdogFailedEndpointTable(ttl: 600, useExponentialBackoff: true)
+        let id = "awg:162.159.192.1:2408"
+        table.markFailed([id], now: 100)
+        XCTAssertEqual(table.cooldown(for: id), 60)
+        table.markFailed([id], now: 170)
+        XCTAssertEqual(table.cooldown(for: id), 180)
+        table.markFailed([id], now: 360)
+        XCTAssertEqual(table.cooldown(for: id), 600)
+    }
+
+    func testProbeResultPoPCompositeScorePrefersAsianPoPOverEuropeDetour() {
+        let epHKG = WARPEndpoint(host: "162.159.192.10", port: 2408, kind: .awg)
+        let epAMS = WARPEndpoint(host: "162.159.192.11", port: 2408, kind: .awg)
+        let hkg = ProbeResult(endpoint: epHKG, samples: [118, 120, 122], testedAt: Date(), qualityVersion: 4, exitColo: "HKG")
+        let ams = ProbeResult(endpoint: epAMS, samples: [98, 100, 102], testedAt: Date(), qualityVersion: 4, exitColo: "AMS")
+        XCTAssertTrue(hkg.isNearbyPoP)
+        XCTAssertTrue(ams.isDetourPoP)
+        XCTAssertLessThan(hkg.compositeScoreMs, ams.compositeScoreMs)
+        XCTAssertTrue(ProbeResult.isBetter(hkg, ams))
     }
 }
