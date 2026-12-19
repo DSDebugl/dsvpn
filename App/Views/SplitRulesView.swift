@@ -550,7 +550,7 @@ private struct RuleSubscriptionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     private var rowBackground: Color {
-        colorScheme == .dark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+        SettingsBentoColors.cardFill(isDark: colorScheme == .dark)
     }
     @State private var name: String
     @State private var url: String

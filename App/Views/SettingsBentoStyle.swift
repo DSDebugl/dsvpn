@@ -1,6 +1,15 @@
 import SwiftUI
 
 /// Shared dark-frosted Bento design primitives for Settings and all secondary/tertiary pages.
+enum SettingsBentoColors {
+    static let darkCardFill = Color(red: 0.078, green: 0.090, blue: 0.122).opacity(0.94)
+    static let darkCardSolid = Color(red: 0.078, green: 0.090, blue: 0.122)
+
+    static func cardFill(isDark: Bool) -> Color {
+        isDark ? darkCardFill : Color(.secondarySystemGroupedBackground)
+    }
+}
+
 enum SettingsBentoMetrics {
     static let horizontalPadding: CGFloat = 16
     static let topPadding: CGFloat = 12
@@ -59,7 +68,7 @@ struct SettingsBentoCardBorder: View {
             .strokeBorder(
                 LinearGradient(
                     colors: isDark
-                        ? [Color.white.opacity(0.16), Color.white.opacity(0.04)]
+                        ? [Color.white.opacity(0.14), Color.white.opacity(0.05)]
                         : [Color.black.opacity(0.07), Color.black.opacity(0.03)],
                     startPoint: .top,
                     endPoint: .bottom
@@ -77,7 +86,7 @@ struct SettingsBentoCardSurface: View {
 
     var body: some View {
         RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous)
-            .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+            .fill(SettingsBentoColors.cardFill(isDark: isDark))
             .overlay {
                 if showsBorder {
                     SettingsBentoCardBorder()

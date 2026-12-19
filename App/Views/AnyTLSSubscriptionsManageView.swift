@@ -28,7 +28,7 @@ struct AnyTLSSubscriptionsManageView: View {
 
     private var isDark: Bool { colorScheme == .dark }
     private var rowBackground: Color {
-        isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+        SettingsBentoColors.cardFill(isDark: isDark)
     }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -626,6 +626,7 @@ struct AnyTLSSubscriptionsManageView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .background(SettingsBentoBackground())
             .navigationTitle(t("编辑订阅"))
@@ -714,6 +715,7 @@ struct AnyTLSSubscriptionsManageView: View {
                 }
             }
             .scrollContentBackground(.hidden)
+            .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .background(SettingsBentoBackground())
             .navigationTitle(t("导入 AnyTLS"))
@@ -779,7 +781,7 @@ struct ManualAnyTLSNodesView: View {
 
     private var isDark: Bool { colorScheme == .dark }
     private var rowBackground: Color {
-        isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+        SettingsBentoColors.cardFill(isDark: isDark)
     }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
 
@@ -922,6 +924,7 @@ struct ManualAnyTLSNodesView: View {
                     }
                 }
                 .scrollContentBackground(.hidden)
+                .scrollIndicators(.hidden)
                 .scrollDismissesKeyboard(.interactively)
                 .background(SettingsBentoBackground())
                 .navigationTitle(t("添加手动节点"))
@@ -973,6 +976,7 @@ struct ManualAnyTLSNodesView: View {
                     }
                 }
                 .scrollContentBackground(.hidden)
+                .scrollIndicators(.hidden)
                 .scrollDismissesKeyboard(.interactively)
                 .background(SettingsBentoBackground())
                 .navigationTitle(t("编辑手动节点"))

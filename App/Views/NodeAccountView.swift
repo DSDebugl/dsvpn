@@ -523,7 +523,7 @@ private struct ManualCredentialSheet: View {
     @State private var errorText: String?
 
     private var rowBackground: Color {
-        colorScheme == .dark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
+        SettingsBentoColors.cardFill(isDark: colorScheme == .dark)
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -597,7 +597,7 @@ private struct ManualCredentialSheet: View {
     }
 }
 
-// MARK: - Resolver Settings Sub-Page (Unified Summary + 2-Section Native Layout)
+// MARK: - Resolver Settings Sub-Page (Unified Liquid Glass Bento Layout)
 
 struct ResolverSettingsView: View {
     var model: VPNModel
@@ -639,12 +639,6 @@ struct ResolverSettingsView: View {
     @State private var toastDismissTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
-    private var rowBackgroundColor: Color {
-        isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground)
-    }
-    private var selectedRowBackgroundColor: Color {
-        DSTheme.sapphire.opacity(isDark ? 0.10 : 0.055)
-    }
     private var isDirectDNSActive: Bool {
         model.settings.routing.mode == .split && model.settings.privacyMode != .strict
     }
@@ -720,221 +714,258 @@ struct ResolverSettingsView: View {
         ZStack {
             SettingsBentoBackground()
 
-            List {
-                // Section 0: Active DNS Overview Summary Card
-                Section {
+            ScrollView {
+                VStack(alignment: .leading, spacing: SettingsBentoMetrics.sectionSpacing) {
+                    // Card 0: Compact Dual-Column Active Overview
                     activeSummaryCard
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
 
-                // Section 1: Unified Proxy Encrypted DNS (Built-in + Custom + Inline Add)
-                Section {
-                    ForEach(Self.presets) { preset in
-                        let isSelected = activeSelectedID == preset.id
-                        Button {
-                            selectPreset(preset)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: preset.icon, tint: preset.tint)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t(preset.title))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(t(preset.subtitle))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
+                    // Card 1: Unified Proxy Encrypted DNS (Built-in + Custom + Inline Add)
+                    VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
+                        Text(t("代理加密解析"))
+                            .font(.footnote.weight(.semibold))
+                            .tracking(0.25)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+
+                        VStack(spacing: 0) {
+                            ForEach(Array(Self.presets.enumerated()), id: \.element.id) { index, preset in
+                                if index > 0 {
+                                    SettingsHairlineDivider()
                                 }
-                                Spacer(minLength: 10)
-                                SettingsCheckCircle(selected: isSelected)
+                                let isSelected = activeSelectedID == preset.id
+                                Button {
+                                    selectPreset(preset)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        SettingsGlassBadge(systemName: preset.icon, tint: preset.tint)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(t(preset.title))
+                                                .font(.body.weight(.medium))
+                                                .foregroundStyle(Color(.label))
+                                            Text(t(preset.subtitle))
+                                                .font(.caption)
+                                                .foregroundStyle(Color(.secondaryLabel))
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 10)
+                                        SettingsCheckCircle(selected: isSelected)
+                                    }
+                                    .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                    .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(DSTactileButtonStyle(scale: 0.99, pressedOpacity: 0.88))
                             }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
+
+                            ForEach(model.settings.customDNSEntries) { entry in
+                                SettingsHairlineDivider()
+                                let isSelected = activeSelectedID == entry.id.uuidString
+                                HStack(spacing: 12) {
+                                    Button {
+                                        selectCustomEntry(entry)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            SettingsGlassBadge(systemName: "server.rack", tint: .indigo)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(entry.name)
+                                                    .font(.body.weight(.medium))
+                                                    .foregroundStyle(Color(.label))
+                                                    .lineLimit(1)
+                                                Text(entrySubtitle(entry))
+                                                    .font(.caption)
+                                                    .foregroundStyle(Color(.secondaryLabel))
+                                                    .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 8)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Menu {
+                                        Button {
+                                            editorTarget = .edit(entry)
+                                        } label: {
+                                            Label(t("编辑"), systemImage: "square.and.pencil")
+                                        }
+                                        Button(role: .destructive) {
+                                            pendingDeleteEntry = entry
+                                        } label: {
+                                            Label(t("删除"), systemImage: "trash")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(Color(.tertiaryLabel))
+                                            .frame(width: 28, height: 28)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .accessibilityLabel(t("编辑"))
+
+                                    Button {
+                                        selectCustomEntry(entry)
+                                    } label: {
+                                        SettingsCheckCircle(selected: isSelected)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .contextMenu {
+                                    Button {
+                                        editorTarget = .edit(entry)
+                                    } label: {
+                                        Label(t("编辑"), systemImage: "square.and.pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        pendingDeleteEntry = entry
+                                    } label: {
+                                        Label(t("删除"), systemImage: "trash")
+                                    }
+                                }
+                            }
+
+                            SettingsHairlineDivider()
+
+                            Button {
+                                editorTarget = .create
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "plus")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(DSTheme.sapphire)
+                                        .frame(width: 28, height: 28)
+                                    Text(t("添加自定义地址"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(DSTheme.sapphire)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(DSTactileButtonStyle(scale: 0.99, pressedOpacity: 0.86))
+                            .accessibilityIdentifier("addCustomDNSButton")
                         }
-                        .buttonStyle(.plain)
-                        .listRowBackground(isSelected ? selectedRowBackgroundColor : rowBackgroundColor)
+                        .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+                        .overlay(SettingsBentoCardBorder())
+                        .background(SettingsBentoCardSurface(showsBorder: false))
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            if let errorMessage {
+                                Text(t(LocalizedText(errorMessage)))
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            Text(t("长按或点击更多按钮可编辑与删除自定义项；规则分流与全局模式都会生效。"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 6)
                     }
 
-                    ForEach(model.settings.customDNSEntries) { entry in
-                        let isSelected = activeSelectedID == entry.id.uuidString
-                        Button {
-                            selectCustomEntry(entry)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "server.rack", tint: .indigo)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.name)
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                        .lineLimit(1)
-                                    Text(entrySubtitle(entry))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 10)
-                                SettingsCheckCircle(selected: isSelected)
-                            }
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(isSelected ? selectedRowBackgroundColor : rowBackgroundColor)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteEntry = entry
-                            } label: {
-                                Label(t("删除"), systemImage: "trash")
-                            }
-                            Button {
-                                editorTarget = .edit(entry)
-                            } label: {
-                                Label(t("编辑"), systemImage: "square.and.pencil")
-                            }
-                            .tint(DSTheme.sapphire)
-                        }
-                        .contextMenu {
-                            Button {
-                                editorTarget = .edit(entry)
-                            } label: {
-                                Label(t("编辑"), systemImage: "square.and.pencil")
-                            }
-                            Button(role: .destructive) {
-                                pendingDeleteEntry = entry
-                            } label: {
-                                Label(t("删除"), systemImage: "trash")
-                            }
-                        }
-                    }
-
-                    Button {
-                        editorTarget = .create
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(DSTheme.sapphire)
-                                .frame(width: 28, height: 28)
-                            Text(t("添加自定义地址"))
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(DSTheme.sapphire)
+                    // Card 2: Split-mode Direct DNS & Port-53 DoH Escape
+                    VStack(alignment: .leading, spacing: SettingsBentoMetrics.headerToCardSpacing) {
+                        HStack {
+                            Text(t("分流直连解析"))
+                                .font(.footnote.weight(.semibold))
+                                .tracking(0.25)
+                                .foregroundStyle(.secondary)
                             Spacer()
+                            Text(t(isDirectDNSActive ? "已生效" : "已自动禁用"))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(isDirectDNSActive ? DSTheme.emerald : Color(.secondaryLabel))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill((isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.16 : 0.12))
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(
+                                                    (isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.28 : 0.18),
+                                                    lineWidth: 0.6
+                                                )
+                                        )
+                                )
                         }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(rowBackgroundColor)
-                    .accessibilityIdentifier("addCustomDNSButton")
-                } header: {
-                    Text(t("代理加密解析"))
-                        .font(.footnote.weight(.medium))
-                        .textCase(nil)
-                } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let errorMessage {
-                            Text(t(LocalizedText(errorMessage)))
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        Text(t("长按或左滑自定义项可编辑与删除；规则分流与全局模式都会生效。"))
-                            .font(.footnote)
-                            .foregroundStyle(Color(.secondaryLabel))
-                    }
-                }
+                        .padding(.horizontal, 6)
 
-                // Section 2: Split-mode Direct DNS & Port-53 DoH Escape
-                Section {
-                    Button {
-                        editorTarget = .directDNS
-                    } label: {
-                        HStack(spacing: 12) {
-                            SettingsGlassBadge(systemName: "arrow.triangle.branch", tint: DSTheme.cyan)
-                            Text(t("直连服务器"))
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Color(.label))
-                            Spacer(minLength: 10)
-                            HStack(spacing: 6) {
-                                Text(directServerValueLabel)
-                                    .font(.subheadline)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color(.tertiaryLabel))
-                            }
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .listRowBackground(rowBackgroundColor)
-                    .accessibilityIdentifier("directDNSServerButton")
-
-                    HStack(spacing: 12) {
-                        SettingsGlassBadge(systemName: "bolt.shield.fill", tint: DSTheme.sapphire)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(t("53 端口受限自动逃生"))
-                                .font(.body.weight(.medium))
-                                .foregroundStyle(Color(.label))
-                            Text(t(hasCustomDirectDNS ? "自定义直连 DNS 时默认仅走指定地址" : "连续超时自动切至 DoH 443"))
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 10)
-                        Toggle(
-                            "",
-                            isOn: Binding(
-                                get: { model.settings.directDNSPort53Escape },
-                                set: { enabled in
-                                    var next = model.settings
-                                    next.directDNSPort53Escape = enabled
-                                    apply(next)
+                        VStack(spacing: 0) {
+                            Button {
+                                editorTarget = .directDNS
+                            } label: {
+                                HStack(spacing: 12) {
+                                    SettingsGlassBadge(systemName: "arrow.triangle.branch", tint: DSTheme.cyan)
+                                    Text(t("直连服务器"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Spacer(minLength: 10)
+                                    HStack(spacing: 6) {
+                                        Text(directServerValueLabel)
+                                            .font(.subheadline)
+                                            .foregroundStyle(Color(.secondaryLabel))
+                                            .lineLimit(1)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color(.tertiaryLabel))
+                                    }
                                 }
-                            )
-                        )
-                        .labelsHidden()
-                        .tint(DSTheme.emerald)
-                        .disabled(hasCustomDirectDNS)
-                    }
-                    .opacity(hasCustomDirectDNS ? 0.58 : 1.0)
-                    .padding(.vertical, 4)
-                    .listRowBackground(rowBackgroundColor)
-                } header: {
-                    HStack {
-                        Text(t("分流直连解析"))
-                            .font(.footnote.weight(.medium))
-                            .textCase(nil)
-                        Spacer()
-                        Text(t(isDirectDNSActive ? "已生效" : "已自动禁用"))
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(isDirectDNSActive ? DSTheme.emerald : Color(.secondaryLabel))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .background(
-                                Capsule()
-                                    .fill((isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.16 : 0.12))
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(
-                                                (isDirectDNSActive ? DSTheme.emerald : Color(.tertiaryLabel)).opacity(isDark ? 0.28 : 0.18),
-                                                lineWidth: 0.6
-                                            )
+                                .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                                .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(DSTactileButtonStyle(scale: 0.99, pressedOpacity: 0.88))
+                            .accessibilityIdentifier("directDNSServerButton")
+
+                            SettingsHairlineDivider()
+
+                            HStack(spacing: 12) {
+                                SettingsGlassBadge(systemName: "bolt.shield.fill", tint: DSTheme.sapphire)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(t("53 端口受限自动逃生"))
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color(.label))
+                                    Text(t(hasCustomDirectDNS ? "自定义直连 DNS 时默认仅走指定地址" : "连续超时自动切至 DoH 443"))
+                                        .font(.caption)
+                                        .foregroundStyle(Color(.secondaryLabel))
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 10)
+                                Toggle(
+                                    "",
+                                    isOn: Binding(
+                                        get: { model.settings.directDNSPort53Escape },
+                                        set: { enabled in
+                                            var next = model.settings
+                                            next.directDNSPort53Escape = enabled
+                                            apply(next)
+                                        }
                                     )
-                            )
-                            .textCase(nil)
+                                )
+                                .labelsHidden()
+                                .tint(DSTheme.emerald)
+                                .disabled(hasCustomDirectDNS)
+                            }
+                            .opacity(hasCustomDirectDNS ? 0.58 : 1.0)
+                            .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
+                            .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+                        .overlay(SettingsBentoCardBorder())
+                        .background(SettingsBentoCardSurface(showsBorder: false))
+
+                        Text(t("仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
                     }
-                } footer: {
-                    Text(t("仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。"))
-                        .font(.footnote)
-                        .foregroundStyle(Color(.secondaryLabel))
                 }
+                .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
+                .padding(.top, SettingsBentoMetrics.topPadding)
+                .padding(.bottom, SettingsBentoMetrics.bottomPadding)
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
+            .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottom) {
                 if let toastMessage {
@@ -1008,21 +1039,6 @@ struct ResolverSettingsView: View {
 
     private var activeSummaryCard: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(model.settings.doNotSetDNS ? Color.orange : Color(.tertiaryLabel))
-                    .frame(width: 6, height: 6)
-                Text(t(model.settings.doNotSetDNS ? "跟随系统 DNS" : "当前生效"))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Color(.secondaryLabel))
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-
-            Rectangle()
-                .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.06))
-                .frame(height: 0.5)
-
             HStack(spacing: 0) {
                 VStack(spacing: 5) {
                     HStack(spacing: 5) {
@@ -1044,7 +1060,7 @@ struct ResolverSettingsView: View {
 
                 Rectangle()
                     .fill(isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.07))
-                    .frame(width: 0.5, height: 34)
+                    .frame(width: 0.5, height: 32)
 
                 VStack(spacing: 5) {
                     HStack(spacing: 5) {
@@ -1074,7 +1090,7 @@ struct ResolverSettingsView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(DSTheme.sapphire)
+                        .foregroundStyle(Color.orange)
                     Text(t("当前已启用「跟随系统 DNS」，以下预设与自定义 DNS 暂未接管；点选任一配置将自动恢复接管。"))
                         .font(.caption)
                         .foregroundStyle(Color(.secondaryLabel))
@@ -1084,8 +1100,9 @@ struct ResolverSettingsView: View {
                 .padding(.vertical, 10)
             }
         }
-        .background(SettingsBentoCardSurface())
         .clipShape(RoundedRectangle(cornerRadius: SettingsBentoMetrics.cardCornerRadius, style: .continuous))
+        .overlay(SettingsBentoCardBorder())
+        .background(SettingsBentoCardSurface(showsBorder: false))
     }
 
     private func entrySubtitle(_ entry: UserSettings.CustomDNSEntry) -> String {
@@ -1604,6 +1621,7 @@ private struct DirectDNSEditorSheet: View {
                     .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
                     .padding(.vertical, 16)
                 }
+                .scrollIndicators(.hidden)
                 .scrollDismissesKeyboard(.interactively)
             }
             .navigationTitle(t("直连服务器"))

@@ -804,7 +804,7 @@ struct SettingsView: View {
 
     private var cardSurface: some View {
         RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+            .fill(SettingsBentoColors.cardFill(isDark: isDark))
             .overlay(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(

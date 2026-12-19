@@ -277,7 +277,7 @@ struct SplitRuleLogView: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                .fill(SettingsBentoColors.cardFill(isDark: isDark))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.06), lineWidth: 0.75)
@@ -343,7 +343,7 @@ struct SplitRuleLogView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+                .fill(SettingsBentoColors.cardFill(isDark: isDark))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.05), lineWidth: 0.75)
@@ -749,6 +749,7 @@ private struct SplitRuleLogDetailSheet: View {
                 .padding(.top, 10)
                 .padding(.bottom, 20)
             }
+            .scrollIndicators(.hidden)
             .background(SettingsBentoBackground())
             .navigationTitle(t("请求详情"))
             .navigationBarTitleDisplayMode(.inline)

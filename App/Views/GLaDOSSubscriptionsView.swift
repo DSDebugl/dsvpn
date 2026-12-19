@@ -1180,6 +1180,7 @@ private struct BatchMoveTargetSheet: View {
                 }
                 .padding(16)
             }
+            .scrollIndicators(.hidden)
             .background(SettingsBentoBackground())
             .navigationTitle(t("移动至分组"))
             .navigationBarTitleDisplayMode(.inline)
@@ -1285,6 +1286,7 @@ private struct BatchRuleBindingSheet: View {
                 }
                 .padding(16)
             }
+            .scrollIndicators(.hidden)
             .background(SettingsBentoBackground())
             .navigationTitle(t("批量关联分流规则"))
             .navigationBarTitleDisplayMode(.inline)
@@ -1575,6 +1577,7 @@ private struct AnyTLSRuleBindingSheet: View {
                 }
                 .padding(16)
             }
+            .scrollIndicators(.hidden)
             .background(SettingsBentoBackground())
             .navigationTitle(t("关联分流规则"))
             .navigationBarTitleDisplayMode(.inline)

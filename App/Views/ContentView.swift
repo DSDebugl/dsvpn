@@ -777,7 +777,7 @@ struct ContentView: View {
 
     func cardSurface(cornerRadius: CGFloat) -> some View {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-            .fill(isDark ? Color(white: 0.11).opacity(0.94) : Color(.secondarySystemGroupedBackground))
+            .fill(SettingsBentoColors.cardFill(isDark: isDark))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
@@ -852,7 +852,7 @@ private struct MilestoneStepTrack: View {
                                     .frame(width: 10, height: 10)
                                     .overlay(
                                         Circle()
-                                            .stroke(isDark ? Color(white: 0.11) : Color(.secondarySystemGroupedBackground), lineWidth: 1.5)
+                                            .stroke(isDark ? SettingsBentoColors.darkCardSolid : Color(.secondarySystemGroupedBackground), lineWidth: 1.5)
                                     )
                                 if completed {
                                     Image(systemName: "checkmark")
