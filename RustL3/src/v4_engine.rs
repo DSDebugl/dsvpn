@@ -2335,7 +2335,7 @@ fn send_warp_raw_pkt_tunn(
     warp_udp: &Option<Arc<UdpSocket>>,
     cfg: &V4EngineConfig,
     wg_enc_buf: &mut [u8],
-    stats: &AtomicStats,
+    stats: &Arc<AtomicStats>,
     pkt: &[u8],
 ) {
     if let Some(ref sock) = warp_udp {
@@ -2380,7 +2380,7 @@ fn apply_resolved_proxy_dns(
     warp_udp: &Option<Arc<UdpSocket>>,
     cfg: &V4EngineConfig,
     wg_enc_buf: &mut [u8],
-    stats: &AtomicStats,
+    stats: &Arc<AtomicStats>,
 ) -> bool {
     let valid = pending_proxy_dns.get(&sport).map_or(false, |pe| {
         is_valid_dns_response(&pe.dns_payload, dns_question_end(&pe.dns_payload), resp_dns)
