@@ -1118,6 +1118,372 @@ async fn connect_dns_udp_resilient(
     connect_dns_udp(target, if_index).await
 }
 
+const MAX_DIRECT_DNS_WAITERS_PER_KEY: usize = 16;
+const DIRECT_DNS_STAGGER_MS: u64 = 120;
+const DIRECT_DNS_UDP_BUDGET_MS: u64 = 900;
+const DIRECT_DNS_TCP_BUDGET_MS: u64 = 800;
+
+enum DirectDnsWaiter {
+    V4 {
+        dst_ip: Ipv4Addr,
+        src_ip: Ipv4Addr,
+        dst_port: u16,
+        src_port: u16,
+        tx_id: [u8; 2],
+    },
+    V6 {
+        dst_ip: Ipv6Addr,
+        src_ip: Ipv6Addr,
+        dst_port: u16,
+        src_port: u16,
+        tx_id: [u8; 2],
+    },
+}
+
+type DirectDnsInflightMap = Arc<Mutex<HashMap<(String, u16), Vec<DirectDnsWaiter>>>>;
+
+#[inline]
+fn rewrite_dns_tx_id(resp: &[u8], tx_id: [u8; 2]) -> Vec<u8> {
+    let mut out = resp.to_vec();
+    if out.len() >= 2 {
+        out[0] = tx_id[0];
+        out[1] = tx_id[1];
+    }
+    out
+}
+
+#[inline]
+fn encode_tcp_dns_frame(query: &[u8]) -> Option<Vec<u8>> {
+    let len = u16::try_from(query.len()).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let mut frame = Vec::with_capacity(2 + query.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(query);
+    Some(frame)
+}
+
+async fn query_direct_dns_tcp(
+    upstream: SocketAddr,
+    if_index: u32,
+    query: &[u8],
+    qend: Option<usize>,
+) -> Option<Vec<u8>> {
+    if query.len() < 12 || (if_index == 0 && !upstream.ip().is_loopback()) {
+        return None;
+    }
+    let frame = encode_tcp_dns_frame(query)?;
+    tokio::time::timeout(Duration::from_millis(DIRECT_DNS_TCP_BUDGET_MS), async move {
+        let mut stream = connect_direct_tcp_once(upstream, if_index).await.ok()?;
+        stream.write_all(&frame).await.ok()?;
+        stream.flush().await.ok()?;
+        let mut len_buf = [0u8; 2];
+        stream.read_exact(&mut len_buf).await.ok()?;
+        let resp_len = u16::from_be_bytes(len_buf) as usize;
+        if resp_len < 12 || resp_len > 4096 {
+            return None;
+        }
+        let mut resp = vec![0u8; resp_len];
+        stream.read_exact(&mut resp).await.ok()?;
+        if !is_valid_dns_response(query, qend, &resp) {
+            return None;
+        }
+        Some(resp)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn resolve_direct_dns_tiered(
+    primary: SocketAddr,
+    secondary: Option<SocketAddr>,
+    nat64_primary: Option<SocketAddr>,
+    if_index: u32,
+    is_global_mode: bool,
+    query: &[u8],
+) -> (Option<Vec<u8>>, bool) {
+    let qend = dns_question_end(query);
+    let mut rbuf1 = [0u8; 1500];
+    let mut rbuf2 = [0u8; 1500];
+    let mut rbuf3 = [0u8; 1500];
+
+    let s1 = match connect_dns_udp_resilient(primary, if_index, is_global_mode).await {
+        Ok(s) if s.send(query).await.is_ok() => Some(s),
+        _ => None,
+    };
+
+    let mut udp_truncated = false;
+    let mut got_primary: Option<Vec<u8>> = None;
+    if let Some(ref sock1) = s1 {
+        if let Ok(Some(n)) = tokio::time::timeout(
+            Duration::from_millis(DIRECT_DNS_STAGGER_MS),
+            recv_valid_dns(sock1, &mut rbuf1, query, qend),
+        )
+        .await
+        {
+            if n >= 12 && (rbuf1[2] & 0x02) != 0 {
+                udp_truncated = true;
+            } else {
+                got_primary = Some(rbuf1[..n].to_vec());
+            }
+        }
+    }
+    if let Some(resp) = got_primary {
+        return (Some(resp), false);
+    }
+
+    // Staggered backup UDP race (only launched when primary did not answer within 120ms).
+    if !udp_truncated {
+        let s2 = match secondary {
+            Some(addr) => match connect_dns_udp_resilient(addr, if_index, is_global_mode).await {
+                Ok(s) if s.send(query).await.is_ok() => Some(s),
+                _ => None,
+            },
+            None => None,
+        };
+        let s3 = match nat64_primary {
+            Some(addr) => match connect_dns_udp_resilient(addr, if_index, is_global_mode).await {
+                Ok(s) if s.send(query).await.is_ok() => Some(s),
+                _ => None,
+            },
+            None => None,
+        };
+        if s1.is_some() || s2.is_some() || s3.is_some() {
+            let mut from_backup = false;
+            let mut winner: Option<Vec<u8>> = None;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(DIRECT_DNS_UDP_BUDGET_MS.saturating_sub(DIRECT_DNS_STAGGER_MS)),
+                async {
+                    tokio::select! {
+                        n = async {
+                            match s1.as_ref() {
+                                Some(s) => match recv_valid_dns(s, &mut rbuf1, query, qend).await {
+                                    Some(n) => n,
+                                    None => std::future::pending::<usize>().await,
+                                },
+                                None => std::future::pending::<usize>().await,
+                            }
+                        } => {
+                            if n >= 12 && (rbuf1[2] & 0x02) != 0 {
+                                udp_truncated = true;
+                            } else {
+                                winner = Some(rbuf1[..n].to_vec());
+                            }
+                        }
+                        n = async {
+                            match s2.as_ref() {
+                                Some(s) => match recv_valid_dns(s, &mut rbuf2, query, qend).await {
+                                    Some(n) => n,
+                                    None => std::future::pending::<usize>().await,
+                                },
+                                None => std::future::pending::<usize>().await,
+                            }
+                        } => {
+                            from_backup = true;
+                            if n >= 12 && (rbuf2[2] & 0x02) != 0 {
+                                udp_truncated = true;
+                            } else {
+                                winner = Some(rbuf2[..n].to_vec());
+                            }
+                        }
+                        n = async {
+                            match s3.as_ref() {
+                                Some(s) => match recv_valid_dns(s, &mut rbuf3, query, qend).await {
+                                    Some(n) => n,
+                                    None => std::future::pending::<usize>().await,
+                                },
+                                None => std::future::pending::<usize>().await,
+                            }
+                        } => {
+                            from_backup = true;
+                            if n >= 12 && (rbuf3[2] & 0x02) != 0 {
+                                udp_truncated = true;
+                            } else {
+                                winner = Some(rbuf3[..n].to_vec());
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+            if let Some(resp) = winner {
+                return (Some(resp), from_backup);
+            }
+        }
+    }
+
+    // Real fallback: TCP 53 bound to the physical interface bypasses UDP 53 drops/rate-limits.
+    if let Some(resp) = query_direct_dns_tcp(primary, if_index, query, qend).await {
+        return (Some(resp), true);
+    }
+    if let Some(sec) = secondary {
+        if let Some(resp) = query_direct_dns_tcp(sec, if_index, query, qend).await {
+            return (Some(resp), true);
+        }
+    }
+    (None, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_direct_dns_query(
+    inflight_map: &DirectDnsInflightMap,
+    cache_key: (String, u16),
+    waiter: DirectDnsWaiter,
+    query_owned: Vec<u8>,
+    primary: SocketAddr,
+    secondary: Option<SocketAddr>,
+    nat64_primary: Option<SocketAddr>,
+    cur_if: u32,
+    is_global_dns: bool,
+    tx_dns: Arc<TxSender>,
+    direct_ips_c: Arc<Mutex<LruTable<u32, ()>>>,
+    direct_ips_v6_c: Arc<Mutex<LruTable<[u8; 16], ()>>>,
+    stats_c: Arc<AtomicStats>,
+    err_logs_c: Arc<Mutex<VecDeque<ErrorLogEntry>>>,
+    err_throttle_c: Arc<Mutex<LruTable<&'static str, u64>>>,
+    dns_cache_c: Arc<Mutex<LruTable<(String, u16), (Vec<u8>, Instant, u32)>>>,
+    sleeping_c: Arc<AtomicBool>,
+    sleep_gen_rx: tokio::sync::watch::Receiver<u64>,
+    start_sleep_gen: u64,
+    start_instant: Instant,
+) {
+    let should_spawn = {
+        let Ok(mut map) = inflight_map.lock() else { return };
+        if let Some(waiters) = map.get_mut(&cache_key) {
+            if waiters.len() < MAX_DIRECT_DNS_WAITERS_PER_KEY {
+                waiters.push(waiter);
+            }
+            false
+        } else if map.len() >= MAX_CONCURRENT_DIRECT_DNS {
+            push_error_log(
+                &err_logs_c,
+                &err_throttle_c,
+                start_instant,
+                "dns_direct_shed",
+                "direct dns inflight cap reached".to_string(),
+            );
+            return;
+        } else {
+            map.insert(cache_key.clone(), vec![waiter]);
+            true
+        }
+    };
+    if !should_spawn {
+        return;
+    }
+
+    let map_c = Arc::clone(inflight_map);
+    let key_c = cache_key;
+    tokio::task::spawn_local(async move {
+        struct InflightGuard {
+            map: DirectDnsInflightMap,
+            key: (String, u16),
+            cleared: bool,
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                if !self.cleared {
+                    if let Ok(mut m) = self.map.lock() {
+                        m.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let mut guard = InflightGuard {
+            map: map_c,
+            key: key_c,
+            cleared: false,
+        };
+
+        let (resolved_opt, used_fallback) = resolve_direct_dns_tiered(
+            primary,
+            secondary,
+            nat64_primary,
+            cur_if,
+            is_global_dns,
+            &query_owned,
+        )
+        .await;
+
+        let waiters: Vec<DirectDnsWaiter> = guard
+            .map
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&guard.key))
+            .unwrap_or_default();
+        guard.cleared = true;
+
+        if let Some(resp_vec) = resolved_opt {
+            if used_fallback {
+                stats_c.dns_direct_fallbacks.fetch_add(1, Ordering::Relaxed);
+            }
+            let resp_slice = resp_vec.as_slice();
+            let is_clean_dns_ok = resp_slice.len() >= 12
+                && (resp_slice[2] & 0x02) == 0
+                && (resp_slice[3] & 0x0F) == 0;
+            if is_clean_dns_ok {
+                let addrs = extract_a_records(resp_slice);
+                if !addrs.is_empty() {
+                    if let Ok(mut g) = direct_ips_c.lock() {
+                        for a in addrs {
+                            let ip_u32 = u32::from(a);
+                            let is_new = !g.contains_key(&ip_u32);
+                            g.insert(ip_u32, ());
+                            if is_new {
+                                stats_c.direct_route_version.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                let addrs6 = extract_aaaa_records(resp_slice);
+                if !addrs6.is_empty() {
+                    if let Ok(mut g6) = direct_ips_v6_c.lock() {
+                        for a6 in addrs6 {
+                            g6.insert(a6.octets(), ());
+                        }
+                    }
+                }
+            }
+            let cacheable = resp_slice.len() >= 12
+                && (resp_slice[2] & 0x80) != 0
+                && (resp_slice[2] & 0x02) == 0
+                && (resp_slice[3] & 0x0F) == 0;
+            if cacheable {
+                if let Ok(mut dc) = dns_cache_c.lock() {
+                    let ttl_secs = extract_min_dns_ttl_secs(&resp_vec).unwrap_or(60);
+                    dc.insert(guard.key.clone(), (resp_vec.clone(), Instant::now(), ttl_secs));
+                }
+            }
+            for w in waiters {
+                match w {
+                    DirectDnsWaiter::V4 { dst_ip, src_ip, dst_port, src_port, tx_id } => {
+                        let patched = rewrite_dns_tx_id(&resp_vec, tx_id);
+                        let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, &patched);
+                        tx_dns.send_to_tun(&reply);
+                    }
+                    DirectDnsWaiter::V6 { dst_ip, src_ip, dst_port, src_port, tx_id } => {
+                        let patched = rewrite_dns_tx_id(&resp_vec, tx_id);
+                        let reply = wrap_ipv6_udp(dst_ip, src_ip, dst_port, src_port, &patched);
+                        tx_dns.send_to_tun(&reply);
+                    }
+                }
+            }
+        } else if !sleeping_c.load(Ordering::Acquire) && *sleep_gen_rx.borrow() == start_sleep_gen {
+            stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+            push_error_log(
+                &err_logs_c,
+                &err_throttle_c,
+                start_instant,
+                "dns_direct",
+                "direct dns timeout (udp+backup+tcp)".to_string(),
+            );
+        }
+    });
+}
+
+
 async fn connect_direct_tcp_raw(target: SocketAddr, if_index: u32) -> std::io::Result<TcpStream> {
     let is_v6 = target.is_ipv6();
     let domain = if is_v6 { Domain::IPV6 } else { Domain::IPV4 };
@@ -2186,7 +2552,7 @@ async fn run_engine_loop(
         Arc::new(Mutex::new(LruTable::new(MAX_DIRECT_DNS_CACHE)));
     let direct_ips_v6: Arc<Mutex<LruTable<[u8; 16], ()>>> =
         Arc::new(Mutex::new(LruTable::new(MAX_DIRECT_IPS)));
-    let direct_dns_inflight = Arc::new(AtomicUsize::new(0));
+    let direct_dns_inflight_map: DirectDnsInflightMap = Arc::new(Mutex::new(HashMap::with_capacity(MAX_CONCURRENT_DIRECT_DNS)));
     let mut pending_fake_pkt_total: usize = 0;
     let mut next_dns_sport: u16 = 0;
 
@@ -4145,192 +4511,45 @@ async fn run_engine_loop(
                                             .iter()
                                             .copied()
                                             .find(|ip| *ip != upstream_ip);
-                                        let query_owned = dns_payload.to_vec();
-                                        let tx_dns = Arc::clone(&tx);
-                                        let direct_ips_c = Arc::clone(&direct_ips);
-                                        let direct_ips_v6_c = Arc::clone(&direct_ips_v6);
-                                        let stats_c = Arc::clone(&stats);
-                                        let err_logs_c = Arc::clone(&error_logs);
-                                        let err_throttle_c = Arc::clone(&error_throttle);
-                                        let dns_cache_c = Arc::clone(&direct_dns_cache);
-                                        if direct_dns_inflight.load(Ordering::Relaxed) >= MAX_CONCURRENT_DIRECT_DNS {
-                                            stats.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+                                        if dns_payload.len() < 12 {
                                             continue;
                                         }
-                                        let dns_inflight_c = Arc::clone(&direct_dns_inflight);
-                                        dns_inflight_c.fetch_add(1, Ordering::Relaxed);
-                                        let cur_if = if_index;
-                                        let is_global_dns = cfg.is_global_mode;
-                                        let sleeping_c = Arc::clone(&sleeping_flag);
-                                        let sleep_gen_rx = tcp_gen_tx.subscribe();
-                                        let start_sleep_gen = *sleep_gen_rx.borrow();
-                                        tokio::task::spawn_local(async move {
-                                            struct DirectDnsGuard(Arc<AtomicUsize>);
-                                            impl Drop for DirectDnsGuard {
-                                                fn drop(&mut self) {
-                                                    self.0.fetch_sub(1, Ordering::Relaxed);
-                                                }
+                                        let nat64_primary = if physical_network_is_ipv6_only() {
+                                            match upstream_ip {
+                                                IpAddr::V4(v4) => Some(synthesize_nat64_v6(std::net::SocketAddrV4::new(v4, 53))),
+                                                IpAddr::V6(_) => None,
                                             }
-                                            let _dns_guard = DirectDnsGuard(dns_inflight_c);
-                                            let mut rbuf1 = [0u8; 1500];
-                                            let mut rbuf2 = [0u8; 1500];
-                                            let mut rbuf3 = [0u8; 1500];
-                                            let mut rbuf4 = [0u8; 1500];
-                                            let mut resolved_buf: Option<Vec<u8>> = None;
-                                            let send_dns = |addr: SocketAddr| {
-                                                let qref = &query_owned;
-                                                async move {
-                                                    match connect_dns_udp_resilient(addr, cur_if, is_global_dns).await {
-                                                        Ok(s) => match s.send(qref).await {
-                                                            Ok(_) => Some(s),
-                                                            Err(_) => None,
-                                                        },
-                                                        Err(_) => None,
-                                                    }
-                                                }
-                                            };
-                                            const ALI_DNS_V6: Ipv6Addr = Ipv6Addr::new(0x2400, 0x3200, 0, 0, 0, 0, 0, 1);
-                                            const DNSPOD_DNS_V6: Ipv6Addr = Ipv6Addr::new(0x2402, 0x4e00, 0, 0, 0, 0, 0, 0);
-                                            let provider_v6_dns: Option<SocketAddr> = match upstream_ip {
-                                                IpAddr::V4(v4) if v4 == Ipv4Addr::new(223, 5, 5, 5) => Some(SocketAddr::from((ALI_DNS_V6, 53))),
-                                                IpAddr::V4(v4) if v4 == Ipv4Addr::new(119, 29, 29, 29) => Some(SocketAddr::from((DNSPOD_DNS_V6, 53))),
-                                                _ => None,
-                                            };
-                                            let nat64_primary = if physical_network_is_ipv6_only() {
-                                                match upstream_ip {
-                                                    IpAddr::V4(v4) => Some(synthesize_nat64_v6(std::net::SocketAddrV4::new(v4, 53))),
-                                                    IpAddr::V6(_) => None,
-                                                }
-                                            } else {
-                                                None
-                                            };
-                                            let (sock1, sock2, sock3, sock4) = tokio::join!(
-                                                send_dns(SocketAddr::from((upstream_ip, 53))),
-                                                async {
-                                                    if let Some(sec) = secondary_ip {
-                                                        send_dns(SocketAddr::from((sec, 53))).await
-                                                    } else {
-                                                        None
-                                                    }
-                                                },
-                                                async {
-                                                    if let Some(v6_addr) = provider_v6_dns {
-                                                        send_dns(v6_addr).await
-                                                    } else {
-                                                        None
-                                                    }
-                                                },
-                                                async {
-                                                    if let Some(n64) = nat64_primary {
-                                                        send_dns(n64).await
-                                                    } else {
-                                                        None
-                                                    }
-                                                }
-                                            );
-                                            if sock1.is_some() || sock2.is_some() || sock3.is_some() || sock4.is_some() {
-                                            let qend = dns_question_end(&query_owned);
-                                            let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-                                                tokio::select! {
-                                                    n = async {
-                                                        match sock1.as_ref() {
-                                                            Some(s) => match recv_valid_dns(s, &mut rbuf1, &query_owned, qend).await {
-                                                                Some(n) => n,
-                                                                None => std::future::pending::<usize>().await,
-                                                            },
-                                                            None => std::future::pending::<usize>().await,
-                                                        }
-                                                    } => {
-                                                        resolved_buf = Some(rbuf1[..n].to_vec());
-                                                    }
-                                                    n = async {
-                                                        match sock2.as_ref() {
-                                                            Some(s) => match recv_valid_dns(s, &mut rbuf2, &query_owned, qend).await {
-                                                                Some(n) => n,
-                                                                None => std::future::pending::<usize>().await,
-                                                            },
-                                                            None => std::future::pending::<usize>().await,
-                                                        }
-                                                    } => {
-                                                        if sock1.is_none() {
-                                                            stats_c.dns_direct_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                                        }
-                                                        resolved_buf = Some(rbuf2[..n].to_vec());
-                                                    }
-                                                    n = async {
-                                                        match sock3.as_ref() {
-                                                            Some(s) => match recv_valid_dns(s, &mut rbuf3, &query_owned, qend).await {
-                                                                Some(n) => n,
-                                                                None => std::future::pending::<usize>().await,
-                                                            },
-                                                            None => std::future::pending::<usize>().await,
-                                                        }
-                                                    } => {
-                                                        resolved_buf = Some(rbuf3[..n].to_vec());
-                                                    }
-                                                    n = async {
-                                                        match sock4.as_ref() {
-                                                            Some(s) => match recv_valid_dns(s, &mut rbuf4, &query_owned, qend).await {
-                                                                Some(n) => n,
-                                                                None => std::future::pending::<usize>().await,
-                                                            },
-                                                            None => std::future::pending::<usize>().await,
-                                                        }
-                                                    } => {
-                                                        resolved_buf = Some(rbuf4[..n].to_vec());
-                                                    }
-                                                }
-                                            }).await;
-                                            }
-                                            if let Some(resp_vec) = resolved_buf {
-                                                let resp_slice = resp_vec.as_slice();
-                                                let is_clean_dns_ok = resp_slice.len() >= 12
-                                                    && (resp_slice[2] & 0x02) == 0
-                                                    && (resp_slice[3] & 0x0F) == 0;
-                                                let addrs = if is_clean_dns_ok {
-                                                    extract_a_records(resp_slice)
-                                                } else {
-                                                    Vec::new()
-                                                };
-                                                if !addrs.is_empty() {
-                                                    if let Ok(mut g) = direct_ips_c.lock() {
-                                                        for a in addrs {
-                                                            let ip_u32 = u32::from(a);
-                                                            let is_new = !g.contains_key(&ip_u32);
-                                                            g.insert(ip_u32, ());
-                                                            if is_new {
-                                                                stats_c.direct_route_version.fetch_add(1, Ordering::Relaxed);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if is_clean_dns_ok {
-                                                    let addrs6 = extract_aaaa_records(resp_slice);
-                                                    if !addrs6.is_empty() {
-                                                        if let Ok(mut g6) = direct_ips_v6_c.lock() {
-                                                            for a6 in addrs6 {
-                                                                g6.insert(a6.octets(), ());
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                let cacheable = resp_slice.len() >= 12
-                                                    && (resp_slice[2] & 0x80) != 0
-                                                    && (resp_slice[2] & 0x02) == 0
-                                                    && (resp_slice[3] & 0x0F) == 0;
-                                                let reply = wrap_ipv4_udp(dst_ip, src_ip, dst_port, src_port, resp_slice);
-                                                if cacheable {
-                                                    if let Ok(mut dc) = dns_cache_c.lock() {
-                                                        let ttl_secs = extract_min_dns_ttl_secs(&resp_vec).unwrap_or(60);
-                                                        dc.insert(cache_key, (resp_vec, Instant::now(), ttl_secs));
-                                                    }
-                                                }
-                                                tx_dns.send_to_tun(&reply);
-                                            } else if !sleeping_c.load(Ordering::Acquire) && *sleep_gen_rx.borrow() == start_sleep_gen {
-                                                stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
-                                                push_error_log(&err_logs_c, &err_throttle_c, start_instant, "dns_direct", "direct dns timeout (primary+backup)".to_string());
-                                            }
-                                        });
+                                        } else {
+                                            None
+                                        };
+                                        enqueue_direct_dns_query(
+                                            &direct_dns_inflight_map,
+                                            cache_key,
+                                            DirectDnsWaiter::V4 {
+                                                dst_ip,
+                                                src_ip,
+                                                dst_port,
+                                                src_port,
+                                                tx_id: [dns_payload[0], dns_payload[1]],
+                                            },
+                                            dns_payload.to_vec(),
+                                            SocketAddr::from((upstream_ip, 53)),
+                                            secondary_ip.map(|ip| SocketAddr::from((ip, 53))),
+                                            nat64_primary,
+                                            if_index,
+                                            cfg.is_global_mode,
+                                            Arc::clone(&tx),
+                                            Arc::clone(&direct_ips),
+                                            Arc::clone(&direct_ips_v6),
+                                            Arc::clone(&stats),
+                                            Arc::clone(&error_logs),
+                                            Arc::clone(&error_throttle),
+                                            Arc::clone(&direct_dns_cache),
+                                            Arc::clone(&sleeping_flag),
+                                            tcp_gen_tx.subscribe(),
+                                            *tcp_gen_tx.borrow(),
+                                            start_instant,
+                                        );
                                         continue;
                                     }
                                 }
@@ -5131,128 +5350,37 @@ async fn run_engine_loop(
                                             .copied()
                                             .chain(append_dnspod6.then_some(DNSPOD_DNS_V6))
                                             .find(|ip| *ip != primary_up);
-                                        let query_owned = dns_payload.to_vec();
-                                        let tx_dns = Arc::clone(&tx);
-                                        let stats_c = Arc::clone(&stats);
-                                        let dns_cache_c = Arc::clone(&direct_dns_cache);
-                                        let direct_ips_c = Arc::clone(&direct_ips);
-                                        let direct_ips_v6_c = Arc::clone(&direct_ips_v6);
-                                        let err_logs_c = Arc::clone(&error_logs);
-                                        let err_throttle_c = Arc::clone(&error_throttle);
-                                        if direct_dns_inflight.load(Ordering::Relaxed) >= MAX_CONCURRENT_DIRECT_DNS {
-                                            stats.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
+                                        if dns_payload.len() < 12 {
                                             continue;
                                         }
-                                        let dns_inflight_c = Arc::clone(&direct_dns_inflight);
-                                        dns_inflight_c.fetch_add(1, Ordering::Relaxed);
-                                        let cur_if = if_index;
-                                        let is_global_flag = cfg.is_global_mode;
-                                        let sleeping_c = Arc::clone(&sleeping_flag);
-                                        let sleep_gen_rx = tcp_gen_tx.subscribe();
-                                        let start_sleep_gen = *sleep_gen_rx.borrow();
-                                        tokio::task::spawn_local(async move {
-                                            struct DirectDnsGuard(Arc<AtomicUsize>);
-                                            impl Drop for DirectDnsGuard {
-                                                fn drop(&mut self) {
-                                                    self.0.fetch_sub(1, Ordering::Relaxed);
-                                                }
-                                            }
-                                            let _dns_guard = DirectDnsGuard(dns_inflight_c);
-                                            let mut rbuf1 = [0u8; 1500];
-                                            let mut rbuf2 = [0u8; 1500];
-                                            let s1 = connect_dns_udp_resilient(SocketAddr::from((primary_up, 53)), cur_if, is_global_flag).await.ok();
-                                            let s2 = match secondary_up {
-                                                Some(sec) => connect_dns_udp_resilient(SocketAddr::from((sec, 53)), cur_if, is_global_flag).await.ok(),
-                                                None => None,
-                                            };
-                                            if let Some(ref sock) = s1 {
-                                                let _ = sock.send(&query_owned).await;
-                                            }
-                                            if let Some(ref sock) = s2 {
-                                                let _ = sock.send(&query_owned).await;
-                                            }
-                                            let qend = dns_question_end(&query_owned);
-                                            let got_resp: Option<Vec<u8>> = match (s1, s2) {
-                                                (Some(sock1), Some(sock2)) => {
-                                                    tokio::select! {
-                                                        r1 = tokio::time::timeout(Duration::from_millis(1200), recv_valid_dns(&sock1, &mut rbuf1, &query_owned, qend)) => {
-                                                            match r1 {
-                                                                Ok(Some(n)) => Some(rbuf1[..n].to_vec()),
-                                                                _ => match tokio::time::timeout(Duration::from_millis(600), recv_valid_dns(&sock2, &mut rbuf2, &query_owned, qend)).await {
-                                                                    Ok(Some(n)) => Some(rbuf2[..n].to_vec()),
-                                                                    _ => None,
-                                                                }
-                                                            }
-                                                        }
-                                                        r2 = tokio::time::timeout(Duration::from_millis(1200), recv_valid_dns(&sock2, &mut rbuf2, &query_owned, qend)) => {
-                                                            match r2 {
-                                                                Ok(Some(n)) => Some(rbuf2[..n].to_vec()),
-                                                                _ => match tokio::time::timeout(Duration::from_millis(600), recv_valid_dns(&sock1, &mut rbuf1, &query_owned, qend)).await {
-                                                                    Ok(Some(n)) => Some(rbuf1[..n].to_vec()),
-                                                                    _ => None,
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                (Some(sock), None) | (None, Some(sock)) => {
-                                                    match tokio::time::timeout(Duration::from_millis(1200), recv_valid_dns(&sock, &mut rbuf1, &query_owned, qend)).await {
-                                                        Ok(Some(n)) => Some(rbuf1[..n].to_vec()),
-                                                        _ => None,
-                                                    }
-                                                }
-                                                (None, None) => None,
-                                            };
-                                            if let Some(resp_bytes) = got_resp {
-                                                let is_clean_dns_ok = resp_bytes.len() >= 12
-                                                    && (resp_bytes[2] & 0x02) == 0
-                                                    && (resp_bytes[3] & 0x0F) == 0;
-                                                let addrs = if is_clean_dns_ok {
-                                                    extract_a_records(&resp_bytes)
-                                                } else {
-                                                    Vec::new()
-                                                };
-                                                if !addrs.is_empty() {
-                                                    if let Ok(mut g) = direct_ips_c.lock() {
-                                                        for a in addrs {
-                                                            let ip_u32 = u32::from(a);
-                                                            let is_new = !g.contains_key(&ip_u32);
-                                                            g.insert(ip_u32, ());
-                                                            if is_new {
-                                                                stats_c.direct_route_version.fetch_add(1, Ordering::Relaxed);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if is_clean_dns_ok {
-                                                    let addrs6 = extract_aaaa_records(&resp_bytes);
-                                                    if !addrs6.is_empty() {
-                                                        if let Ok(mut g6) = direct_ips_v6_c.lock() {
-                                                            for a6 in addrs6 {
-                                                                g6.insert(a6.octets(), ());
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                let cacheable = resp_bytes.len() >= 12
-                                                    && (resp_bytes[2] & 0x80) != 0
-                                                    && (resp_bytes[2] & 0x02) == 0
-                                                    && (resp_bytes[3] & 0x0F) == 0;
-                                                let reply = wrap_ipv6_udp(dst_ip6, src_ip6, dst_port, src_port, &resp_bytes);
-                                                if cacheable {
-                                                    if let Ok(mut dc) = dns_cache_c.lock() {
-                                                        let ttl_secs = extract_min_dns_ttl_secs(&resp_bytes).unwrap_or(60);
-                                                        dc.insert(cache_key, (resp_bytes, Instant::now(), ttl_secs));
-                                                    }
-                                                }
-                                                tx_dns.send_to_tun(&reply);
-                                                return;
-                                            }
-                                            if !sleeping_c.load(Ordering::Acquire) && *sleep_gen_rx.borrow() == start_sleep_gen {
-                                                stats_c.dns_direct_timeouts.fetch_add(1, Ordering::Relaxed);
-                                                push_error_log(&err_logs_c, &err_throttle_c, start_instant, "dns_direct", "ipv6 direct dns timeout (primary+backup)".to_string());
-                                            }
-                                        });
+                                        enqueue_direct_dns_query(
+                                            &direct_dns_inflight_map,
+                                            cache_key,
+                                            DirectDnsWaiter::V6 {
+                                                dst_ip: dst_ip6,
+                                                src_ip: src_ip6,
+                                                dst_port,
+                                                src_port,
+                                                tx_id: [dns_payload[0], dns_payload[1]],
+                                            },
+                                            dns_payload.to_vec(),
+                                            SocketAddr::from((primary_up, 53)),
+                                            secondary_up.map(|ip| SocketAddr::from((ip, 53))),
+                                            None,
+                                            if_index,
+                                            cfg.is_global_mode,
+                                            Arc::clone(&tx),
+                                            Arc::clone(&direct_ips),
+                                            Arc::clone(&direct_ips_v6),
+                                            Arc::clone(&stats),
+                                            Arc::clone(&error_logs),
+                                            Arc::clone(&error_throttle),
+                                            Arc::clone(&direct_dns_cache),
+                                            Arc::clone(&sleeping_flag),
+                                            tcp_gen_tx.subscribe(),
+                                            *tcp_gen_tx.borrow(),
+                                            start_instant,
+                                        );
                                         continue;
                                     }
                                 }
@@ -6743,5 +6871,19 @@ mod tests {
         let parsed_wrap = parse_outbounds_json(wrapped).expect("wrapped form");
         assert_eq!(parsed_wrap.len(), 1);
         assert_eq!(parsed_wrap[0].slot, 2);
+    }
+
+    #[test]
+    fn direct_dns_helpers_rewrite_tx_id_and_frame_tcp() {
+        let orig = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01];
+        let patched = rewrite_dns_tx_id(&orig, [0xAB, 0xCD]);
+        assert_eq!(&patched[..2], &[0xAB, 0xCD]);
+        assert_eq!(&patched[2..], &orig[2..]);
+        assert_eq!(rewrite_dns_tx_id(&[0x01], [0xAA, 0xBB]), vec![0x01]);
+
+        let frame = encode_tcp_dns_frame(&orig).expect("valid frame");
+        assert_eq!(&frame[..2], &[0x00, 0x06]);
+        assert_eq!(&frame[2..], orig.as_slice());
+        assert!(encode_tcp_dns_frame(&[]).is_none());
     }
 }

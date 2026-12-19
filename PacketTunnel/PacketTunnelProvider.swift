@@ -1672,6 +1672,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     )
                     return
                 }
+                _ = GLaDOSSubscriptionStore.sharedForRoutingRead.refreshOutboundHostSnapshotFromDisk()
                 let rc = nativeL3.reloadOutboundsFromStore()
                 guard let self else {
                     TunnelControlChannel.shared.writeAck(

@@ -44,9 +44,10 @@ enum Diagnostics {
             guard let root = try? WARPConfiguration.container() else { return }
             let fm = FileManager.default
             for process in processes {
-                _ = tryWithFileLock(root: root, process: process) {
-                    try? fm.removeItem(at: root.appendingPathComponent("\(process).log"))
-                    try? fm.removeItem(at: root.appendingPathComponent("\(process).log.1"))
+                let safe = sanitizeProcess(process)
+                _ = tryWithFileLock(root: root, process: safe) {
+                    try? fm.removeItem(at: root.appendingPathComponent("\(safe).log"))
+                    try? fm.removeItem(at: root.appendingPathComponent("\(safe).log.1"))
                 }
             }
             _ = tryWithFileLock(root: root, process: "snapshot") {
@@ -60,7 +61,8 @@ enum Diagnostics {
             guard let root = try? WARPConfiguration.container() else { return false }
             let fm = FileManager.default
             for process in processes {
-                for suffix in ["\(process).log", "\(process).log.1"] {
+                let safe = sanitizeProcess(process)
+                for suffix in ["\(safe).log", "\(safe).log.1"] {
                     let url = root.appendingPathComponent(suffix)
                     if fm.fileExists(atPath: url.path),
                        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
@@ -82,9 +84,10 @@ enum Diagnostics {
     static func rotatePreservingTail(_ process: String, maxLines: Int = 200) {
         ioQueue.sync {
             guard let root = try? WARPConfiguration.container() else { return }
-            _ = tryWithFileLock(root: root, process: process) {
-                let url = root.appendingPathComponent("\(process).log")
-                let archive = root.appendingPathComponent("\(process).log.1")
+            let safe = sanitizeProcess(process)
+            _ = tryWithFileLock(root: root, process: safe) {
+                let url = root.appendingPathComponent("\(safe).log")
+                let archive = root.appendingPathComponent("\(safe).log.1")
                 let previous = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
                 try? FileManager.default.removeItem(at: archive)
                 let lines = previous.split(separator: "\n", omittingEmptySubsequences: true)
@@ -94,7 +97,7 @@ enum Diagnostics {
                 }
                 let tail = lines.suffix(maxLines).joined(separator: "\n")
                 let ts = formatISO(Date())
-                let header = "\(ts) --- previous \(process) tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n\(ts) --- new \(process) session ---\n"
+                let header = "\(ts) --- previous \(safe) tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n\(ts) --- new \(safe) session ---\n"
                 if let data = header.data(using: .utf8) {
                     try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
@@ -215,10 +218,11 @@ enum Diagnostics {
 
     private static func readUnlocked(_ process: String) -> String {
         guard let root = try? WARPConfiguration.container() else { return "" }
-        let lockURL = root.appendingPathComponent(".\(process).log.lock")
+        let safe = sanitizeProcess(process)
+        let lockURL = root.appendingPathComponent(".\(safe).log.lock")
         let combined: String = CrossProcessFileLock.withLock(at: lockURL) {
-            let archive = (try? String(contentsOf: root.appendingPathComponent("\(process).log.1"), encoding: .utf8)) ?? ""
-            let current = (try? String(contentsOf: root.appendingPathComponent("\(process).log"), encoding: .utf8)) ?? ""
+            let archive = (try? String(contentsOf: root.appendingPathComponent("\(safe).log.1"), encoding: .utf8)) ?? ""
+            let current = (try? String(contentsOf: root.appendingPathComponent("\(safe).log"), encoding: .utf8)) ?? ""
             return archive + current
         }
         if combined.utf8.count > Int(maxBytes) {

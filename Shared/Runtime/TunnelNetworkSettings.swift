@@ -165,53 +165,55 @@ enum TunnelNetworkSettings {
         callbackQueue: DispatchQueue,
         completion: @escaping @Sendable () -> Void
     ) {
-        var rawHosts: [String] = extraHosts + GLaDOSSubscriptionStore.sharedForRoutingRead.boundOutboundServerHosts()
-        if let dohHost = preferences.preferredProxyDoHURL()?.host {
-            rawHosts.append(dohHost)
-        }
-        if let dotHost = preferences.preferredProxyDoTServerName() {
-            rawHosts.append(dotHost)
-        }
-        var seen = Set<String>()
-        let hostsToResolve: [String] = rawHosts.compactMap { raw in
-            let h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !h.isEmpty,
-                  !IPAddressFamily.ipv4.contains(h),
-                  !IPAddressFamily.ipv6.contains(h),
-                  seen.insert(h).inserted else { return nil }
-            let now = monotonicBootSeconds()
-            let cachedFresh = dnsCache.withLock { cache in
-                cache[h].map { now - $0.updatedAt < dnsCacheTTL } ?? false
+        GLaDOSSubscriptionStore.sharedForRoutingRead.refreshOutboundHostSnapshotAsync(callbackQueue: dnsResolveQueue) { outboundHosts in
+            var rawHosts: [String] = extraHosts + outboundHosts
+            if let dohHost = preferences.preferredProxyDoHURL()?.host {
+                rawHosts.append(dohHost)
             }
-            return cachedFresh ? nil : h
-        }
-        guard !hostsToResolve.isEmpty else {
-            callbackQueue.async { completion() }
-            return
-        }
-        let settledLock = OSAllocatedUnfairLock(initialState: false)
-        let finishOnce: @Sendable () -> Void = {
-            let shouldFire = settledLock.withLock { settled -> Bool in
-                guard !settled else { return false }
-                settled = true
-                return true
+            if let dotHost = preferences.preferredProxyDoTServerName() {
+                rawHosts.append(dotHost)
             }
-            if shouldFire {
+            var seen = Set<String>()
+            let hostsToResolve: [String] = rawHosts.compactMap { raw in
+                let h = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !h.isEmpty,
+                      !IPAddressFamily.ipv4.contains(h),
+                      !IPAddressFamily.ipv6.contains(h),
+                      seen.insert(h).inserted else { return nil }
+                let now = monotonicBootSeconds()
+                let cachedFresh = dnsCache.withLock { cache in
+                    cache[h].map { now - $0.updatedAt < dnsCacheTTL } ?? false
+                }
+                return cachedFresh ? nil : h
+            }
+            guard !hostsToResolve.isEmpty else {
                 callbackQueue.async { completion() }
+                return
             }
-        }
-        let group = DispatchGroup()
-        for host in hostsToResolve {
-            group.enter()
-            resolveServerIPsAsync(host, timeout: timeout, forceRefresh: true, callbackQueue: dnsResolveQueue) { _ in
-                group.leave()
+            let settledLock = OSAllocatedUnfairLock(initialState: false)
+            let finishOnce: @Sendable () -> Void = {
+                let shouldFire = settledLock.withLock { settled -> Bool in
+                    guard !settled else { return false }
+                    settled = true
+                    return true
+                }
+                if shouldFire {
+                    callbackQueue.async { completion() }
+                }
             }
-        }
-        group.notify(queue: dnsResolveQueue) {
-            finishOnce()
-        }
-        dnsResolveQueue.asyncAfter(deadline: .now() + timeout) {
-            finishOnce()
+            let group = DispatchGroup()
+            for host in hostsToResolve {
+                group.enter()
+                resolveServerIPsAsync(host, timeout: timeout, forceRefresh: true, callbackQueue: dnsResolveQueue) { _ in
+                    group.leave()
+                }
+            }
+            group.notify(queue: dnsResolveQueue) {
+                finishOnce()
+            }
+            dnsResolveQueue.asyncAfter(deadline: .now() + timeout) {
+                finishOnce()
+            }
         }
     }
 

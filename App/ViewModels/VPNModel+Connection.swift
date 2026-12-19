@@ -561,19 +561,17 @@ extension VPNModel {
                     self?.endBackgroundExecution()
                 }
             }
-            await prevTask?.value
+            await self?.awaitTaskWithTimeout(prevTask, timeoutMs: 2_000, label: "applyOD.prevTask")
             guard let self, !Task.isCancelled, self.onDemandSaveToken == saveToken,
                   self.settings.onDemandEnabled, !self.stoppingConnection, !self.userInitiatedDisconnect else { return }
             manager.isOnDemandEnabled = true
             manager.onDemandRules = [NEOnDemandRuleConnect()]
-            do {
-                try Task.checkCancellation()
-                try await manager.saveToPreferences()
-            } catch {
+            let saved = await self.savePreferencesBounded(manager, timeoutMs: 3_000, label: "applyOnDemand")
+            if !saved {
                 guard !Task.isCancelled, self.onDemandSaveToken == saveToken else { return }
                 manager.isOnDemandEnabled = false
                 manager.onDemandRules = nil
-                Diagnostics.record("save on-demand preferences failed: \(error.localizedDescription)", process: "app")
+                Diagnostics.record("save on-demand preferences failed or timed out", process: "app")
             }
         }
     }

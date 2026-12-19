@@ -95,6 +95,8 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         let modDate: Date?
     }
     private var lastLoadedDiskFingerprint: DiskFingerprint?
+    private static let routingSnapshotQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).routing-snapshot", qos: .utility)
+    private let outboundHostSnapshot = OSAllocatedUnfairLock<[String]>(initialState: [])
 
     static func defaultHomeURL() -> URL {
         FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppIdentity.effectiveAppGroup)
@@ -109,6 +111,8 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         self.customHome = home
         self.secretStore = secretStore
         loadFromDisk()
+        let initialHosts = boundOutboundServerHosts()
+        outboundHostSnapshot.withLock { $0 = initialHosts }
     }
 
     var snapshot: GLaDOSStoreSnapshot {
@@ -727,10 +731,39 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         }
     }
 
+    /// Pure in-memory read of bound non-primary AnyTLS outbound hosts (zero disk I/O, zero `flock`, zero Keychain).
+    /// Safe to call directly on `PacketTunnelProvider.queue`.
+    func boundOutboundServerHostsNonBlocking() -> [String] {
+        outboundHostSnapshot.withLock { $0 }
+    }
+
+    /// Synchronizes `outboundHostSnapshot` from disk when `DiskFingerprint` changes.
+    /// Must be called on a background queue (never on `PacketTunnelProvider.queue`).
+    @discardableResult
+    func refreshOutboundHostSnapshotFromDisk() -> [String] {
+        let hosts = boundOutboundServerHosts()
+        outboundHostSnapshot.withLock { $0 = hosts }
+        return hosts
+    }
+
+    /// Asynchronously refreshes `outboundHostSnapshot` on a dedicated `.utility` queue.
+    func refreshOutboundHostSnapshotAsync(callbackQueue: DispatchQueue? = nil, completion: (@Sendable ([String]) -> Void)? = nil) {
+        Self.routingSnapshotQueue.async { [weak self] in
+            let hosts = self?.refreshOutboundHostSnapshotFromDisk() ?? []
+            if let completion {
+                if let callbackQueue {
+                    callbackQueue.async { completion(hosts) }
+                } else {
+                    completion(hosts)
+                }
+            }
+        }
+    }
+
     /// Non-blocking lookup of resolved server IPs for bound non-primary AnyTLS outbounds, safe for `PacketTunnelProvider.queue`:
-    /// returns cached or literal IPs immediately without blocking on `DispatchSemaphore.wait`.
+    /// reads only the in-memory `outboundHostSnapshot` and `dnsCache` without touching disk, `flock`, Keychain, or `DispatchSemaphore.wait`.
     func boundOutboundServerIPsNonBlocking() -> [String] {
-        let servers = boundOutboundServerHosts()
+        let servers = boundOutboundServerHostsNonBlocking()
         var out: [String] = []
         for host in servers {
             for ip in TunnelNetworkSettings.cachedServerIPs(host) where !ip.isEmpty && !out.contains(ip) {
