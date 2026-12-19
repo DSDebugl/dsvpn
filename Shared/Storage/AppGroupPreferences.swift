@@ -131,13 +131,15 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     func set(_ value: String, forKey key: String) {
         lock.lock(); defer { lock.unlock() }
-        mutateUnlocked { map in
+        let persisted = mutateUnlocked { map in
             let removedTombstone = map.removeValue(forKey: Self.deletedTombstonePrefix + key) != nil
             if map[key] == value && !removedTombstone { return false }
             map[key] = value
             return true
         }
-        UserDefaults.standard.removeObject(forKey: key)
+        if persisted {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 
     func bool(forKey key: String) -> Bool {
@@ -210,13 +212,15 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     func removeObject(forKey key: String) {
         lock.lock(); defer { lock.unlock() }
-        mutateUnlocked { map in
+        let persisted = mutateUnlocked { map in
             let removed = map.removeValue(forKey: key) != nil
             let tombstoneKey = Self.deletedTombstonePrefix + key
             let addedTombstone = map[tombstoneKey] == nil
             map[tombstoneKey] = "1"
             return removed || addedTombstone
         }
-        UserDefaults.standard.removeObject(forKey: key)
+        if persisted {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
     }
 }

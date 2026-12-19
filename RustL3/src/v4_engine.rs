@@ -26,7 +26,7 @@ use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::raw::{c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
@@ -103,6 +103,8 @@ pub struct V4EngineConfig {
     #[serde(default)]
     pub allowed_dns_ipv6s: Vec<String>,
     pub direct_dns_servers: Vec<String>,
+    #[serde(default = "default_true")]
+    pub direct_dns_doh_fallback: bool,
     #[serde(default)]
     pub proxy_doh_url: String,
     pub idx_path: Option<String>,
@@ -119,6 +121,10 @@ pub struct V4EngineConfig {
     pub outbound_slots: Vec<V4OutboundSlotConfig>,
     #[serde(default = "default_anytls_quic_policy")]
     pub anytls_quic_policy: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_anytls_quic_policy() -> String {
@@ -163,10 +169,6 @@ pub fn decide_anytls_udp_action(policy: AnyTlsQuicPolicy, dport: u16) -> AnyTlsU
         }
         AnyTlsQuicPolicy::UdpOverTcp => AnyTlsUdpAction::SendViaUot,
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 fn default_keepalive_secs() -> u64 {
@@ -410,6 +412,7 @@ enum EngineCmd {
         allowed_v4: Vec<Ipv4Addr>,
         allowed_v6: Vec<Ipv6Addr>,
         direct_dns_servers: Option<Vec<String>>,
+        direct_dns_doh_fallback: Option<bool>,
         proxy_doh_url: Option<String>,
     },
     ReloadOutbounds {
@@ -1196,15 +1199,271 @@ async fn query_direct_dns_tcp(
     .flatten()
 }
 
+const DIRECT_DNS_DOH_BUDGET_MS: u64 = 1200;
+const DIRECT_DNS_DOH_MAX_HTTP_BYTES: usize = 8192;
+const PORT53_BREAKER_THRESHOLD: u32 = 3;
+const PORT53_BREAKER_HALF_OPEN_SECS: u64 = 600;
+const DIRECT_DNS_DOH_PRIMARY: IpAddr = IpAddr::V4(Ipv4Addr::new(223, 5, 5, 5));
+const DIRECT_DNS_DOH_SECONDARY: IpAddr = IpAddr::V4(Ipv4Addr::new(223, 6, 6, 6));
+
+static DIRECT_DOH_CONNECTOR: OnceLock<Option<tokio_rustls::TlsConnector>> = OnceLock::new();
+
+fn direct_doh_connector() -> Option<tokio_rustls::TlsConnector> {
+    DIRECT_DOH_CONNECTOR
+        .get_or_init(|| {
+            crate::anytls_probe::build_rustls_config(false, &["http/1.1"])
+                .ok()
+                .map(tokio_rustls::TlsConnector::from)
+        })
+        .clone()
+}
+
+struct DirectDnsPort53Breaker {
+    if_index: u32,
+    consecutive_failures: u32,
+    tripped_at: Option<Instant>,
+}
+
+impl DirectDnsPort53Breaker {
+    fn new(if_index: u32) -> Self {
+        Self {
+            if_index,
+            consecutive_failures: 0,
+            tripped_at: None,
+        }
+    }
+
+    fn is_open(&mut self, cur_if: u32, now: Instant) -> bool {
+        if self.if_index != cur_if {
+            self.if_index = cur_if;
+            self.consecutive_failures = 0;
+            self.tripped_at = None;
+            return false;
+        }
+        if let Some(ts) = self.tripped_at {
+            if now.saturating_duration_since(ts) >= Duration::from_secs(PORT53_BREAKER_HALF_OPEN_SECS) {
+                // Half-open probe: allow one port-53 attempt; re-trip immediately if it fails.
+                self.tripped_at = None;
+                self.consecutive_failures = PORT53_BREAKER_THRESHOLD.saturating_sub(1);
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    fn record_port53_success(&mut self, cur_if: u32) {
+        self.if_index = cur_if;
+        self.consecutive_failures = 0;
+        self.tripped_at = None;
+    }
+
+    /// Records a complete port-53 (UDP + TCP) timeout on `cur_if`.
+    /// Returns `true` on the transition that opens the breaker.
+    fn record_port53_failure(&mut self, cur_if: u32, now: Instant) -> bool {
+        if self.if_index != cur_if {
+            self.if_index = cur_if;
+            self.consecutive_failures = 0;
+            self.tripped_at = None;
+        }
+        let was_open = self.tripped_at.is_some();
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.consecutive_failures >= PORT53_BREAKER_THRESHOLD {
+            self.tripped_at = Some(now);
+            return !was_open;
+        }
+        false
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.tripped_at = None;
+    }
+}
+
+fn build_direct_doh_http_request(host_ip: IpAddr, query: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: {}\r\nContent-Type: application/dns-message\r\nAccept: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        host_ip,
+        query.len()
+    );
+    let mut req = Vec::with_capacity(header.len() + query.len());
+    req.extend_from_slice(header.as_bytes());
+    req.extend_from_slice(query);
+    req
+}
+
+fn decode_http_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let rel = body[pos..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&body[pos..pos + rel]).ok()?;
+        let hex_part = size_line.split(';').next()?.trim();
+        if hex_part.is_empty() || hex_part.len() > 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        pos += rel + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if out.len().saturating_add(chunk_len) > 4096 || pos.saturating_add(chunk_len) > body.len() {
+            return None;
+        }
+        out.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if pos + 2 <= body.len() && &body[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_direct_doh_http_response(raw: &[u8], eof: bool) -> Option<Vec<u8>> {
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header_str = std::str::from_utf8(&raw[..hdr_end]).ok()?;
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next()?;
+    let mut status_parts = status_line.split_whitespace();
+    let proto = status_parts.next()?;
+    let code = status_parts.next()?;
+    if !proto.starts_with("HTTP/1.") || code != "200" {
+        return None;
+    }
+    let mut has_transfer_encoding = false;
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                has_transfer_encoding = true;
+                if v.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                }
+            } else if k.eq_ignore_ascii_case("content-length") {
+                let len = v.trim().parse::<usize>().ok()?;
+                if let Some(prev) = content_length {
+                    if prev != len {
+                        return None;
+                    }
+                }
+                content_length = Some(len);
+            }
+        }
+    }
+    if (has_transfer_encoding && content_length.is_some()) || (has_transfer_encoding && !is_chunked) {
+        return None;
+    }
+    let body = &raw[hdr_end + 4..];
+    let dns = if is_chunked {
+        decode_http_chunked_body(body)?
+    } else if let Some(cl) = content_length {
+        if cl < 12 || cl > 4096 || body.len() < cl {
+            return None;
+        }
+        body[..cl].to_vec()
+    } else if eof {
+        body.to_vec()
+    } else {
+        return None;
+    };
+    if dns.len() < 12 || dns.len() > 4096 {
+        return None;
+    }
+    Some(dns)
+}
+
+async fn query_direct_dns_doh(
+    upstream_ip: IpAddr,
+    if_index: u32,
+    query: &[u8],
+    qend: Option<usize>,
+) -> Option<Vec<u8>> {
+    if query.len() < 12 || query.len() > 4096 || if_index == 0 {
+        return None;
+    }
+    let connector = direct_doh_connector()?;
+    let server_name = rustls::pki_types::ServerName::try_from(upstream_ip.to_string()).ok()?;
+    let req = build_direct_doh_http_request(upstream_ip, query);
+    tokio::time::timeout(Duration::from_millis(DIRECT_DNS_DOH_BUDGET_MS), async move {
+        let tcp = connect_direct_tcp_once(SocketAddr::new(upstream_ip, 443), if_index).await.ok()?;
+        let mut tls = connector.connect(server_name, tcp).await.ok()?;
+        tls.write_all(&req).await.ok()?;
+        tls.flush().await.ok()?;
+        let mut raw = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = tls.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            let remaining = DIRECT_DNS_DOH_MAX_HTTP_BYTES.saturating_sub(raw.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = n.min(remaining);
+            raw.extend_from_slice(&chunk[..take]);
+            if let Some(resp) = parse_direct_doh_http_response(&raw, false) {
+                return is_valid_dns_response(query, qend, &resp).then_some(resp);
+            }
+            if raw.len() >= DIRECT_DNS_DOH_MAX_HTTP_BYTES {
+                break;
+            }
+        }
+        let resp = parse_direct_doh_http_response(&raw, true)?;
+        if !is_valid_dns_response(query, qend, &resp) {
+            return None;
+        }
+        Some(resp)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn resolve_direct_dns_doh_pair(
+    if_index: u32,
+    query: &[u8],
+    qend: Option<usize>,
+) -> Option<Vec<u8>> {
+    if let Some(resp) = query_direct_dns_doh(DIRECT_DNS_DOH_PRIMARY, if_index, query, qend).await {
+        return Some(resp);
+    }
+    query_direct_dns_doh(DIRECT_DNS_DOH_SECONDARY, if_index, query, qend).await
+}
+
 async fn resolve_direct_dns_tiered(
     primary: SocketAddr,
     secondary: Option<SocketAddr>,
     nat64_primary: Option<SocketAddr>,
     if_index: u32,
     is_global_mode: bool,
+    doh_fallback_enabled: bool,
+    port53_breaker: &Arc<Mutex<DirectDnsPort53Breaker>>,
+    sleeping: &Arc<AtomicBool>,
+    err_logs: &Arc<Mutex<VecDeque<ErrorLogEntry>>>,
+    err_throttle: &Arc<Mutex<LruTable<&'static str, u64>>>,
+    start_instant: Instant,
     query: &[u8],
 ) -> (Option<Vec<u8>>, bool) {
     let qend = dns_question_end(query);
+    let can_use_doh = doh_fallback_enabled && !is_global_mode && if_index != 0;
+    if can_use_doh {
+        let breaker_open = port53_breaker
+            .lock()
+            .ok()
+            .map(|mut b| b.is_open(if_index, Instant::now()))
+            .unwrap_or(false);
+        if breaker_open {
+            if let Some(resp) = resolve_direct_dns_doh_pair(if_index, query, qend).await {
+                return (Some(resp), true);
+            }
+            return (None, false);
+        }
+    }
     let mut rbuf1 = [0u8; 1500];
     let mut rbuf2 = [0u8; 1500];
     let mut rbuf3 = [0u8; 1500];
@@ -1231,6 +1490,9 @@ async fn resolve_direct_dns_tiered(
         }
     }
     if let Some(resp) = got_primary {
+        if let Ok(mut b) = port53_breaker.lock() {
+            b.record_port53_success(if_index);
+        }
         return (Some(resp), false);
     }
 
@@ -1309,6 +1571,9 @@ async fn resolve_direct_dns_tiered(
             )
             .await;
             if let Some(resp) = winner {
+                if let Ok(mut b) = port53_breaker.lock() {
+                    b.record_port53_success(if_index);
+                }
                 return (Some(resp), from_backup);
             }
         }
@@ -1316,10 +1581,37 @@ async fn resolve_direct_dns_tiered(
 
     // Real fallback: TCP 53 bound to the physical interface bypasses UDP 53 drops/rate-limits.
     if let Some(resp) = query_direct_dns_tcp(primary, if_index, query, qend).await {
+        if let Ok(mut b) = port53_breaker.lock() {
+            b.record_port53_success(if_index);
+        }
         return (Some(resp), true);
     }
     if let Some(sec) = secondary {
         if let Some(resp) = query_direct_dns_tcp(sec, if_index, query, qend).await {
+            if let Ok(mut b) = port53_breaker.lock() {
+                b.record_port53_success(if_index);
+            }
+            return (Some(resp), true);
+        }
+    }
+    // Port 53 (UDP + TCP) completely failed. If enabled and not sleeping, attempt DoH 443 rescue first;
+    // only trip the 600s port-53 breaker when DoH 443 actually succeeds so transient offline/dual-block states never blackhole port 53.
+    if can_use_doh && !sleeping.load(Ordering::Acquire) {
+        if let Some(resp) = resolve_direct_dns_doh_pair(if_index, query, qend).await {
+            let just_tripped = port53_breaker
+                .lock()
+                .ok()
+                .map(|mut b| b.record_port53_failure(if_index, Instant::now()))
+                .unwrap_or(false);
+            if just_tripped {
+                push_error_log(
+                    err_logs,
+                    err_throttle,
+                    start_instant,
+                    "dns_direct_doh",
+                    format!("port 53 breaker open (if={}) -> escaping via direct DoH 443", if_index),
+                );
+            }
             return (Some(resp), true);
         }
     }
@@ -1337,6 +1629,8 @@ fn enqueue_direct_dns_query(
     nat64_primary: Option<SocketAddr>,
     cur_if: u32,
     is_global_dns: bool,
+    doh_fallback_enabled: bool,
+    port53_breaker_c: Arc<Mutex<DirectDnsPort53Breaker>>,
     tx_dns: Arc<TxSender>,
     direct_ips_c: Arc<Mutex<LruTable<u32, ()>>>,
     direct_ips_v6_c: Arc<Mutex<LruTable<[u8; 16], ()>>>,
@@ -1403,6 +1697,12 @@ fn enqueue_direct_dns_query(
             nat64_primary,
             cur_if,
             is_global_dns,
+            doh_fallback_enabled,
+            &port53_breaker_c,
+            &sleeping_c,
+            &err_logs_c,
+            &err_throttle_c,
+            start_instant,
             &query_owned,
         )
         .await;
@@ -2553,6 +2853,7 @@ async fn run_engine_loop(
     let direct_ips_v6: Arc<Mutex<LruTable<[u8; 16], ()>>> =
         Arc::new(Mutex::new(LruTable::new(MAX_DIRECT_IPS)));
     let direct_dns_inflight_map: DirectDnsInflightMap = Arc::new(Mutex::new(HashMap::with_capacity(MAX_CONCURRENT_DIRECT_DNS)));
+    let direct_dns_port53_breaker: Arc<Mutex<DirectDnsPort53Breaker>> = Arc::new(Mutex::new(DirectDnsPort53Breaker::new(if_index)));
     let mut pending_fake_pkt_total: usize = 0;
     let mut next_dns_sport: u16 = 0;
 
@@ -3146,6 +3447,7 @@ async fn run_engine_loop(
                         allowed_v4,
                         allowed_v6,
                         direct_dns_servers,
+                        direct_dns_doh_fallback,
                         proxy_doh_url,
                     } => {
                         cfg.block_external_dns = block_external_dns;
@@ -3166,6 +3468,15 @@ async fn run_engine_loop(
                             if let Ok(mut dc) = direct_dns_cache.lock() {
                                 dc.trim_to(0);
                             }
+                            if let Ok(mut b) = direct_dns_port53_breaker.lock() {
+                                b.reset();
+                            }
+                        }
+                        if let Some(doh_fb) = direct_dns_doh_fallback {
+                            cfg.direct_dns_doh_fallback = doh_fb;
+                            if let Ok(mut b) = direct_dns_port53_breaker.lock() {
+                                b.reset();
+                            }
                         }
                     }
                     EngineCmd::SetMtu(new_mtu) => {
@@ -3181,6 +3492,9 @@ async fn run_engine_loop(
                         if s != was_sleeping {
                             uot_mgr.reset_all();
                             doh_client.reset();
+                            if let Ok(mut b) = direct_dns_port53_breaker.lock() {
+                                b.reset();
+                            }
                             udp_send_err_streak = 0;
                         }
                         if s && !was_sleeping {
@@ -3418,6 +3732,9 @@ async fn run_engine_loop(
                         if let Ok(mut dc) = direct_dns_cache.lock() {
                             dc.trim_to(0);
                         }
+                        if let Ok(mut b) = direct_dns_port53_breaker.lock() {
+                            b.reset();
+                        }
                         cfg = new_cfg;
                         mtu_atomic.store(cfg.mtu.clamp(1200, 1500), Ordering::Relaxed);
                         is_primary_anytls = next_is_primary_anytls;
@@ -3492,14 +3809,28 @@ async fn run_engine_loop(
                             } else {
                                 None
                             };
+                            if let Ok(mut g) = direct_ips.lock() {
+                                g.trim_to(0);
+                            }
+                            if let Ok(mut g6) = direct_ips_v6.lock() {
+                                g6.trim_to(0);
+                            }
+                            stats.direct_route_version.fetch_add(1, Ordering::Relaxed);
                         }
                         if cfg.is_global_mode {
                             dnat_v4.clear();
                             dnat_order.clear();
                             dnat_port_v4.trim_to(0);
                             fake_to_real_v4.clear();
+                            fake_pool.trim_to(0);
                             if let Ok(mut g) = fake_real_shared.lock() {
                                 g.clear();
+                            }
+                            if let Ok(mut g) = fake_domain_shared.lock() {
+                                g.trim_to(0);
+                            }
+                            if let Ok(mut g) = fake_domain_v6_shared.lock() {
+                                g.trim_to(0);
                             }
                         }
                         post_rebind_verify_deadline = None;
@@ -4538,6 +4869,8 @@ async fn run_engine_loop(
                                             nat64_primary,
                                             if_index,
                                             cfg.is_global_mode,
+                                            cfg.direct_dns_doh_fallback,
+                                            Arc::clone(&direct_dns_port53_breaker),
                                             Arc::clone(&tx),
                                             Arc::clone(&direct_ips),
                                             Arc::clone(&direct_ips_v6),
@@ -5369,6 +5702,8 @@ async fn run_engine_loop(
                                             None,
                                             if_index,
                                             cfg.is_global_mode,
+                                            cfg.direct_dns_doh_fallback,
+                                            Arc::clone(&direct_dns_port53_breaker),
                                             Arc::clone(&tx),
                                             Arc::clone(&direct_ips),
                                             Arc::clone(&direct_ips_v6),
@@ -5972,13 +6307,22 @@ pub unsafe extern "C" fn dsvpn_v4_ingest_packet(
     }
     let eng = &*engine;
     eng.stats.packets_from_system.fetch_add(1, Ordering::Relaxed);
-    let queued = eng.ingest_queued_bytes.load(Ordering::Relaxed);
-    if queued.saturating_add(len) > MAX_INGEST_QUEUED_BYTES {
+    if eng
+        .ingest_queued_bytes
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            let next = cur.saturating_add(len);
+            if next <= MAX_INGEST_QUEUED_BYTES {
+                Some(next)
+            } else {
+                None
+            }
+        })
+        .is_err()
+    {
         eng.stats.ingest_drops.fetch_add(1, Ordering::Relaxed);
         return -2;
     }
     let slice = std::slice::from_raw_parts(pkt, len);
-    eng.ingest_queued_bytes.fetch_add(len, Ordering::Relaxed);
     match eng.ingest_tx.try_send(slice.to_vec()) {
         Ok(()) => 0,
         Err(_) => {
@@ -6423,6 +6767,8 @@ struct DnsPolicyUpdatePayload {
     #[serde(default)]
     direct_dns_servers: Option<Vec<String>>,
     #[serde(default)]
+    direct_dns_doh_fallback: Option<bool>,
+    #[serde(default)]
     proxy_doh_url: Option<String>,
 }
 
@@ -6463,6 +6809,7 @@ pub unsafe extern "C" fn dsvpn_v4_update_dns_policy(
         allowed_v4,
         allowed_v6,
         direct_dns_servers: payload.direct_dns_servers,
+        direct_dns_doh_fallback: payload.direct_dns_doh_fallback,
         proxy_doh_url: payload.proxy_doh_url,
     }) {
         Ok(()) => 0,
@@ -6509,6 +6856,57 @@ pub unsafe extern "C" fn dsvpn_v4_free_cstr(s: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_dns_port53_breaker_trips_and_resets_on_if_change() {
+        let mut b = DirectDnsPort53Breaker::new(10);
+        let t0 = Instant::now();
+        assert!(!b.is_open(10, t0));
+        assert!(!b.record_port53_failure(10, t0));
+        assert!(!b.record_port53_failure(10, t0));
+        assert!(b.record_port53_failure(10, t0));
+        assert!(b.is_open(10, t0));
+        // Switching physical interface (Wi-Fi <-> 5G) resets breaker immediately.
+        assert!(!b.is_open(23, t0));
+        assert!(!b.record_port53_failure(23, t0));
+        // Port-53 success clears failure streak.
+        b.record_port53_success(23);
+        assert!(!b.is_open(23, t0));
+        // Half-open probe after 600s allows one port-53 retry.
+        assert!(!b.record_port53_failure(23, t0));
+        assert!(!b.record_port53_failure(23, t0));
+        assert!(b.record_port53_failure(23, t0));
+        assert!(b.is_open(23, t0 + Duration::from_secs(10)));
+        assert!(!b.is_open(23, t0 + Duration::from_secs(PORT53_BREAKER_HALF_OPEN_SECS)));
+        // Failing the half-open probe immediately re-trips.
+        assert!(b.record_port53_failure(23, t0 + Duration::from_secs(PORT53_BREAKER_HALF_OPEN_SECS + 1)));
+        assert!(b.is_open(23, t0 + Duration::from_secs(PORT53_BREAKER_HALF_OPEN_SECS + 2)));
+    }
+
+    #[test]
+    fn direct_doh_http_request_and_response_parsing() {
+        let dns_query = vec![0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let req = build_direct_doh_http_request(DIRECT_DNS_DOH_PRIMARY, &dns_query);
+        let req_str = String::from_utf8_lossy(&req);
+        assert!(req_str.starts_with("POST /dns-query HTTP/1.1\r\nHost: 223.5.5.5\r\n"));
+        assert!(req_str.contains("Content-Type: application/dns-message\r\n"));
+        assert!(req_str.contains("Content-Length: 12\r\n"));
+        assert!(req.ends_with(&dns_query));
+
+        let dns_resp = vec![0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02];
+        let mut raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", dns_resp.len()).into_bytes();
+        raw.extend_from_slice(&dns_resp);
+        assert_eq!(parse_direct_doh_http_response(&raw, true), Some(dns_resp.clone()));
+
+        let mut chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ne\r\n".to_vec();
+        chunked.extend_from_slice(&dns_resp);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(parse_direct_doh_http_response(&chunked, false), Some(dns_resp));
+
+        let bad_status = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\n\r\n123456789012";
+        assert_eq!(parse_direct_doh_http_response(bad_status, true), None);
+    }
+
 
     #[test]
     fn lwip_netstack_starts_on_current_thread_tokio() {

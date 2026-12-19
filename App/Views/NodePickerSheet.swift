@@ -383,7 +383,7 @@ struct NodePickerSheet: View {
         return Button {
             DSHaptics.selection()
             model.chooseNode(endpoint)
-            if !model.switching {
+            if !model.switching && model.nodeSwitchError == nil {
                 dismiss()
             }
         } label: {
@@ -850,7 +850,7 @@ struct NodePickerSheet: View {
                 Button {
                     DSHaptics.selection()
                     model.selectGLaDOSGroupAutoFastest(group.id)
-                    if !model.switching {
+                    if !model.switching && model.nodeSwitchError == nil && model.gladosError == nil {
                         dismiss()
                     }
                 } label: {
@@ -915,7 +915,7 @@ struct NodePickerSheet: View {
         return Button {
             DSHaptics.selection()
             model.selectGLaDOSNode(node)
-            if !model.switching {
+            if !model.switching && model.nodeSwitchError == nil && model.gladosError == nil {
                 dismiss()
             }
         } label: {

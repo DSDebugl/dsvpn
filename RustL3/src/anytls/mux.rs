@@ -469,16 +469,16 @@ impl AnyTlsMuxSession {
                     match frame {
                         AnyTlsFrame::Psh { sid, data } => {
                             let data_len = data.len();
-                            if data_len > 0 {
-                                if let Some(ref tel) = telemetry {
-                                    tel.record_rx(data_len);
-                                }
-                            }
                             let mut should_fin = false;
                             let mut pending_byte_wait: Option<(mpsc::Sender<DownlinkEvent>, Arc<AtomicUsize>, Arc<Notify>, Vec<u8>, Duration)> = None;
                             let mut pending_send: Option<(mpsc::Sender<DownlinkEvent>, Arc<AtomicUsize>, DownlinkEvent, Duration)> = None;
                             if let Ok(mut map) = r_sess.streams.lock() {
                                 if let Some(slot) = map.get_mut(&sid) {
+                                    if data_len > 0 {
+                                        if let Some(ref tel) = telemetry {
+                                            tel.record_rx(data_len);
+                                        }
+                                    }
                                     let reserved_stream = slot
                                         .queued_bytes
                                         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -584,8 +584,19 @@ impl AnyTlsMuxSession {
                                         break;
                                     }
                                     let wait = (deadline - now).min(Duration::from_millis(100));
+                                    let closed_notified = r_sess.close_notify.notified();
+                                    tokio::pin!(closed_notified);
+                                    closed_notified.as_mut().enable();
+                                    if r_sess.closed.load(Ordering::Acquire) {
+                                        decode_err = true;
+                                        break;
+                                    }
                                     tokio::select! {
                                         biased;
+                                        _ = &mut closed_notified => {
+                                            decode_err = true;
+                                            break;
+                                        }
                                         changed = gen_rx.changed() => {
                                             if changed.is_err() || *gen_rx.borrow() != generation {
                                                 decode_err = true;
@@ -617,16 +628,28 @@ impl AnyTlsMuxSession {
                                 }
                             }
                             if let Some((tx_clone, qbytes, ev, remaining_grace)) = pending_send {
-                                let delivered = tokio::select! {
-                                    biased;
-                                    changed = gen_rx.changed() => {
-                                        if changed.is_err() || *gen_rx.borrow() != generation {
+                                let closed_notified = r_sess.close_notify.notified();
+                                tokio::pin!(closed_notified);
+                                closed_notified.as_mut().enable();
+                                let delivered = if r_sess.closed.load(Ordering::Acquire) {
+                                    decode_err = true;
+                                    false
+                                } else {
+                                    tokio::select! {
+                                        biased;
+                                        _ = &mut closed_notified => {
                                             decode_err = true;
+                                            false
                                         }
-                                        false
-                                    }
-                                    res = tokio::time::timeout(remaining_grace, tx_clone.send(ev)) => {
-                                        matches!(res, Ok(Ok(())))
+                                        changed = gen_rx.changed() => {
+                                            if changed.is_err() || *gen_rx.borrow() != generation {
+                                                decode_err = true;
+                                            }
+                                            false
+                                        }
+                                        res = tokio::time::timeout(remaining_grace, tx_clone.send(ev)) => {
+                                            matches!(res, Ok(Ok(())))
+                                        }
                                     }
                                 };
                                 if !delivered {

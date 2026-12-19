@@ -642,7 +642,38 @@ enum GLaDOSSubscriptionParser {
     }
 
     private static func splitYAMLKeyValue(_ line: String) -> (String, String)? {
-        guard let colonIdx = line.firstIndex(of: ":") else { return nil }
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var colonIdx: String.Index?
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if escaped {
+                escaped = false
+            } else if inDouble {
+                if ch == "\\" { escaped = true }
+                else if ch == "\"" { inDouble = false }
+            } else if inSingle {
+                if ch == "'" {
+                    let next = line.index(after: idx)
+                    if next < line.endIndex && line[next] == "'" {
+                        idx = next
+                    } else {
+                        inSingle = false
+                    }
+                }
+            } else {
+                if ch == "\"" { inDouble = true }
+                else if ch == "'" { inSingle = true }
+                else if ch == ":" {
+                    colonIdx = idx
+                    break
+                }
+            }
+            idx = line.index(after: idx)
+        }
+        guard let colonIdx else { return nil }
         let rawKey = String(line[..<colonIdx]).trimmingCharacters(in: .whitespaces)
         let key = unquoteYAML(rawKey)
         guard !key.isEmpty else { return nil }

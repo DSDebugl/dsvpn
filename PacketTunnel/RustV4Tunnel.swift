@@ -101,6 +101,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let allowed_dns_ipv4s: [String]
         let allowed_dns_ipv6s: [String]
         let direct_dns_servers: [String]
+        let direct_dns_doh_fallback: Bool
         let proxy_doh_url: String
         let idx_path: String?
         let if_index: UInt32
@@ -325,6 +326,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let allowed_dns_ipv4s: [String]
         let allowed_dns_ipv6s: [String]
         let direct_dns_servers: [String]
+        let direct_dns_doh_fallback: Bool
         let proxy_doh_url: String
     }
 
@@ -342,11 +344,12 @@ final class RustV4Tunnel: @unchecked Sendable {
     }
 
     static func safeDirectDNSServers(for preferences: UserSettings, allowedV4: [String]) -> [String] {
-        guard preferences.privacyMode != .strict else { return [] }
-        let blocked = Set(allowedV4)
-        let pool = ["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"]
-        let disjoint = pool.filter { !blocked.contains($0) }
-        return Array((disjoint.isEmpty ? pool : disjoint).prefix(2))
+        let effective = preferences.effectiveDirectDNSServers(excludingProxyV4: allowedV4)
+        return Array(effective.prefix(2))
+    }
+
+    static func effectiveDirectDNSDohFallback(for preferences: UserSettings, isGlobal: Bool, allowedV4: [String] = []) -> Bool {
+        !isGlobal && preferences.effectiveDirectDNSPort53Escape(excludingProxyV4: allowedV4)
     }
 
     func configurePrivacy(preferences: UserSettings, extraAllowedDNS: [String] = []) {
@@ -370,6 +373,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                 allowed_dns_ipv4s: finalV4,
                 allowed_dns_ipv6s: allowedV6,
                 direct_dns_servers: Self.safeDirectDNSServers(for: preferences, allowedV4: finalV4),
+                direct_dns_doh_fallback: Self.effectiveDirectDNSDohFallback(for: preferences, isGlobal: isGlobal, allowedV4: finalV4),
                 proxy_doh_url: Self.effectiveProxyDoHURL(for: preferences, isGlobal: isGlobal)
             )
             if let data = try? JSONEncoder().encode(payload),
@@ -940,9 +944,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             dsvpn_v4_copy_error_logs(handle.ptr, ptr.baseAddress, ptr.count)
         }
         guard n > 0 else { return [] }
-        guard let decoded = try? JSONDecoder().decode([EngineErrorLogEntry].self, from: Data(buf.prefix(n))) else {
-            return []
-        }
+        let decoded = (try? JSONDecoder().decode([EngineErrorLogEntry].self, from: Data(buf.prefix(n)))) ?? []
         dsvpn_v4_clear_error_logs(handle.ptr)
         return decoded
     }
@@ -1185,8 +1187,9 @@ final class RustV4Tunnel: @unchecked Sendable {
         var ipv6Candidate: UInt32?
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
-            let flags = Int32(current.pointee.ifa_flags)
-            let isUpRunning = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            let flags = current.pointee.ifa_flags
+            let upRunningMask = UInt32(IFF_UP | IFF_RUNNING)
+            let isUpRunning = (flags & upRunningMask) == upRunningMask
             if isUpRunning,
                let namePtr = current.pointee.ifa_name,
                let addr = current.pointee.ifa_addr {
@@ -1239,8 +1242,9 @@ final class RustV4Tunnel: @unchecked Sendable {
         var ipv6Candidate: UInt32?
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
-            let flags = Int32(current.pointee.ifa_flags)
-            let isUpRunning = (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING)
+            let flags = current.pointee.ifa_flags
+            let upRunningMask = UInt32(IFF_UP | IFF_RUNNING)
+            let isUpRunning = (flags & upRunningMask) == upRunningMask
             if isUpRunning,
                let namePtr = current.pointee.ifa_name,
                let addr = current.pointee.ifa_addr {
@@ -1295,8 +1299,10 @@ final class RustV4Tunnel: @unchecked Sendable {
         let r2: UInt8 = account.reserved.count > 2 ? account.reserved[2] : 0
         let idxPath = isGlobal ? nil : (try? SplitRuleStore.shared.indexURL().path)
         let effectiveDNS = TunnelNetworkSettings.effectiveDNSServers(for: prefs)
-        let allowedV4 = effectiveDNS.filter { IPAddressFamily.ipv4.contains($0) }
-        let allowedV6 = effectiveDNS.filter { IPAddressFamily.ipv6.contains($0) }
+        var seenV4 = Set<String>()
+        var seenV6 = Set<String>()
+        let allowedV4 = effectiveDNS.filter { IPAddressFamily.ipv4.contains($0) && seenV4.insert($0).inserted }
+        let allowedV6 = effectiveDNS.filter { IPAddressFamily.ipv6.contains($0) && seenV6.insert($0).inserted }
         let allowedDNSV4 = (allowedV4.isEmpty && allowedV6.isEmpty) ? ["1.1.1.1", "1.0.0.1"] : allowedV4
 
         let cfg = RustEngineConfigJSON(
@@ -1316,6 +1322,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             allowed_dns_ipv4s: allowedDNSV4,
             allowed_dns_ipv6s: allowedV6,
             direct_dns_servers: Self.safeDirectDNSServers(for: prefs, allowedV4: allowedDNSV4),
+            direct_dns_doh_fallback: Self.effectiveDirectDNSDohFallback(for: prefs, isGlobal: isGlobal, allowedV4: allowedDNSV4),
             proxy_doh_url: Self.effectiveProxyDoHURL(for: prefs, isGlobal: isGlobal),
             idx_path: idxPath,
             if_index: { let idx = currentInterfaceIndex(); recordDispatchedIfIndex(idx); return idx }(),
@@ -1345,8 +1352,10 @@ final class RustV4Tunnel: @unchecked Sendable {
 
         let idxPath = isGlobal ? nil : (try? SplitRuleStore.shared.indexURL().path)
         let effectiveDNS = TunnelNetworkSettings.effectiveDNSServers(for: prefs)
-        let allowedV4 = effectiveDNS.filter { IPAddressFamily.ipv4.contains($0) }
-        let allowedV6 = effectiveDNS.filter { IPAddressFamily.ipv6.contains($0) }
+        var seenV4 = Set<String>()
+        var seenV6 = Set<String>()
+        let allowedV4 = effectiveDNS.filter { IPAddressFamily.ipv4.contains($0) && seenV4.insert($0).inserted }
+        let allowedV6 = effectiveDNS.filter { IPAddressFamily.ipv6.contains($0) && seenV6.insert($0).inserted }
         let allowedDNSV4 = (allowedV4.isEmpty && allowedV6.isEmpty) ? ["1.1.1.1", "1.0.0.1"] : allowedV4
 
         let primarySlot = RustOutboundSlotConfig(
@@ -1384,6 +1393,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             allowed_dns_ipv4s: allowedDNSV4,
             allowed_dns_ipv6s: allowedV6,
             direct_dns_servers: Self.safeDirectDNSServers(for: prefs, allowedV4: allowedDNSV4),
+            direct_dns_doh_fallback: Self.effectiveDirectDNSDohFallback(for: prefs, isGlobal: isGlobal, allowedV4: allowedDNSV4),
             proxy_doh_url: Self.effectiveProxyDoHURL(for: prefs, isGlobal: isGlobal),
             idx_path: idxPath,
             if_index: { let idx = currentInterfaceIndex(); recordDispatchedIfIndex(idx); return idx }(),

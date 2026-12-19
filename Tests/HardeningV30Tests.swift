@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.26")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.30")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -602,5 +602,38 @@ final class HardeningV30Tests: XCTestCase {
         let cfgOn = SplitRuleConfig(subscriptions: [appleWithPush], finalAction: .proxy, presetSeedVersion: SplitRuleConfig.currentPresetSeedVersion)
         let compiledOn = try store.compileAndPublish(config: cfgOn)
         XCTAssertTrue(compiledOn.effectiveDomainGroups.contains { group in group.action == RuleAction.direct && group.suffix.contains("push.apple.com") })
+    }
+
+    func testCustomDirectDNSLoopProtectionAndSingleSourceOfTruth() throws {
+        var settings = UserSettings()
+        XCTAssertEqual(settings.effectiveDirectDNSServers(excludingProxyV4: ["9.9.9.9"]), UserSettings.defaultDirectDNSServers)
+        XCTAssertTrue(settings.effectiveDirectDNSPort53Escape(excludingProxyV4: ["9.9.9.9"]))
+
+        // Custom LAN + public direct DNS filters loopback, FakeIP, tunnel-local, and proxy-DNS conflict.
+        let parsed = UserSettings.parseCustomDirectDNS(
+            "192.168.1.1, 127.0.0.1, 198.18.0.1, 172.16.0.2, 9.9.9.9, 223.5.5.5, 114.114.114.114, 119.29.29.29, 8.8.8.8",
+            excludingProxyV4: ["9.9.9.9"]
+        )
+        XCTAssertEqual(parsed.valid, ["192.168.1.1", "223.5.5.5", "114.114.114.114", "119.29.29.29"])
+        XCTAssertEqual(parsed.rejected, ["127.0.0.1", "198.18.0.1", "172.16.0.2", "9.9.9.9", "8.8.8.8"])
+
+        settings.customDirectDNS = "192.168.1.1, 223.5.5.5"
+        XCTAssertEqual(settings.effectiveDirectDNSServers(excludingProxyV4: ["9.9.9.9"]), ["192.168.1.1", "223.5.5.5"])
+        XCTAssertFalse(settings.effectiveDirectDNSPort53Escape(excludingProxyV4: ["9.9.9.9"]))
+        // If custom direct DNS completely conflicts with proxy DNS, fallback to default pool re-enables DoH escape.
+        settings.customDirectDNS = "9.9.9.9"
+        XCTAssertEqual(settings.effectiveDirectDNSServers(excludingProxyV4: ["9.9.9.9"]), UserSettings.defaultDirectDNSServers)
+        XCTAssertTrue(settings.effectiveDirectDNSPort53Escape(excludingProxyV4: ["9.9.9.9"]))
+
+        // Strict privacy mode disables direct DNS and DoH escape completely.
+        settings.privacyMode = .strict
+        XCTAssertEqual(settings.effectiveDirectDNSServers(excludingProxyV4: ["9.9.9.9"]), [])
+        XCTAssertFalse(settings.effectiveDirectDNSPort53Escape(excludingProxyV4: ["9.9.9.9"]))
+
+        // Backward-compatible Codable decoding when new fields are absent.
+        let legacyJSON = Data("{}".utf8)
+        let decoded = try JSONDecoder().decode(UserSettings.self, from: legacyJSON)
+        XCTAssertEqual(decoded.customDirectDNS, "")
+        XCTAssertTrue(decoded.directDNSPort53Escape)
     }
 }

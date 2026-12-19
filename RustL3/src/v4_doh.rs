@@ -227,7 +227,7 @@ fn parse_chunked_body(data: &[u8]) -> ChunkParse {
             return ChunkParse::Error;
         };
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
-        if hex_part.is_empty() || hex_part.len() > 16 {
+        if hex_part.is_empty() || hex_part.len() > 16 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
             return ChunkParse::Error;
         }
         let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {

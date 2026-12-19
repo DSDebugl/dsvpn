@@ -116,11 +116,15 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
     }
 
     var snapshot: GLaDOSStoreSnapshot {
-        lock.withLock { $0 }
+        lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
+            return state
+        }
     }
 
     func allNodes() -> [AnyTLSNode] {
         lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
             let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
             let activeSubNodes = (state.subscriptions.first(where: { $0.id == activeID })?.nodes ?? [])
                 .filter { !state.hiddenNodeIDs.contains($0.id) }
@@ -148,6 +152,7 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
     func node(forSlot slot: UInt16) -> AnyTLSNode? {
         guard slot > 0 else { return nil }
         return lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
             guard let nodeID = state.slotAssignments[slot],
                   !state.hiddenNodeIDs.contains(nodeID) else { return nil }
             for sub in state.subscriptions {
@@ -160,7 +165,8 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
     }
 
     func subscriptionURL(for id: String) -> URL? {
-        lock.withLock { _ in
+        lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
             guard let raw = secretPayload.subscriptionURLs[id] else { return nil }
             return URL(string: raw)
         }
@@ -907,6 +913,7 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
 
     func resolvedSubscriptionSections() -> [ResolvedSubscriptionSection] {
         lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
             let activeID = state.activeSubscriptionID ?? state.subscriptions.first?.id
             let activeSubs = state.subscriptions.filter { $0.id == activeID }
             var scopes: [(scopeID: String, title: String, isManual: Bool, nodes: [AnyTLSNode])] = activeSubs.map { sub in
@@ -1186,8 +1193,12 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
                     secretsLoadedAuthoritatively = true
                 }
             } catch {
-                if writeSecrets, let previousSecretData {
-                    try? secretStore.writeSecret(previousSecretData, account: Self.secretAccount)
+                if writeSecrets {
+                    if let previousSecretData {
+                        try? secretStore.writeSecret(previousSecretData, account: Self.secretAccount)
+                    } else {
+                        try? secretStore.deleteSecret(account: Self.secretAccount)
+                    }
                 }
                 throw error
             }

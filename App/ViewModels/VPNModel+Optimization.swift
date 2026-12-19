@@ -276,8 +276,7 @@ extension VPNModel {
                                 self.storeChoice(endpoint: best.endpoint, automatic: false)
                             }
                             didSwitch = true
-                            let notice: LocalizedText = baselineUDP.map { "已无感切换更低延迟节点 · \(best.delay) ms（原 \($0) ms）" }
-                                ?? "已无感切换更低延迟节点 · \(best.delay) ms"
+                            let notice: LocalizedText = "已无感切换更低延迟节点 · \(best.delay) ms（原 \(baseline) ms）"
                             self.nodeRefreshNotice = notice
                             self.message = notice
                         } catch {
@@ -487,9 +486,7 @@ extension VPNModel {
                 if status != .invalid && mgr.isOnDemandEnabled {
                     mgr.isOnDemandEnabled = false
                     mgr.onDemandRules = nil
-                    let saveTask = Task { _ = try? await mgr.saveToPreferences() }
-                    await awaitTaskWithTimeout(saveTask, timeoutMs: 3_000, label: "prep.disableOnDemand")
-                    saveTask.cancel()
+                    _ = await savePreferencesBounded(mgr, timeoutMs: 3_000, label: "prep.disableOnDemand")
                 }
             }
             do {
@@ -718,9 +715,7 @@ extension VPNModel {
                 if status != .invalid && mgr.isOnDemandEnabled {
                     mgr.isOnDemandEnabled = false
                     mgr.onDemandRules = nil
-                    let saveTask = Task { _ = try? await mgr.saveToPreferences() }
-                    await awaitTaskWithTimeout(saveTask, timeoutMs: 3_000, label: "dual.disableOnDemand")
-                    saveTask.cancel()
+                    _ = await savePreferencesBounded(mgr, timeoutMs: 3_000, label: "dual.disableOnDemand")
                 }
             }
 

@@ -426,6 +426,22 @@ impl UotManager {
             }
         }
 
+        if pkt_bytes > UOT_MAX_SESSION_QUEUE_BYTES
+            || self.global_queued_bytes.load(Ordering::Relaxed).saturating_add(pkt_bytes) > UOT_MAX_GLOBAL_QUEUE_BYTES
+        {
+            if let Some(ref b) = breaker { b.release_probe(probe_token); }
+            return false;
+        }
+
+        let Some(final_target) = target_opt.take() else {
+            if let Some(ref b) = breaker { b.release_probe(probe_token); }
+            return false;
+        };
+        let Some(final_payload) = payload_opt.take() else {
+            if let Some(ref b) = breaker { b.release_probe(probe_token); }
+            return false;
+        };
+
         if self.sessions.len() >= MAX_UOT_NAT_SESSIONS {
             self.evict_expired();
             if self.sessions.len() >= MAX_UOT_NAT_SESSIONS {
@@ -438,21 +454,6 @@ impl UotManager {
                     self.sessions.remove(&oldest_key);
                 }
             }
-        }
-
-        let Some(final_target) = target_opt.take() else {
-            if let Some(ref b) = breaker { b.release_probe(probe_token); }
-            return false;
-        };
-        let Some(final_payload) = payload_opt.take() else {
-            if let Some(ref b) = breaker { b.release_probe(probe_token); }
-            return false;
-        };
-        if pkt_bytes > UOT_MAX_SESSION_QUEUE_BYTES
-            || self.global_queued_bytes.load(Ordering::Relaxed).saturating_add(pkt_bytes) > UOT_MAX_GLOBAL_QUEUE_BYTES
-        {
-            if let Some(ref b) = breaker { b.release_probe(probe_token); }
-            return false;
         }
         let session_bytes = Arc::new(AtomicUsize::new(pkt_bytes));
         let global_bytes = Arc::clone(&self.global_queued_bytes);

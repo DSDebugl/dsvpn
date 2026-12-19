@@ -628,7 +628,7 @@ private struct RuleSubscriptionEditorSheet: View {
                         }
                     }
                     .padding(3)
-                    .background(Capsule().fill(Color(.systemGray6)))
+                    .background(Capsule().fill(colorScheme == .dark ? Color.white.opacity(0.08) : Color(.systemGray6)))
                     .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                 } header: {
                     Text(t("分流策略"))

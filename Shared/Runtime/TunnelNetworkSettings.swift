@@ -523,7 +523,7 @@ enum TunnelNetworkSettings {
                             }
                         }
                         v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
-                        let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
+                        let directDNSExclusions: [NEIPv4Route] = preferences.effectiveDirectDNSServers(excludingProxyV4: dnsHosts).compactMap { ip -> NEIPv4Route? in
                             guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
                             return cidr.neIPv4Route
                         }
@@ -564,7 +564,7 @@ enum TunnelNetworkSettings {
                     v6Includes = [NEIPv6Route.default()]
                     var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
                     if preferences.privacyMode != .strict {
-                        let directDNSExclusions: [NEIPv4Route] = ["223.5.5.5", "119.29.29.29", "223.6.6.6", "119.28.28.28"].compactMap { ip -> NEIPv4Route? in
+                        let directDNSExclusions: [NEIPv4Route] = preferences.effectiveDirectDNSServers(excludingProxyV4: dnsHosts).compactMap { ip -> NEIPv4Route? in
                             guard let cidr = IPv4CIDR(cidrString: ip), !dnsV4.contains(where: { cidr.overlaps($0) }) else { return nil }
                             return cidr.neIPv4Route
                         }
@@ -699,7 +699,7 @@ enum TunnelNetworkSettings {
                 }
                 // Bootstrap DNS resolution timed out: fall back to Quad9 encrypted DoH
                 // (never plaintext DNS in privacy mode, and never empty servers list).
-                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers)
+                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers, addressFamily: preferences.addressFamily)
             }
             if let customDoT = preferences.preferredProxyDoTServerName() {
                 if !customBootstrap.isEmpty {
@@ -709,10 +709,10 @@ enum TunnelNetworkSettings {
                     dot.matchDomainsNoSearch = true
                     return dot
                 }
-                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers)
+                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers, addressFamily: preferences.addressFamily)
             }
             if preferences.privacyMode == .strict || customBootstrap.isEmpty {
-                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers)
+                return Self.makeDefaultPrivacyFallbackDNS(fallbackServers: fallbackServers, addressFamily: preferences.addressFamily)
             }
         }
         let dns = NEDNSSettings(servers: fallbackServers)
@@ -721,9 +721,12 @@ enum TunnelNetworkSettings {
         return dns
     }
 
-    private static func makeDefaultPrivacyFallbackDNS(fallbackServers: [String]) -> NEDNSSettings {
+    private static func makeDefaultPrivacyFallbackDNS(fallbackServers: [String], addressFamily: IPAddressFamily) -> NEDNSSettings {
         if let defaultDoH = URL(string: UserSettings.defaultProxyDoHURL) {
-            let doh = NEDNSOverHTTPSSettings(servers: fallbackServers)
+            // Always pair Quad9's DoH serverURL with Quad9's own bootstrap IPs so TLS SNI/cert verification
+            // never mismatches when the user configured a plaintext custom IP (e.g. 8.8.8.8) in Global + Strict mode.
+            let quad9Servers = addressFamily == .ipv6 ? ["9.9.9.9", "2620:fe::fe"] : UserSettings.defaultProxyDoHBootstrapIPs
+            let doh = NEDNSOverHTTPSSettings(servers: quad9Servers)
             doh.serverURL = defaultDoH
             doh.matchDomains = [""]
             doh.matchDomainsNoSearch = true

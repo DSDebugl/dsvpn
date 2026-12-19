@@ -1289,3 +1289,16 @@
 "原节点 %1$@ 不可用，已切换至 %2$@" = "Node %1$@ is unavailable; switched to %2$@";
 "原节点 %1$@ 异常，已切换至 %2$@" = "Node %1$@ encountered an error; switched to %2$@";
 "滚动到底部" = "Scroll to bottom";
+"分流直连 DNS" = "Split Direct DNS";
+"已生效" = "Active";
+"已自动禁用" = "Auto-disabled";
+"直连解析" = "Direct Resolver";
+"应用" = "Apply";
+"53 端口受限自动逃生" = "Port 53 Auto-Escape";
+"连续超时自动切至 DoH 443" = "Fallback to DoH 443 after repeated timeouts";
+"自定义直连 DNS 时默认仅走指定地址" = "Uses only your specified custom direct DNS";
+"仅分流模式生效；全局或严格隐私模式下自动禁用，支持 1–4 个 IPv4 并自动防环路。" = "Active in Split mode only; automatically disabled in Global or Strict Privacy mode. Supports 1–4 IPv4 addresses with loop protection.";
+"请输入 1–4 个有效 IPv4 地址（不可与代理 DNS 或回环/保留段冲突）。" = "Enter 1–4 valid IPv4 addresses (cannot conflict with proxy DNS or loopback/reserved ranges).";
+"已应用自定义直连 DNS" = "Custom direct DNS applied";
+"已应用有效地址，已自动过滤无效或冲突项。" = "Valid addresses applied; invalid or conflicting entries were filtered.";
+"断网自动重连同步失败，请稍后重试。" = "Failed to sync On-Demand reconnect setting. Please try again.";

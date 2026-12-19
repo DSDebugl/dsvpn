@@ -208,7 +208,9 @@ struct SplitRuleLogView: View {
                     actionTask = Task {
                         let res = await model.addRuleFromSplitLog(pattern: pattern, matchType: matchType, action: action, originalAction: entry.action, originalDetail: entry.ruleDetail)
                         guard !Task.isCancelled else { return }
-                        selectedEntry = nil
+                        if selectedEntry?.id == entry.id {
+                            selectedEntry = nil
+                        }
                         showToast(t(res.message))
                     }
                 }

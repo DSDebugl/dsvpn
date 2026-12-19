@@ -256,6 +256,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
                             }
                         }
                     }
+                    if let rst = Self.buildTCPRstResponse(request: packet) {
+                        return .localReply(rst, AF_INET6)
+                    }
                     return .drop
                 }
                 if nextHdr == 17 && v6DstPort == 853 {

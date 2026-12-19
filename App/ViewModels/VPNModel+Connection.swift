@@ -648,7 +648,7 @@ extension VPNModel {
         throw WARPError.message("尝试的节点均未通过 WARP 连通验证。")
     }
 
-    private func savePreferencesBounded(_ manager: NETunnelProviderManager, timeoutMs: UInt64 = 3_000, label: String) async -> Bool {
+    func savePreferencesBounded(_ manager: NETunnelProviderManager, timeoutMs: UInt64 = 3_000, label: String) async -> Bool {
         let waitBudget = min(timeoutMs, 1_500)
         if let existing = inFlightPreferencesSaveTask {
             await awaitTaskWithTimeout(existing, timeoutMs: waitBudget, label: "\(label).inflight")

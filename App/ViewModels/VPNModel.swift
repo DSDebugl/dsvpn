@@ -542,6 +542,8 @@ final class VPNModel {
             normalizedOld.customDNSEntries = value.customDNSEntries
             normalizedOld.selectedDNSID = value.selectedDNSID
             normalizedOld.doNotSetDNS = value.doNotSetDNS
+            normalizedOld.customDirectDNS = value.customDirectDNS
+            normalizedOld.directDNSPort53Escape = value.directDNSPort53Escape
             return normalizedOld == value
         }()
         let isUIPreferenceOnlyChange: Bool = {
@@ -587,22 +589,19 @@ final class VPNModel {
                         self?.endBackgroundExecution()
                     }
                 }
-                await prevTask?.value
                 guard let self, !Task.isCancelled, self.onDemandSaveToken == saveToken else { return }
                 manager.isOnDemandEnabled = targetEnabled
                 manager.onDemandRules = targetEnabled ? [NEOnDemandRuleConnect()] : nil
-                do {
-                    try Task.checkCancellation()
-                    try await manager.saveToPreferences()
-                } catch {
-                    guard !Task.isCancelled, self.onDemandSaveToken == saveToken else { return }
+                let saved = await self.savePreferencesBounded(manager, timeoutMs: 4_000, label: "applySettings.onDemand")
+                guard !Task.isCancelled, self.onDemandSaveToken == saveToken else { return }
+                if !saved {
                     manager.isOnDemandEnabled = old.onDemandEnabled
                     manager.onDemandRules = old.onDemandEnabled ? [NEOnDemandRuleConnect()] : nil
                     var reverted = self.settings
                     reverted.onDemandEnabled = old.onDemandEnabled
                     self.settings = reverted
                     try? reverted.save(root: self.offlineSettingsRoot)
-                    let text: LocalizedText = "断网自动重连同步失败：\(error.localizedDescription)"
+                    let text: LocalizedText = "断网自动重连同步失败，请稍后重试。"
                     self.errorMessage = text.localized(in: self.settings.language)
                 }
             }
@@ -658,7 +657,7 @@ final class VPNModel {
                 } else {
                     message = "隐私保护设置已保存，将在当前隧道连接就绪后生效"
                 }
-            } else if isDNSOnlyChange || old.customDNS != value.customDNS || old.selectedDNSID != value.selectedDNSID || old.doNotSetDNS != value.doNotSetDNS || old.customDNSEntries != value.customDNSEntries {
+            } else if isDNSOnlyChange || old.customDNS != value.customDNS || old.selectedDNSID != value.selectedDNSID || old.doNotSetDNS != value.doNotSetDNS || old.customDNSEntries != value.customDNSEntries || old.customDirectDNS != value.customDirectDNS || old.directDNSPort53Escape != value.directDNSPort53Escape {
                 if systemConnected, !stoppingConnection, !userInitiatedDisconnect {
                     message = "解析服务器已保存并正在隧道内同步"
                     syncLiveTunnelPolicy(.reloadRules, successMessage: "解析服务器已在隧道内同步生效")
@@ -722,7 +721,7 @@ final class VPNModel {
             do {
                 let env = try TunnelControlChannel.shared.send(command)
                 let ack = await TunnelControlChannel.shared.waitForAck(seq: env.seq, timeout: 10.5)
-                guard !Task.isCancelled, self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect else { return }
+                guard !Task.isCancelled, self.policyReloadTaskToken == token, self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect else { return }
                 guard let ack, ack.success else {
                     let detail = ack?.error ?? "隧道策略同步超时或被拒绝"
                     Diagnostics.record("live policy sync failed: \(detail)", process: "app")
@@ -736,7 +735,7 @@ final class VPNModel {
             } catch is CancellationError {
                 return
             } catch {
-                guard !Task.isCancelled, self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect else { return }
+                guard !Task.isCancelled, self.policyReloadTaskToken == token, self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect else { return }
                 Diagnostics.record("live policy sync error: \(error.localizedDescription)", process: "app")
                 self.fail(error)
             }
@@ -863,6 +862,17 @@ final class VPNModel {
         routingSyncTaskToken = UUID()
         routingSyncTask?.cancel()
         routingSyncTask = nil
+        policyReloadTaskToken = UUID()
+        policyReloadTask?.cancel()
+        policyReloadTask = nil
+        onDemandSaveToken = UUID()
+        onDemandSaveTask?.cancel()
+        onDemandSaveTask = nil
+        stopTaskToken = UUID()
+        stopTask?.cancel()
+        stopTask = nil
+        splitPublishTask?.cancel()
+        splitPublishTask = nil
         endBackgroundExecution(force: true)
         if scanning {
             message = "系统后台执行时间已用完，进度已保存；回来后继续优选"

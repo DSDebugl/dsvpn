@@ -20,6 +20,10 @@ struct UserSettings: Codable, Equatable, Sendable {
         case system, light, dark
         var id: String { rawValue }
         var label: String { switch self { case .system: return "跟随系统"; case .light: return "浅色"; case .dark: return "深色" } }
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .system
+        }
     }
     enum PrivacyProtectionMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case off, standard, strict
@@ -168,6 +172,11 @@ struct UserSettings: Codable, Equatable, Sendable {
 
     var customDNS = ""
     var customDNSEntries: [CustomDNSEntry] = []
+    /// Optional user-specified split-mode direct DNS IPv4 list (comma/whitespace separated, 1-4 IPs).
+    /// Empty string uses the built-in low-latency direct DNS pool.
+    var customDirectDNS: String = ""
+    /// Automatic DoH-443 escape when port 53 (UDP+TCP) is blocked or repeatedly times out on the physical network.
+    var directDNSPort53Escape: Bool = true
     var selectedDNSID: String = "quad9"
     var privacyMode: PrivacyProtectionMode = .standard
     var accountMode: AccountMode = .auto
@@ -234,7 +243,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case protocolPreference, tunnelProtocol, autoFailover, onDemandEnabled, theme, language, addressFamily, mtu, customDNS, privacyMode, accountMode, doNotSetDNS, strength, cacheDays, cacheNeverExpires, probeTimeout
         case autoConnectAfterOptimization, routing
         case trafficStatsEnabled, trafficDisplayPeriod, trafficBillingDay, trafficSplitNetworkType
-        case customDNSEntries, selectedDNSID
+        case customDNSEntries, selectedDNSID, customDirectDNS, directDNSPort53Escape
         case notificationSettings
         case selectedGLaDOSNodeID
         case anytlsQUICPolicy
@@ -255,6 +264,8 @@ struct UserSettings: Codable, Equatable, Sendable {
         mtu = try c.decodeIfPresent(Int.self, forKey: .mtu) ?? mtu
         customDNS = try c.decodeIfPresent(String.self, forKey: .customDNS) ?? customDNS
         customDNSEntries = try c.decodeIfPresent([CustomDNSEntry].self, forKey: .customDNSEntries) ?? []
+        customDirectDNS = try c.decodeIfPresent(String.self, forKey: .customDirectDNS) ?? ""
+        directDNSPort53Escape = try c.decodeIfPresent(Bool.self, forKey: .directDNSPort53Escape) ?? true
         if let decodedDNSID = try c.decodeIfPresent(String.self, forKey: .selectedDNSID), !decodedDNSID.isEmpty {
             selectedDNSID = decodedDNSID
         } else {
@@ -333,6 +344,107 @@ struct UserSettings: Codable, Equatable, Sendable {
         return value
     }
 
+    static let defaultDirectDNSServers: [String] = [
+        "223.5.5.5",
+        "119.29.29.29",
+        "223.6.6.6",
+        "119.28.28.28"
+    ]
+
+    /// Parses and sanitizes 1-4 user-specified IPv4 direct DNS servers while rejecting
+    /// loopback, unspecified, link-local, FakeIP, tunnel-local, multicast/reserved,
+    /// and proxy-DNS-conflicting addresses to prevent routing loops.
+    static func parseCustomDirectDNS(_ raw: String, excludingProxyV4: [String] = []) -> (valid: [String], rejected: [String]) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ([], []) }
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，;；"))
+        let tokens = trimmed.components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let excludedCIDRs = excludingProxyV4.compactMap { IPv4CIDR(cidrString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let excludedRaw = Set(excludingProxyV4.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        let isExcludedProxyV4: (String) -> Bool = { ip in
+            if excludedRaw.contains(ip) { return true }
+            if let cidr = IPv4CIDR(cidrString: ip) {
+                return excludedCIDRs.contains(where: { $0.contains(cidr.network) })
+            }
+            return false
+        }
+        var valid: [String] = []
+        var rejected: [String] = []
+        var seen = Set<String>()
+        for token in tokens {
+            guard IPAddressFamily.ipv4.contains(token) else {
+                rejected.append(token)
+                continue
+            }
+            let parts = token.split(separator: ".")
+            guard parts.count == 4 else {
+                rejected.append(token)
+                continue
+            }
+            let octets = parts.compactMap { UInt8($0) }
+            guard octets.count == 4 else {
+                rejected.append(token)
+                continue
+            }
+            let canonical = "\(octets[0]).\(octets[1]).\(octets[2]).\(octets[3])"
+            let isForbidden =
+                octets[0] == 0 ||
+                octets[0] == 127 ||
+                (octets[0] == 169 && octets[1] == 254) ||
+                (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) ||
+                octets[0] >= 224 ||
+                canonical == "172.16.0.2" ||
+                isExcludedProxyV4(canonical)
+            if isForbidden {
+                rejected.append(token)
+                continue
+            }
+            if seen.insert(canonical).inserted {
+                if valid.count < 4 {
+                    valid.append(canonical)
+                } else {
+                    rejected.append(token)
+                }
+            }
+        }
+        return (valid, rejected)
+    }
+
+    /// Single source of truth for split-mode direct DNS servers shared by both
+    /// TunnelNetworkSettings (excludedRoutes) and RustV4Tunnel (engine config/policy).
+    func effectiveDirectDNSServers(excludingProxyV4: [String] = []) -> [String] {
+        guard privacyMode != .strict else { return [] }
+        let excludedCIDRs = excludingProxyV4.compactMap { IPv4CIDR(cidrString: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let excludedRaw = Set(excludingProxyV4.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        let isExcludedProxyV4: (String) -> Bool = { ip in
+            if excludedRaw.contains(ip) { return true }
+            if let cidr = IPv4CIDR(cidrString: ip) {
+                return excludedCIDRs.contains(where: { $0.contains(cidr.network) })
+            }
+            return false
+        }
+        let trimmed = customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let parsed = Self.parseCustomDirectDNS(trimmed, excludingProxyV4: excludingProxyV4).valid
+            if !parsed.isEmpty {
+                return parsed
+            }
+        }
+        return Self.defaultDirectDNSServers.filter { !isExcludedProxyV4($0) }
+    }
+
+    /// Direct DoH-443 escape is enabled only in non-strict split mode when no active custom direct DNS
+    /// is in use (if custom direct DNS is empty or fully conflicts with proxy DNS and falls back to the default pool,
+    /// port-53 escape remains eligible; active custom intranet/LAN DNS is never silently escaped to public DoH).
+    func effectiveDirectDNSPort53Escape(excludingProxyV4: [String] = []) -> Bool {
+        guard privacyMode != .strict, directDNSPort53Escape else { return false }
+        let trimmed = customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return Self.parseCustomDirectDNS(trimmed, excludingProxyV4: excludingProxyV4).valid.isEmpty
+    }
+
     func validated() throws -> Self {
         guard mtu == 0 || (1280...1500).contains(mtu) else { throw WARPError.message("MTU 请填写 0（自动），或 1280–1500 的整数。") }
         guard Self.validCacheDays.contains(cacheDays) else { throw WARPError.message("缓存有效期请输入 1 至 36500 天的整数。") }
@@ -342,6 +454,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         var value = self
         value.trafficBillingDay = max(1, min(28, trafficBillingDay))
         value.language = language.resolved
+        value.customDirectDNS = customDirectDNS.trimmingCharacters(in: .whitespacesAndNewlines)
         return value
     }
 

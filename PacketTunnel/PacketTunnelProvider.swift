@@ -269,9 +269,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             var ptr: UnsafeMutablePointer<ifaddrs>? = first
             while let cur = ptr {
                 defer { ptr = cur.pointee.ifa_next }
-                let flags = Int32(cur.pointee.ifa_flags)
-                let upRunning = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
-                let isLoopback = (flags & IFF_LOOPBACK) != 0
+                let flags = cur.pointee.ifa_flags
+                let upRunning = (flags & UInt32(IFF_UP)) != 0 && (flags & UInt32(IFF_RUNNING)) != 0
+                let isLoopback = (flags & UInt32(IFF_LOOPBACK)) != 0
                 guard upRunning, !isLoopback, let cName = cur.pointee.ifa_name else { continue }
                 let name = String(cString: cName)
                 if name.hasPrefix("utun") || name.hasPrefix("ipsec") || name.hasPrefix("awdl") || name.hasPrefix("llw") {
@@ -415,6 +415,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 preferences.privacyMode = latest.privacyMode
                 preferences.customDNS = latest.customDNS
                 preferences.customDNSEntries = latest.customDNSEntries
+                preferences.customDirectDNS = latest.customDirectDNS
+                preferences.directDNSPort53Escape = latest.directDNSPort53Escape
                 preferences.selectedDNSID = latest.selectedDNSID
                 preferences.doNotSetDNS = latest.doNotSetDNS
                 preferences.anytlsQUICPolicy = latest.anytlsQUICPolicy
@@ -528,6 +530,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         preferences.privacyMode = latest.privacyMode
         preferences.customDNS = latest.customDNS
         preferences.customDNSEntries = latest.customDNSEntries
+        preferences.customDirectDNS = latest.customDirectDNS
+        preferences.directDNSPort53Escape = latest.directDNSPort53Escape
         preferences.selectedDNSID = latest.selectedDNSID
         preferences.doNotSetDNS = latest.doNotSetDNS
         preferences.anytlsQUICPolicy = latest.anytlsQUICPolicy
@@ -2397,6 +2401,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 desired.privacyMode = latest.privacyMode
                 desired.customDNS = latest.customDNS
                 desired.customDNSEntries = latest.customDNSEntries
+                desired.customDirectDNS = latest.customDirectDNS
+                desired.directDNSPort53Escape = latest.directDNSPort53Escape
                 desired.selectedDNSID = latest.selectedDNSID
                 desired.doNotSetDNS = latest.doNotSetDNS
                 desired.autoFailover = latest.autoFailover
@@ -2413,6 +2419,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                    desired.privacyMode == preferences.privacyMode,
                    desired.customDNS == preferences.customDNS,
                    desired.customDNSEntries == preferences.customDNSEntries,
+                   desired.customDirectDNS == preferences.customDirectDNS,
+                   desired.directDNSPort53Escape == preferences.directDNSPort53Escape,
                    desired.selectedDNSID == preferences.selectedDNSID,
                    desired.doNotSetDNS == preferences.doNotSetDNS {
                     if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
@@ -2621,6 +2629,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             desired.privacyMode = latest.privacyMode
             desired.customDNS = latest.customDNS
             desired.customDNSEntries = latest.customDNSEntries
+            desired.customDirectDNS = latest.customDirectDNS
+            desired.directDNSPort53Escape = latest.directDNSPort53Escape
             desired.selectedDNSID = latest.selectedDNSID
             desired.doNotSetDNS = latest.doNotSetDNS
             desired.autoFailover = latest.autoFailover
@@ -2637,6 +2647,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                desired.privacyMode == preferences.privacyMode,
                desired.customDNS == preferences.customDNS,
                desired.customDNSEntries == preferences.customDNSEntries,
+               desired.customDirectDNS == preferences.customDirectDNS,
+               desired.directDNSPort53Escape == preferences.directDNSPort53Escape,
                desired.selectedDNSID == preferences.selectedDNSID,
                desired.doNotSetDNS == preferences.doNotSetDNS {
                 if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
@@ -3214,6 +3226,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 || previous.settings.privacyMode != next.settings.privacyMode
                 || previous.settings.customDNS != next.settings.customDNS
                 || previous.settings.customDNSEntries != next.settings.customDNSEntries
+                || previous.settings.customDirectDNS != next.settings.customDirectDNS
+                || previous.settings.directDNSPort53Escape != next.settings.directDNSPort53Escape
                 || previous.settings.selectedDNSID != next.settings.selectedDNSID
                 || previous.settings.doNotSetDNS != next.settings.doNotSetDNS
             if changeEndpoint || changePolicy {
