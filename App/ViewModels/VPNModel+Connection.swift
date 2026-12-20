@@ -935,6 +935,7 @@ extension VPNModel {
             }
             do {
                 var liveHealth: RestoredTunnelHealth? = nil
+                var healthSource = "ipc"
                 // Only nudge PacketTunnel to rebuild sockets when recovering from a prior verification failure;
                 // avoid tearing down healthy active sockets on normal foreground resume.
                 if let session = manager?.connection as? NETunnelProviderSession {
@@ -961,14 +962,23 @@ extension VPNModel {
                     } catch {
                         ipcFailureNote = "ipcErr(\(error.localizedDescription))"
                     }
-                    if liveHealth == nil, runtimeState == nil,
-                       let disk = try? ActiveTunnelStore().load(),
-                       (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
-                        guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
-                        acceptRuntime(disk)
+                    if liveHealth == nil {
+                        if runtimeState == nil,
+                           let disk = try? ActiveTunnelStore().load(),
+                           (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
+                            guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
+                            acceptRuntime(disk)
+                        }
+                        // Fallback to App Group telemetry when self-signed IPC returns nil.
+                        if let runtime = runtimeState,
+                           let tel = TunnelTelemetryStore.shared.load(),
+                           let agHealth = tel.restoredHealth(for: runtime.sessionID) {
+                            liveHealth = agHealth
+                            healthSource = "appGroup"
+                        }
                     }
                     if liveHealth == nil, let note = ipcFailureNote {
-                        Diagnostics.record("restored fast-path skipped reason=\(note)", process: "app")
+                        Diagnostics.record("restored fast-path skipped reason=\(note)+noAppGroupHealth", process: "app")
                     }
                 }
                 // Optimistic fast-path: when PacketTunnel confirms recent upstream proxy RX with no stall/suspend,
@@ -984,7 +994,7 @@ extension VPNModel {
                     }
                     errorMessage = nil
                     message = "隧道已建立"
-                    Diagnostics.record("restored fast-path connected rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets)", process: "app")
+                    Diagnostics.record("restored fast-path connected source=\(healthSource) rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets)", process: "app")
                     scheduleRoutingSync()
                     updateWatchdog()
                     updateTrafficPolling()

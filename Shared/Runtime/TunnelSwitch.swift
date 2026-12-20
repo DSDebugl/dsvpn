@@ -877,6 +877,62 @@ struct TunnelRuntimeTelemetry: Codable, Equatable, Sendable {
     let rssMiB: Double
     let endpointLabel: String
     let anytlsOutbounds: [AnyTLSOutboundMetrics]
+    let sessionID: UUID?
+    let proxyRxPackets: UInt64?
+    let lastRxAgeMs: UInt64?
+    let txStalled: Bool?
+    let isNetworkSuspended: Bool?
+    let isEngineSleeping: Bool?
+
+    init(
+        updatedAt: Date,
+        rssMiB: Double,
+        endpointLabel: String,
+        anytlsOutbounds: [AnyTLSOutboundMetrics],
+        sessionID: UUID? = nil,
+        proxyRxPackets: UInt64? = nil,
+        lastRxAgeMs: UInt64? = nil,
+        txStalled: Bool? = nil,
+        isNetworkSuspended: Bool? = nil,
+        isEngineSleeping: Bool? = nil
+    ) {
+        self.updatedAt = updatedAt
+        self.rssMiB = rssMiB
+        self.endpointLabel = endpointLabel
+        self.anytlsOutbounds = anytlsOutbounds
+        self.sessionID = sessionID
+        self.proxyRxPackets = proxyRxPackets
+        self.lastRxAgeMs = lastRxAgeMs
+        self.txStalled = txStalled
+        self.isNetworkSuspended = isNetworkSuspended
+        self.isEngineSleeping = isEngineSleeping
+    }
+
+    /// Converts a fresh App Group telemetry snapshot into `RestoredTunnelHealth` for cold-start fast-path
+    /// when `NETunnelProviderSession.sendProviderMessage` returns nil (e.g. p12 self-signed builds).
+    func restoredHealth(for expectedSessionID: UUID?, now: Date = Date()) -> RestoredTunnelHealth? {
+        guard let sid = sessionID else { return nil }
+        if let expectedSessionID, sid != expectedSessionID { return nil }
+        guard let proxyRxPackets,
+              let lastRxAgeMs,
+              let txStalled,
+              let isNetworkSuspended,
+              let isEngineSleeping else {
+            return nil
+        }
+        let elapsed = now.timeIntervalSince(updatedAt)
+        guard elapsed.isFinite, elapsed >= -5.0, elapsed <= 60.0 else { return nil }
+        let elapsedMs = UInt64(max(0.0, elapsed) * 1000.0)
+        let (sum, overflow) = lastRxAgeMs.addingReportingOverflow(elapsedMs)
+        let effectiveRxAgeMs = overflow ? UInt64.max : sum
+        return RestoredTunnelHealth(
+            proxyRxPackets: proxyRxPackets,
+            lastRxAgeMs: effectiveRxAgeMs,
+            txStalled: txStalled,
+            isNetworkSuspended: isNetworkSuspended,
+            isEngineSleeping: isEngineSleeping
+        )
+    }
 
     var memoryTier: MemoryTier {
         if rssMiB >= 32.0 { return .critical }

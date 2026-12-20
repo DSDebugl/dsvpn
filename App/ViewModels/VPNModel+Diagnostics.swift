@@ -283,6 +283,17 @@ extension VPNModel {
                     text += "Live tunnel: session=\(state.sessionID) revision=\(state.revision) tunOpens=\(state.tunOpenCount) endpoint=\(state.endpoint.id) started=\(Diagnostics.formatLocalTimestamp(state.startedAt))\n"
                     text += "Live snapshot: " + Diagnostics.localizeTimestamps(in: Self.redactSensitiveJSON(data)) + "\n"
                 }
+            } else if let tel = TunnelTelemetryStore.shared.load(), tel.isFresh {
+                let rxAgeStr = tel.lastRxAgeMs.map { "\($0)ms" } ?? "-"
+                let proxyRxStr = tel.proxyRxPackets.map(String.init) ?? "-"
+                text += "AppGroup telemetry: endpoint=\(tel.endpointLabel) rss=\(String(format: "%.1f", tel.rssMiB))MiB rxAge=\(rxAgeStr) proxyRx=\(proxyRxStr)\n"
+                if !tel.anytlsOutbounds.isEmpty {
+                    let anytlsLine = tel.anytlsOutbounds.prefix(3).map { ob in
+                        let hs = ob.lastHandshakeMs.map { "\($0)ms" } ?? "-"
+                        return "\(ob.label)(tls=\(ob.activeTLSSessions),mux=\(ob.activeMuxStreams),hs=\(hs)[\(ob.handshakesTotal ?? 0)/\(ob.handshakeFailures ?? 0)],brk=\(ob.breakerState),uot=\(ob.uotDowngradeState))"
+                    }.joined(separator: "; ")
+                    text += "AnyTLS telemetry: \(anytlsLine)\n"
+                }
             }
         }
         return text

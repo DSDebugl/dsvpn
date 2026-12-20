@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.57")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.58")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -796,5 +796,54 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(remoteReady.canRefreshRemote)
         XCTAssertTrue(remoteReady.canTriggerHomeRefresh)
         XCTAssertTrue(remoteReady.canMeasure)
+    }
+
+    func testTunnelRuntimeTelemetryRestoredHealthFallback() throws {
+        let sid = UUID()
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let fresh = TunnelRuntimeTelemetry(
+            updatedAt: base,
+            rssMiB: 7.2,
+            endpointLabel: "wg:8.39.125.131:854",
+            anytlsOutbounds: [],
+            sessionID: sid,
+            proxyRxPackets: 120,
+            lastRxAgeMs: 1_200,
+            txStalled: false,
+            isNetworkSuspended: false,
+            isEngineSleeping: false
+        )
+        let h = fresh.restoredHealth(for: sid, now: base.addingTimeInterval(10.0))
+        XCTAssertNotNil(h)
+        XCTAssertEqual(h?.proxyRxPackets, 120)
+        XCTAssertEqual(h?.lastRxAgeMs, 11_200)
+        XCTAssertTrue(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: h!, restoredVerifyFailCount: 0))
+
+        // Session mismatch must fail closed.
+        XCTAssertNil(fresh.restoredHealth(for: UUID(), now: base.addingTimeInterval(5.0)))
+
+        // Stale telemetry (>60s old) must fail closed.
+        XCTAssertNil(fresh.restoredHealth(for: sid, now: base.addingTimeInterval(65.0)))
+
+        // Overflow-safe addition when lastRxAgeMs is UInt64.max.
+        let hugeAge = TunnelRuntimeTelemetry(
+            updatedAt: base,
+            rssMiB: 7.0,
+            endpointLabel: "wg:1.2.3.4:443",
+            anytlsOutbounds: [],
+            sessionID: sid,
+            proxyRxPackets: 10,
+            lastRxAgeMs: UInt64.max,
+            txStalled: false,
+            isNetworkSuspended: false,
+            isEngineSleeping: false
+        )
+        XCTAssertEqual(hugeAge.restoredHealth(for: sid, now: base.addingTimeInterval(3.0))?.lastRxAgeMs, UInt64.max)
+
+        // Legacy payload without optional health fields decodes cleanly and returns nil restoredHealth.
+        let legacy = TunnelRuntimeTelemetry(updatedAt: base, rssMiB: 6.5, endpointLabel: "wg:1.2.3.4:443", anytlsOutbounds: [])
+        let data = try JSONEncoder().encode(legacy)
+        let decoded = try JSONDecoder().decode(TunnelRuntimeTelemetry.self, from: data)
+        XCTAssertNil(decoded.restoredHealth(for: sid, now: base))
     }
 }

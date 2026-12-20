@@ -109,6 +109,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var lastHealthAnomalyLogUptime: TimeInterval = 0
     private var lastHealthSnapshotSaveUptime: TimeInterval = 0
     private var lastTelemetrySaveUptime: TimeInterval = 0
+    private var lastTelemetrySavedHadProxyRx = false
     private var lastRSSAlertUptime: TimeInterval = 0
     private static let watchdogFailedTTL: TimeInterval = 600
     private var lastFlushedLogVersion: UInt64 = 0
@@ -1569,11 +1570,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             nativeL3.trimMemory()
             Diagnostics.record("tunnel memory high rss=\(rssMB)MiB trimmed", process: "tunnel")
         }
-        let telemetryInterval: TimeInterval = uiViewerActive ? 5.0 : 60.0
-        if (now - lastTelemetrySaveUptime) >= telemetryInterval {
+        let telemetryInterval: TimeInterval = uiViewerActive ? 5.0 : 15.0
+        let health = nativeL3.healthSnapshot()
+        let firstProxyRxArrived = !lastTelemetrySavedHadProxyRx && health.proxyRxPackets > 0
+        if firstProxyRxArrived || (now - lastTelemetrySaveUptime) >= telemetryInterval {
             lastTelemetrySaveUptime = now
+            if health.proxyRxPackets > 0 {
+                lastTelemetrySavedHadProxyRx = true
+            }
             let exactRssMiB = Double(rssBytes) / 1_048_576.0
-            let ep = activeGLaDOSNode.map { "glados:\($0.tag)" } ?? runtimeState?.effectiveEndpointID ?? "-"
+            let ep = activeGLaDOSNode.map { "glados:\($0.tag)" } ?? runtimeState?.effectiveEndpointID ?? "-" 
             let outbounds: [AnyTLSOutboundMetrics] = {
                 guard let raw = nativeL3.anytlsMetricsJSON(),
                       let data = raw.data(using: .utf8),
@@ -1587,7 +1593,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     updatedAt: Date(),
                     rssMiB: exactRssMiB,
                     endpointLabel: ep,
-                    anytlsOutbounds: outbounds
+                    anytlsOutbounds: outbounds,
+                    sessionID: runtimeState?.sessionID,
+                    proxyRxPackets: health.proxyRxPackets,
+                    lastRxAgeMs: errStats.lastRxAgeMs,
+                    txStalled: errStats.txStalled,
+                    isNetworkSuspended: isNetworkSuspended,
+                    isEngineSleeping: isEngineSleeping
                 )
             )
         }
@@ -3043,6 +3055,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lastHealthAnomalyLogUptime = 0
         lastHealthSnapshotSaveUptime = 0
         lastTelemetrySaveUptime = 0
+        lastTelemetrySavedHadProxyRx = false
         lastRSSAlertUptime = 0
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
