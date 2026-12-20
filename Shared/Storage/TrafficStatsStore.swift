@@ -432,7 +432,9 @@ final class TrafficStatsStore: @unchecked Sendable {
             () -> (TrafficStats?, String?, Bool, Bool) in
             let currentToken = readResetTokenLocked()
             if currentToken != expectedResetToken {
-                let fresh = loadLockedOrNilOnTransientError(now: now) ?? .empty(now: now)
+                guard let fresh = loadLockedOrNilOnTransientError(now: now) else {
+                    return (nil, expectedResetToken, false, false)
+                }
                 return (fresh, currentToken, true, true)
             }
             guard var stats = loadLockedOrNilOnTransientError(now: now) else {

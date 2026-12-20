@@ -175,7 +175,7 @@ fn decrypt_quic_initial_plaintext(udp_payload: &[u8]) -> Option<Vec<u8>> {
 fn extract_crypto_frames_into(plaintext: &[u8], crypto_buf: &mut [u8], crypto_max: &mut usize) -> bool {
     let mut wrote_any = false;
     let mut fp = 0usize;
-    while fp < plaintext.len() {
+    'frames: while fp < plaintext.len() {
         let ftype = plaintext[fp];
         fp += 1;
         match ftype {
@@ -213,12 +213,12 @@ fn extract_crypto_frames_into(plaintext: &[u8], crypto_buf: &mut [u8], crypto_ma
                 }
                 for _ in 0..range_count {
                     if fp >= plaintext.len() {
-                        break;
+                        break 'frames;
                     }
                     if read_varint(plaintext, &mut fp).is_none()
                         || read_varint(plaintext, &mut fp).is_none()
                     {
-                        break;
+                        break 'frames;
                     }
                 }
                 if ftype == 0x03 {

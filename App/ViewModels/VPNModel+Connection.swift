@@ -697,7 +697,22 @@ extension VPNModel {
                         try await waitForTunnel()
                     }
                 }
-                let trace = try await verifyCurrentTunnel(minimumTimeout: startingConnection ? 8 : 6, allowFallback: true)
+                let trace: LiveNodeProbe.Trace
+                do {
+                    trace = try await verifyCurrentTunnel(minimumTimeout: (startingConnection || (silent && index == 0)) ? 8 : 6, allowFallback: true)
+                } catch {
+                    try Task.checkCancellation()
+                    if silent && index == 0 && !startingConnection && runtimeState?.endpoint == endpoint
+                        && isPhysicalNetworkSatisfied && !Self.isOfflineNetworkError(error) {
+                        Diagnostics.record("WARP silent restore probe retry endpoint=\(endpoint.id): \(error.localizedDescription)", process: "app")
+                        try await Task.sleep(for: .seconds(1))
+                        try Task.checkCancellation()
+                        guard !stoppingConnection, runtimeState?.endpoint == endpoint else { throw CancellationError() }
+                        trace = try await verifyCurrentTunnel(minimumTimeout: 8, allowFallback: true)
+                    } else {
+                        throw error
+                    }
+                }
                 clearAppFailedEndpoint(endpoint.id)
                 markConnected(trace)
                 syncConnectionLatency()
@@ -1004,6 +1019,15 @@ extension VPNModel {
                     if connectionLocation == nil {
                         connectionLocation = cachedVerifiedLocation(for: runtime)
                     }
+                    if connectionLatency == nil {
+                        if runtime.settings.protocolPreference == .glados {
+                            if let activeNode = activeGLaDOSNode, let ms = gladosLatenciesMs[activeNode.id], ms > 0 {
+                                connectionLatency = ms
+                            }
+                        } else if let ms = latency(for: runtime.endpoint), ms > 0 {
+                            connectionLatency = ms
+                        }
+                    }
                     errorMessage = nil
                     message = "隧道已建立"
                     Diagnostics.record("restored fast-path connected source=\(healthSource) rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets)", process: "app")
@@ -1087,7 +1111,7 @@ extension VPNModel {
             return
         }
         if runtime.settings.protocolPreference == .glados {
-            let verified = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+            let verified = try await verifyCurrentTunnel(minimumTimeout: expectedSilentToken != nil ? 8 : 6, allowFallback: false)
             try Task.checkCancellation()
             guard isSilentRestoredProbeStillValid(token: expectedSilentToken, expectedRuntime: runtime) else { return }
             restoredVerifyFailCount = 0

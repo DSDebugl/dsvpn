@@ -388,7 +388,7 @@ struct ContentView: View {
 
     private var heroCoreCard: some View {
         let displayLatency: Int? = {
-            if model.connected { return model.connectionLatency }
+            if model.connected, let ms = model.connectionLatency, ms > 0 { return ms }
             if model.settings.protocolPreference == .glados {
                 if let best = model.gladosRefreshProgress.bestLatencyMs, best > 0 { return best }
                 if case .groupAutoFastest(let gid) = model.gladosSelectionMode,

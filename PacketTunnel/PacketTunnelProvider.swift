@@ -1679,6 +1679,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 return decoded
             }()
+            let liveTraffic = currentTrafficStats(persist: false)
             TunnelTelemetryStore.shared.save(
                 TunnelRuntimeTelemetry(
                     updatedAt: Date(),
@@ -1690,7 +1691,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     lastRxAgeMs: errStats.lastRxAgeMs,
                     txStalled: errStats.txStalled,
                     isNetworkSuspended: isNetworkSuspended,
-                    isEngineSleeping: isEngineSleeping
+                    isEngineSleeping: isEngineSleeping,
+                    todayTrafficBytes: liveTraffic.todayBytes,
+                    todayRxBytes: liveTraffic.todayRxBytes,
+                    todayTxBytes: liveTraffic.todayTxBytes,
+                    totalTrafficBytes: liveTraffic.totalBytes
                 )
             )
         }

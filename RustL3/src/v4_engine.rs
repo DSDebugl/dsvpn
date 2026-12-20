@@ -3628,7 +3628,7 @@ async fn run_engine_loop(
                                 .and_then(|s| s.peer_addr().ok())
                                 .map(|a| if a.is_ipv6() { "v6" } else { "v4" })
                                 .unwrap_or("?");
-                            if !early_rx || (reason != "reconnect" && reason != "timer/expiry") {
+                            if !early_rx || (reason != "reconnect" && reason != "timer/expiry" && reason != "switch") {
                                 push_error_log(
                                     &error_logs,
                                     &error_throttle,

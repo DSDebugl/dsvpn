@@ -908,6 +908,10 @@ struct TunnelRuntimeTelemetry: Codable, Equatable, Sendable {
     let txStalled: Bool?
     let isNetworkSuspended: Bool?
     let isEngineSleeping: Bool?
+    let todayTrafficBytes: UInt64?
+    let todayRxBytes: UInt64?
+    let todayTxBytes: UInt64?
+    let totalTrafficBytes: UInt64?
 
     init(
         updatedAt: Date,
@@ -919,7 +923,11 @@ struct TunnelRuntimeTelemetry: Codable, Equatable, Sendable {
         lastRxAgeMs: UInt64? = nil,
         txStalled: Bool? = nil,
         isNetworkSuspended: Bool? = nil,
-        isEngineSleeping: Bool? = nil
+        isEngineSleeping: Bool? = nil,
+        todayTrafficBytes: UInt64? = nil,
+        todayRxBytes: UInt64? = nil,
+        todayTxBytes: UInt64? = nil,
+        totalTrafficBytes: UInt64? = nil
     ) {
         self.updatedAt = updatedAt
         self.rssMiB = rssMiB
@@ -931,6 +939,10 @@ struct TunnelRuntimeTelemetry: Codable, Equatable, Sendable {
         self.txStalled = txStalled
         self.isNetworkSuspended = isNetworkSuspended
         self.isEngineSleeping = isEngineSleeping
+        self.todayTrafficBytes = todayTrafficBytes
+        self.todayRxBytes = todayRxBytes
+        self.todayTxBytes = todayTxBytes
+        self.totalTrafficBytes = totalTrafficBytes
     }
 
     /// Converts a fresh App Group telemetry snapshot into `RestoredTunnelHealth` for cold-start fast-path

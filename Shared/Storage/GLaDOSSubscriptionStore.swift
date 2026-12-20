@@ -629,6 +629,9 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         // Snapshot bound nodes inside the unfair lock and perform DNS resolution outside the lock
         // so slow network lookups never stall UI readers or cause priority inversion.
         let snapshotPairs: [(slot: UInt16, node: AnyTLSNode)] = lock.withLock { state in
+            if !nonBlocking {
+                syncFromDiskIfChangedLocked(&state)
+            }
             let allSubNodes = state.subscriptions.flatMap(\.nodes).filter { !state.hiddenNodeIDs.contains($0.id) }
             let visibleManual = state.manualNodes.filter { !state.hiddenNodeIDs.contains($0.id) }
             let nodesByID = Dictionary(
@@ -1179,7 +1182,7 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
                         effectiveSecrets = merged
                         previousSecretData = existingRaw
                     }
-                } else {
+                } else if !secretPayload.subscriptionURLs.isEmpty || !secretPayload.nodePasswords.isEmpty {
                     previousSecretData = try? encoder.encode(secretPayload)
                 }
                 let secretData = try encoder.encode(effectiveSecrets)

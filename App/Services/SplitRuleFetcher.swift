@@ -142,11 +142,11 @@ enum SplitRuleFetcher {
         }
 
         // Strip inline comments (space or tab prefixed; preserves :// URLs)
-        if let commentIdx = [" #", "	#"].compactMap({ line.range(of: $0)?.lowerBound }).min() {
+        if let commentIdx = [" #", "\t#"].compactMap({ line.range(of: $0)?.lowerBound }).min() {
             line = String(line[..<commentIdx])
         }
         if line.hasPrefix("//") { return }
-        if let commentIdx = [" //", "	//"].compactMap({ line.range(of: $0)?.lowerBound }).min() {
+        if let commentIdx = [" //", "\t//"].compactMap({ line.range(of: $0)?.lowerBound }).min() {
             line = String(line[..<commentIdx])
         }
         line = line.trimmingCharacters(in: .whitespacesAndNewlines)

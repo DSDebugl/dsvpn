@@ -73,6 +73,13 @@ final class VPNModel {
     var todayRxBytes: UInt64 = 0
     var todayTxBytes: UInt64 = 0
 
+    init() {
+        self.todayTrafficBytes = trafficStats.todayBytes
+        self.totalTrafficBytes = trafficStats.totalBytes
+        self.todayRxBytes = trafficStats.todayRxBytes
+        self.todayTxBytes = trafficStats.todayTxBytes
+    }
+
     var configuredTrafficSummary: TrafficSummary {
         trafficStats.summary(for: settings.trafficDisplayPeriod, billingDay: settings.trafficBillingDay)
     }
@@ -922,7 +929,11 @@ final class VPNModel {
     }
 
     private func applyTrafficStats(_ stats: TrafficStats) {
-        guard trafficStats != stats else { return }
+        guard trafficStats != stats
+            || todayTrafficBytes != stats.todayBytes
+            || todayRxBytes != stats.todayRxBytes
+            || todayTxBytes != stats.todayTxBytes
+            || totalTrafficBytes != stats.totalBytes else { return }
         trafficStats = stats
         todayTrafficBytes = stats.todayBytes
         todayRxBytes = stats.todayRxBytes
@@ -1077,6 +1088,7 @@ final class VPNModel {
             }
             while !Task.isCancelled {
                 guard let self, self.foreground, self.connected else { break }
+                let pollGen = self.trafficStatsGeneration
                 if let data = try? await ProviderMessageClient.send(
                     Data("traffic".utf8),
                     timeout: 1.2,
@@ -1085,13 +1097,37 @@ final class VPNModel {
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                    let todayNum = obj["today"] as? NSNumber,
                    let totalNum = obj["total"] as? NSNumber {
-                    self.todayTrafficBytes = todayNum.uint64Value
-                    self.totalTrafficBytes = totalNum.uint64Value
-                    if let todayRxNum = obj["todayRx"] as? NSNumber {
-                        self.todayRxBytes = todayRxNum.uint64Value
+                    guard !Task.isCancelled, self.foreground, self.connected else { break }
+                    if self.trafficStatsGeneration == pollGen {
+                        self.todayTrafficBytes = todayNum.uint64Value
+                        self.totalTrafficBytes = totalNum.uint64Value
+                        if let todayRxNum = obj["todayRx"] as? NSNumber {
+                            self.todayRxBytes = todayRxNum.uint64Value
+                        }
+                        if let todayTxNum = obj["todayTx"] as? NSNumber {
+                            self.todayTxBytes = todayTxNum.uint64Value
+                        }
                     }
-                    if let todayTxNum = obj["todayTx"] as? NSNumber {
-                        self.todayTxBytes = todayTxNum.uint64Value
+                } else {
+                    let (loaded, tel) = await Task.detached(priority: .utility) {
+                        (TrafficStatsStore.shared.load(), TunnelTelemetryStore.shared.load())
+                    }.value
+                    guard !Task.isCancelled, self.foreground, self.connected else { break }
+                    if self.trafficStatsGeneration == pollGen {
+                        self.applyTrafficStats(loaded)
+                        if let tel, tel.isFresh,
+                           (tel.sessionID == nil || tel.sessionID == self.runtimeState?.sessionID) {
+                            if Calendar.current.isDateInToday(tel.updatedAt),
+                               let telToday = tel.todayTrafficBytes,
+                               telToday >= self.todayTrafficBytes {
+                                self.todayTrafficBytes = telToday
+                                if let telRx = tel.todayRxBytes { self.todayRxBytes = telRx }
+                                if let telTx = tel.todayTxBytes { self.todayTxBytes = telTx }
+                            }
+                            if let telTotal = tel.totalTrafficBytes, telTotal >= self.totalTrafficBytes {
+                                self.totalTrafficBytes = telTotal
+                            }
+                        }
                     }
                 }
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
