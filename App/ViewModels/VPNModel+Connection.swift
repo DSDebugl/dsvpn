@@ -505,12 +505,12 @@ extension VPNModel {
         AppGroupPreferences.shared.set(automatic ? "auto" : endpoint.id,
             forKey: nodeChoiceKey(endpoint.kind, family: endpoint.family ?? addressFamily))
     }
-    func acceptRuntime(_ state: ActiveTunnelState, preservingVerification: Bool = false) {
+    func acceptRuntime(_ state: ActiveTunnelState, preservingVerification: Bool = false, cancelSilentProbe: Bool = true) {
         guard state.isRunningGLaDOS || state.endpoint.matches(state.settings) else { return }
         if runtimeState != state {
             if preservingVerification, verifiedRuntime != nil, verifiedRuntime == runtimeState,
                runtimeState?.sessionID == state.sessionID, runtimeState?.endpoint == state.endpoint { verifiedRuntime = state }
-            else { clearConnectionVerification() }
+            else { clearConnectionVerification(cancelSilentProbe: cancelSilentProbe) }
         }
         runtimeState = state; runningSettings = state.settings
         if state.settings.protocolPreference != .glados {
@@ -551,9 +551,11 @@ extension VPNModel {
         return ConnectionLocation(country: country, colo: colo, ip: payload["ip"])
     }
 
-    func clearConnectionVerification() {
+    func clearConnectionVerification(cancelSilentProbe: Bool = true) {
         isCheckingRestoredTunnelHealth = false
-        cancelSilentRestoredVerification()
+        if cancelSilentProbe {
+            cancelSilentRestoredVerification()
+        }
         verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil; connectedAt = nil
         stopTrafficPolling()
     }
@@ -633,9 +635,15 @@ extension VPNModel {
         }
     }
 
-    func verifyCandidates(_ candidates: [WARPEndpoint], automatic: Bool, startingConnection: Bool = false) async throws {
-        clearConnectionVerification()
-        defer { connectionProgress = nil }
+    func verifyCandidates(_ candidates: [WARPEndpoint], automatic: Bool, startingConnection: Bool = false, silent: Bool = false) async throws {
+        if !silent {
+            clearConnectionVerification()
+        }
+        defer {
+            if !silent || connectionProgress != nil {
+                connectionProgress = nil
+            }
+        }
         let allowFailover = automatic || settings.autoFailover
         let maxAttempts = allowFailover ? (startingConnection ? 5 : 3) : 1
         let prioritized: [WARPEndpoint]
@@ -666,9 +674,11 @@ extension VPNModel {
             if !startingConnection && !isPhysicalNetworkSatisfied {
                 throw URLError(.notConnectedToInternet)
             }
-            let attempt: LocalizedText = "正在验证节点 \(index + 1)/\(attempts.count) · \(endpoint.address)"
-            connectionProgress = attempt
-            message = attempt
+            if !silent || index > 0 {
+                let attempt: LocalizedText = "正在验证节点 \(index + 1)/\(attempts.count) · \(endpoint.address)"
+                connectionProgress = attempt
+                message = attempt
+            }
             do {
                 if startingConnection, index == 0 {
                     try await waitForTunnel()
@@ -678,7 +688,7 @@ extension VPNModel {
                     try await waitForTunnel()
                 } else if runtimeState?.endpoint != endpoint || runtimeState?.automatic != automatic {
                     do {
-                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic, failedEndpointIDs: rejectedEndpointIDs))
+                        acceptRuntime(try await hotSwitch(to: endpoint, automatic: automatic, failedEndpointIDs: rejectedEndpointIDs), cancelSilentProbe: !silent)
                     } catch {
                         guard startingConnection, allowFailover else { throw error }
                         await stopTunnelDisablingOnDemand()
@@ -1037,14 +1047,14 @@ extension VPNModel {
                 guard !Task.isCancelled, !(error is CancellationError),
                       self.silentVerifyTaskToken == token,
                       self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect, !self.switching,
-                      self.runtimeState == expectedRuntime else { return }
+                      self.runtimeState?.sessionID == expectedRuntime.sessionID else { return }
                 if !isPhysicalNetworkSatisfied || !isCurrentPhysicalPathSatisfiedNow() || Self.isOfflineNetworkError(error) {
                     restoredVerifyFailCount = 0
                     lastRestoredVerifyFailureUptime = 0
                     return
                 }
                 // Demote optimistic connected state so UI reflects recovery/failover honestly.
-                if self.verifiedRuntime == expectedRuntime {
+                if self.verifiedRuntime?.sessionID == expectedRuntime.sessionID {
                     self.verifiedRuntime = nil
                 }
                 handleRestoredVerificationFailure(error)
@@ -1091,7 +1101,7 @@ extension VPNModel {
             candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
                 .filter { $0 != runtime.endpoint }
         }
-        try await verifyCandidates(candidates, automatic: runtime.automatic)
+        try await verifyCandidates(candidates, automatic: runtime.automatic, silent: expectedSilentToken != nil)
         try Task.checkCancellation()
         guard isSilentRestoredProbeStillValid(token: expectedSilentToken, expectedRuntime: nil) else { return }
         restoredVerifyFailCount = 0
@@ -1157,7 +1167,7 @@ extension VPNModel {
                 if stoppingConnection && status == .connected && runtimeState?.sessionID != state.sessionID {
                     stoppingConnection = false
                 }
-                acceptRuntime(state)
+                acceptRuntime(state, preservingVerification: true)
             } else if runtimeState == nil {
                 if let endpoint = WARPEndpoint.fromProviderConfiguration(config) {
                     selected = endpoint
