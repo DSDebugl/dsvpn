@@ -824,8 +824,8 @@ final class VPNModel {
         secondaryProtocolTaskToken = UUID()
         secondaryProtocolTask?.cancel()
         secondaryProtocolTask = nil
-        guard scanning || measuring || connectionTask != nil || switching || isAnyTLSBusy
-                || compilingSplitRules || routingSyncDebounceTask != nil || routingSyncTask != nil
+        guard scanning || measuring || connectionTask != nil || stopTask != nil || switching || isAnyTLSBusy
+                || compilingSplitRules || splitPublishTask != nil || routingSyncDebounceTask != nil || routingSyncTask != nil
                 || policyReloadTask != nil || onDemandSaveTask != nil,
               backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Continue node preparation") { [weak self] in
@@ -845,8 +845,8 @@ final class VPNModel {
         #endif
     }
     func endBackgroundExecution(force: Bool = false) {
-        guard force || (!scanning && !measuring && connectionTask == nil && !switching && !isAnyTLSBusy
-                && !compilingSplitRules && routingSyncDebounceTask == nil && routingSyncTask == nil
+        guard force || (!scanning && !measuring && connectionTask == nil && stopTask == nil && !switching && !isAnyTLSBusy
+                && !compilingSplitRules && splitPublishTask == nil && routingSyncDebounceTask == nil && routingSyncTask == nil
                 && policyReloadTask == nil && onDemandSaveTask == nil) else { return }
         #if DEBUG
         testBackgroundDeadline?.cancel(); testBackgroundDeadline = nil

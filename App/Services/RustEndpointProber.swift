@@ -209,6 +209,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
 
     private func acceptLocalConnectionLocked(_ conn: NWConnection) {
         guard !closed, let l4 = l4Stack else { conn.cancel(); return }
+        localConn?.stateUpdateHandler = nil
         localConn?.cancel()
         if tcpFlowID != 0 {
             dsvpn_l4_tcp_abort(l4, tcpFlowID)

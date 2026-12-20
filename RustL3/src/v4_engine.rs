@@ -54,6 +54,7 @@ struct PendingProxyDns {
 const INGEST_CHANNEL_CAP: usize = 1024;
 const MAX_INGEST_QUEUED_BYTES: usize = 2 * 1024 * 1024;
 const INTERNAL_DNS_SPORT_BASE: u16 = 61000;
+const INTERNAL_DNS_SPORT_SPAN: u16 = 4096;
 
 pub type TunTxCallback =
     Option<unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, family: u8)>;
@@ -3316,20 +3317,22 @@ async fn run_engine_loop(
                                 fb_direct = true;
                             }
                             RuleAction::Proxy => {
-                                let mut resolved_ok = false;
+                                let mut is_warp_slot = false;
                                 if let Ok(pool) = outbound_pool_ref.lock() {
                                     if let Ok(slot_id) = pool.resolve_outbound(fb_out, fb_pol) {
-                                        resolved_ok = true;
                                         if let Some((slot, tok)) = pool.acquire(slot_id) {
                                             if let OutboundBackend::AnyTls { pool: ref ap } = slot.backend {
                                                 fb_anytls = Some((Arc::clone(ap), Arc::clone(&slot.breaker), tok));
                                             } else {
+                                                is_warp_slot = true;
                                                 slot.breaker.release_probe(tok);
                                             }
+                                        } else if let Some(slot) = pool.get(slot_id) {
+                                            is_warp_slot = matches!(slot.backend, OutboundBackend::Warp { .. });
                                         }
                                     }
                                 }
-                                if resolved_ok && fb_anytls.is_none() {
+                                if is_warp_slot && fb_anytls.is_none() {
                                     fb_socks5 = socks5_cfg_ref.lock().ok().and_then(|g| g.clone());
                                 }
                             }
@@ -3589,6 +3592,11 @@ async fn run_engine_loop(
                             }
                             warp_udp = Some(Arc::new(sock));
                             udp_recv_err_streak = 0;
+                            udp_send_err_streak = 0;
+                            let synced_if = ACTIVE_PHYSICAL_IF_INDEX.load(Ordering::Relaxed);
+                            if synced_if > 0 {
+                                if_index = synced_if;
+                            }
                             if sent_hs {
                                 stats.tx_packets.fetch_add(1, Ordering::Relaxed);
                                 last_expired_handshake = Instant::now();
@@ -3601,13 +3609,16 @@ async fn run_engine_loop(
                                 stats.last_rx_uptime_ms.store(start_instant.elapsed().as_millis() as u64, Ordering::Relaxed);
                                 post_rebind_verify_deadline = None;
                                 post_rebind_retry_count = 0;
-                            } else if !is_primary_anytls && !is_sleeping && post_rebind_retry_count < 6 {
+                            } else if !is_primary_anytls && !is_sleeping {
                                 let delay_ms = match post_rebind_retry_count {
                                     0 => 1200,
                                     1 => 1500,
                                     2 => 2000,
                                     3 => 3000,
-                                    _ => 5000,
+                                    4 | 5 => 5000,
+                                    6 => 15_000,
+                                    7 => 30_000,
+                                    _ => 60_000,
                                 };
                                 post_rebind_rx_baseline = stats.rx_packets.load(Ordering::Relaxed);
                                 post_rebind_verify_deadline = Some(Instant::now() + Duration::from_millis(delay_ms));
@@ -3641,18 +3652,19 @@ async fn run_engine_loop(
                                 stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
                             }
                             push_error_log(&error_logs, &error_throttle, start_instant, "udp_rebind", format!("rebind {addr}: {err}"));
-                            if post_rebind_retry_count < 6 {
-                                let delay_ms = match post_rebind_retry_count {
-                                    0 => 200,
-                                    1 => 500,
-                                    2 => 1000,
-                                    3 => 2000,
-                                    4 => 3500,
-                                    _ => 5000,
-                                };
-                                post_rebind_rx_baseline = stats.rx_packets.load(Ordering::Relaxed);
-                                post_rebind_verify_deadline = Some(Instant::now() + Duration::from_millis(delay_ms));
-                            }
+                            let delay_ms = match post_rebind_retry_count {
+                                0 => 200,
+                                1 => 500,
+                                2 => 1000,
+                                3 => 2000,
+                                4 => 3500,
+                                5 => 5000,
+                                6 => 15_000,
+                                7 => 30_000,
+                                _ => 60_000,
+                            };
+                            post_rebind_rx_baseline = stats.rx_packets.load(Ordering::Relaxed);
+                            post_rebind_verify_deadline = Some(Instant::now() + Duration::from_millis(delay_ms));
                         }
                         if let Some(tx_ack) = ack {
                             let _ = tx_ack.try_send(-1);
@@ -3777,11 +3789,23 @@ async fn run_engine_loop(
                         let (evicted_v4, evicted_v6) = fake_pool.trim_to(MAX_DNAT_ENTRIES / 4);
                         if !evicted_v4.is_empty() {
                             let mut dg_opt = fake_domain_shared.lock().ok();
+                            let mut dg6_opt = fake_domain_v6_shared.lock().ok();
                             let mut fr_opt = fake_real_shared.lock().ok();
                             for ev in &evicted_v4 {
                                 let ev_key = u32::from(*ev);
                                 if let Some(ref mut dg) = dg_opt {
                                     dg.remove(&ev_key);
+                                }
+                                if let Some(ref mut dg6) = dg6_opt {
+                                    let mut ev_oct = [0u8; 16];
+                                    ev_oct[0] = 0xfd;
+                                    ev_oct[1] = 0x00;
+                                    ev_oct[2] = 0x01;
+                                    ev_oct[3] = 0x98;
+                                    ev_oct[4] = 0x00;
+                                    ev_oct[5] = 0x18;
+                                    ev_oct[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                                    dg6.remove(&ev_oct);
                                 }
                                 if let Some(ref mut fr) = fr_opt {
                                     fr.remove(&ev_key);
@@ -4916,6 +4940,17 @@ async fn run_engine_loop(
                                                 if let Ok(mut dg) = fake_domain_shared.lock() {
                                                     dg.remove(&ev_key);
                                                 }
+                                                let mut ev_v6 = [0u8; 16];
+                                                ev_v6[0] = 0xfd;
+                                                ev_v6[1] = 0x00;
+                                                ev_v6[2] = 0x01;
+                                                ev_v6[3] = 0x98;
+                                                ev_v6[4] = 0x00;
+                                                ev_v6[5] = 0x18;
+                                                ev_v6[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                                                if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                    dg6.remove(&ev_v6);
+                                                }
                                             }
                                             if let Ok(mut dg) = fake_domain_shared.lock() {
                                                 dg.insert(u32::from(fip), q.qname.clone());
@@ -4929,8 +4964,8 @@ async fn run_engine_loop(
                                                 stats.dns_proxy_queries.fetch_add(1, Ordering::Relaxed);
                                                 // Pre-resolve real IP over WARP 1.1.1.1:53 in background
                                                 let mut found_sport: Option<u16> = None;
-                                                for _ in 0..1000 {
-                                                    let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % 1000);
+                                                for _ in 0..INTERNAL_DNS_SPORT_SPAN {
+                                                    let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % INTERNAL_DNS_SPORT_SPAN);
                                                     next_dns_sport = next_dns_sport.wrapping_add(1);
                                                     if !pending_proxy_dns.contains_key(&cand) {
                                                         found_sport = Some(cand);
@@ -5015,6 +5050,17 @@ async fn run_engine_loop(
                                                 }
                                                 if let Ok(mut dg) = fake_domain_shared.lock() {
                                                     dg.remove(&ev_key);
+                                                }
+                                                let mut ev_v6 = [0u8; 16];
+                                                ev_v6[0] = 0xfd;
+                                                ev_v6[1] = 0x00;
+                                                ev_v6[2] = 0x01;
+                                                ev_v6[3] = 0x98;
+                                                ev_v6[4] = 0x00;
+                                                ev_v6[5] = 0x18;
+                                                ev_v6[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                                                if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                    dg6.remove(&ev_v6);
                                                 }
                                             }
                                             if let Some(fip4) = paired_fip4 {
@@ -5461,8 +5507,8 @@ async fn run_engine_loop(
                             {
                                 {
                                     let mut found_sport: Option<u16> = None;
-                                    for _ in 0..1000 {
-                                        let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % 1000);
+                                    for _ in 0..INTERNAL_DNS_SPORT_SPAN {
+                                        let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % INTERNAL_DNS_SPORT_SPAN);
                                         next_dns_sport = next_dns_sport.wrapping_add(1);
                                         if !pending_proxy_dns.contains_key(&cand) {
                                             found_sport = Some(cand);
@@ -5755,6 +5801,17 @@ async fn run_engine_loop(
                                                 if let Ok(mut dg) = fake_domain_shared.lock() {
                                                     dg.remove(&ev_key);
                                                 }
+                                                let mut ev_v6 = [0u8; 16];
+                                                ev_v6[0] = 0xfd;
+                                                ev_v6[1] = 0x00;
+                                                ev_v6[2] = 0x01;
+                                                ev_v6[3] = 0x98;
+                                                ev_v6[4] = 0x00;
+                                                ev_v6[5] = 0x18;
+                                                ev_v6[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                                                if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                    dg6.remove(&ev_v6);
+                                                }
                                             }
                                             if let Ok(mut dg) = fake_domain_shared.lock() {
                                                 dg.insert(u32::from(fip), q.qname.clone());
@@ -5766,8 +5823,8 @@ async fn run_engine_loop(
                                             {
                                                 stats.dns_proxy_queries.fetch_add(1, Ordering::Relaxed);
                                                 let mut found_sport: Option<u16> = None;
-                                                for _ in 0..1000 {
-                                                    let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % 1000);
+                                                for _ in 0..INTERNAL_DNS_SPORT_SPAN {
+                                                    let cand = INTERNAL_DNS_SPORT_BASE.wrapping_add(next_dns_sport % INTERNAL_DNS_SPORT_SPAN);
                                                     next_dns_sport = next_dns_sport.wrapping_add(1);
                                                     if !pending_proxy_dns.contains_key(&cand) {
                                                         found_sport = Some(cand);
@@ -5852,6 +5909,17 @@ async fn run_engine_loop(
                                                 }
                                                 if let Ok(mut dg) = fake_domain_shared.lock() {
                                                     dg.remove(&ev_key);
+                                                }
+                                                let mut ev_v6 = [0u8; 16];
+                                                ev_v6[0] = 0xfd;
+                                                ev_v6[1] = 0x00;
+                                                ev_v6[2] = 0x01;
+                                                ev_v6[3] = 0x98;
+                                                ev_v6[4] = 0x00;
+                                                ev_v6[5] = 0x18;
+                                                ev_v6[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                                                if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                                                    dg6.remove(&ev_v6);
                                                 }
                                             }
                                             if let Some(fip4) = paired_fip4 {

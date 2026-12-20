@@ -43,6 +43,20 @@ impl FakeIpPool {
                 if self.domain_to_v4.get(&old_dom).copied() == Some(old_ip) {
                     self.domain_to_v4.remove(&old_dom);
                 }
+                let mut ev_oct = [0u8; 16];
+                ev_oct[0] = 0xfd;
+                ev_oct[1] = 0x00;
+                ev_oct[2] = 0x01;
+                ev_oct[3] = 0x98;
+                ev_oct[4] = 0x00;
+                ev_oct[5] = 0x18;
+                ev_oct[12..16].copy_from_slice(&old_ip.to_be_bytes());
+                if let Some(old_v6_dom) = self.v6_to_domain.remove(&ev_oct) {
+                    if self.domain_to_v6.get(&old_v6_dom).copied() == Some(ev_oct) {
+                        self.domain_to_v6.remove(&old_v6_dom);
+                    }
+                    evicted_v6.push(Ipv6Addr::from(ev_oct));
+                }
                 evicted_v4.push(Ipv4Addr::from(old_ip));
             } else {
                 break;
@@ -107,6 +121,21 @@ impl FakeIpPool {
             }
             if evicted.is_none() {
                 evicted = Some(Ipv4Addr::from(old_ip));
+            }
+        }
+        if let Some(ev_v4) = evicted {
+            let mut ev_oct = [0u8; 16];
+            ev_oct[0] = 0xfd;
+            ev_oct[1] = 0x00;
+            ev_oct[2] = 0x01;
+            ev_oct[3] = 0x98;
+            ev_oct[4] = 0x00;
+            ev_oct[5] = 0x18;
+            ev_oct[12..16].copy_from_slice(&u32::from(ev_v4).to_be_bytes());
+            if let Some(old_v6_dom) = self.v6_to_domain.remove(&ev_oct) {
+                if self.domain_to_v6.get(&old_v6_dom).copied() == Some(ev_oct) {
+                    self.domain_to_v6.remove(&old_v6_dom);
+                }
             }
         }
         self.domain_to_v4.insert(dom, ip_u32);

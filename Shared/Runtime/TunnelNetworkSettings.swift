@@ -569,7 +569,7 @@ enum TunnelNetworkSettings {
                             return cidr.neIPv4Route
                         }
                         exclusions.append(contentsOf: directDNSExclusions)
-                        if preferences.addressFamily == .ipv6 {
+                        if preferences.addressFamily == .ipv6, preferences.routing.region == .cn {
                             for v6DNS in ["2400:3200::1", "2402:4e00::"] where !dnsHosts.contains(v6DNS) {
                                 v6Excludes.append(NEIPv6Route(destinationAddress: v6DNS, networkPrefixLength: 128))
                             }

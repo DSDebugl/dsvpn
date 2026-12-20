@@ -179,6 +179,15 @@ impl WriteQueue {
     /// so `reader_task` never blocks.
     fn try_enqueue_control(&self, bytes: Vec<u8>) {
         let len = bytes.len();
+        if len > 64 {
+            let cur_sess = self.accounting.session_bytes.load(Ordering::Acquire);
+            let cur_glob = GLOBAL_WRITE_QUEUE_BYTES.load(Ordering::Acquire);
+            if cur_sess.saturating_add(len) > MAX_SESSION_WRITE_BYTES + 128 * 1024
+                || cur_glob.saturating_add(len) > MAX_GLOBAL_WRITE_BYTES + 256 * 1024
+            {
+                return;
+            }
+        }
         self.accounting.session_bytes.fetch_add(len, Ordering::AcqRel);
         GLOBAL_WRITE_QUEUE_BYTES.fetch_add(len, Ordering::AcqRel);
         let item = QueuedWrite {

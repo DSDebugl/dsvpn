@@ -293,8 +293,8 @@ impl AnyTlsSessionPool {
             }
             res = dial_fut => {
                 res.map_err(|e| {
-                    if crate::v4_engine::is_interface_send_error(&e) {
-                        // Local physical interface tear-down (ENETUNREACH/EADDRNOTAVAIL/ENETDOWN/EHOSTUNREACH/EPIPE):
+                    if is_local_interface_down_error(&e) {
+                        // Strictly local physical interface tear-down (excluding remote TCP ECONNRESET & ENOBUFS):
                         // tag as network handoff so the node's circuit breaker and handshake_failures are not penalized.
                         format!("anytls tcp connect deferred by network handoff (if={eff_if}): {e}")
                     } else {
@@ -308,9 +308,13 @@ impl AnyTlsSessionPool {
         };
 
         if used_if > 0 && used_if != eff_if {
-            self.if_index.store(used_if, Ordering::Relaxed);
-            crate::v4_engine::ACTIVE_PHYSICAL_IF_INDEX.store(used_if, Ordering::Relaxed);
-            crate::v4_engine::invalidate_nat64_cache();
+            let _ = self.if_index.compare_exchange(eff_if, used_if, Ordering::AcqRel, Ordering::Acquire);
+            if crate::v4_engine::ACTIVE_PHYSICAL_IF_INDEX
+                .compare_exchange(eff_if, used_if, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                crate::v4_engine::invalidate_nat64_cache();
+            }
         }
         if let Some(new_ips) = refreshed_ips {
             if let Ok(mut g) = self.cached_resolved_ips.lock() {
@@ -350,19 +354,24 @@ impl AnyTlsSessionPool {
 
         let mut init_bytes = build_auth_header(&self.config.password, 30);
         AnyTlsFrame::Settings(
-            "v=2\nclient=DSVPN/7.9.70\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
+            "v=2\nclient=DSVPN/7.9.75\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
         )
         .encode(&mut init_bytes)?;
         let auth_res: Result<(), String> = tokio::select! {
             biased;
             _ = gen_rx.changed() => Err("anytls dial aborted by network handoff".to_string()),
-            _ = tokio::time::sleep(Duration::from_secs(6)) => Err("anytls auth write timeout".to_string()),
+            _ = tokio::time::sleep(Duration::from_secs(6)) => {
+                self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                Err("anytls auth write timeout".to_string())
+            }
             r = async {
                 tls.write_all(&init_bytes).await.map_err(|e| {
+                    self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
                     self.handle_io_error(&e);
                     format!("anytls auth write failed: {e}")
                 })?;
                 tls.flush().await.map_err(|e| {
+                    self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
                     self.handle_io_error(&e);
                     format!("anytls auth flush failed: {e}")
                 })?;
@@ -1063,6 +1072,21 @@ async fn race_tcp_candidates(
     }))
 }
 
+/// Returns true ONLY for strictly local physical-interface tear-down errors during Wi-Fi <-> Cellular
+/// handovers, explicitly excluding remote TCP resets (`ECONNRESET`) and transient buffer pressure (`ENOBUFS`)
+/// so dead/blocked remote nodes still trigger IP-drift DNS self-healing and circuit-breaker failover.
+fn is_local_interface_down_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENETDOWN)
+            | Some(libc::ENETUNREACH)
+            | Some(libc::EHOSTUNREACH)
+            | Some(libc::EADDRNOTAVAIL)
+            | Some(libc::EPIPE)
+            | Some(libc::ENXIO)
+    )
+}
+
 async fn connect_bound_tcp_host_zero_loop(
     server: &str,
     port: u16,
@@ -1085,13 +1109,35 @@ async fn connect_bound_tcp_host_zero_loop(
         }
     }
 
-    // Loop-free physical interface fallback: when `if_index` just tore down during Wi-Fi <-> Cellular
-    // handover (ENETUNREACH/EADDRNOTAVAIL/etc.), switch immediately to another live physical interface
-    // instead of tripping the node's circuit breaker while waiting for NWPathMonitor debounce.
     let is_local_if_err = last_err
         .as_ref()
-        .is_some_and(crate::v4_engine::is_interface_send_error);
-    if if_index > 0 && is_local_if_err {
+        .is_some_and(is_local_interface_down_error);
+
+    // IP drift self-healing or missing `resolved_ips`: resolve via direct physical UDP DNS.
+    // Anti-loop gate: in global mode with `if_index == 0`, NEVER send unbound UDP/53 probes into utun.
+    if server.trim().parse::<IpAddr>().is_err() && !(is_global_mode && if_index == 0) && !is_local_if_err {
+        if let Ok(fresh_ips) = resolve_host_via_bound_udp_dns(server, if_index).await {
+            let unseen: Vec<IpAddr> = fresh_ips
+                .iter()
+                .copied()
+                .filter(|ip| !candidates.contains(ip))
+                .collect();
+            if !unseen.is_empty() {
+                match race_tcp_candidates(&unseen, port, if_index, is_global_mode).await {
+                    Ok(stream) => return Ok((stream, Some(fresh_ips), if_index)),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+
+    // Loop-free physical interface fallback: when `if_index` just tore down during Wi-Fi <-> Cellular
+    // handover (or when `resolved_ips` was empty and primary-interface UDP DNS failed), switch
+    // immediately to another live physical interface instead of tripping the node's circuit breaker.
+    let retry_on_alt_if = if_index > 0
+        && (last_err.as_ref().is_some_and(is_local_interface_down_error)
+            || (candidates.is_empty() && last_err.is_none()));
+    if retry_on_alt_if {
         if let Some(alt_if) = crate::v4_engine::detect_live_physical_if_index(if_index) {
             if !candidates.is_empty() {
                 if let Ok(stream) = race_tcp_candidates(&candidates, port, alt_if, is_global_mode).await {
@@ -1110,24 +1156,6 @@ async fn connect_bound_tcp_host_zero_loop(
                             return Ok((stream, Some(fresh_ips), alt_if));
                         }
                     }
-                }
-            }
-        }
-    }
-
-    // IP drift self-healing or missing `resolved_ips`: resolve via direct physical UDP DNS.
-    // Anti-loop gate: in global mode with `if_index == 0`, NEVER send unbound UDP/53 probes into utun.
-    if server.trim().parse::<IpAddr>().is_err() && !(is_global_mode && if_index == 0) && !is_local_if_err {
-        if let Ok(fresh_ips) = resolve_host_via_bound_udp_dns(server, if_index).await {
-            let unseen: Vec<IpAddr> = fresh_ips
-                .iter()
-                .copied()
-                .filter(|ip| !candidates.contains(ip))
-                .collect();
-            if !unseen.is_empty() {
-                match race_tcp_candidates(&unseen, port, if_index, is_global_mode).await {
-                    Ok(stream) => return Ok((stream, Some(fresh_ips), if_index)),
-                    Err(e) => last_err = Some(e),
                 }
             }
         }

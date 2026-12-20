@@ -272,7 +272,7 @@ impl OutboundEntry {
                 return Some((c, token));
             }
         }
-        self.candidates.first().map(|c| (c, None))
+        None
     }
 
     #[inline]
@@ -772,5 +772,30 @@ mod tests {
         assert!(!Arc::ptr_eq(&p1_before, &p2_after));
         assert!(Arc::ptr_eq(&r1_before, &r1_after));
         assert_eq!(pool.get(0).unwrap().id, "p2");
+    }
+
+    #[test]
+    fn acquire_candidate_returns_none_when_all_tripped() {
+        let mut pool = OutboundPool::new();
+        let cfg = AnyTlsConfig {
+            server: "sg1.example.com".into(),
+            port: 443,
+            password: "pw1".into(),
+            sni: "sg1.example.com".into(),
+            ..Default::default()
+        };
+        pool.switch_primary_anytls("p1".into(), "SG1".into(), cfg, 0, false, None);
+        let (cand, tok) = pool.acquire(0).expect("healthy candidate");
+        assert!(tok.is_none());
+        let brk = Arc::clone(&cand.breaker);
+        // Trip the circuit breaker (3 consecutive failures).
+        brk.record_failure();
+        brk.record_failure();
+        brk.record_failure();
+        assert!(!brk.is_available());
+        // acquire() must fail closed (return None) while cooldown is active.
+        assert!(pool.acquire(0).is_none());
+        // Read-only get() still exposes the entry for slot backend inspection.
+        assert_eq!(pool.get(0).unwrap().id, "p1");
     }
 }

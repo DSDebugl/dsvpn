@@ -24,6 +24,9 @@ enum VPNConnectionAwaiter {
             if [.connecting, .reasserting].contains(current) { started = true }
             if started && [.disconnected, .invalid].contains(current) { throw WARPError.message("无法建立 VPN 隧道。") }
             let now = ProcessInfo.processInfo.systemUptime
+            if !started && current == .invalid && (now - startedAt) >= 1.5 {
+                throw WARPError.message("VPN 配置无效，请重新连接。")
+            }
             if !started && current == .disconnected,
                retryCount < retryThresholds.count,
                (now - startedAt) >= retryThresholds[retryCount] {

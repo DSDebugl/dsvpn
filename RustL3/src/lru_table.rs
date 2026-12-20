@@ -167,6 +167,10 @@ where
         self.order.retain(|(k, stamp)| {
             map.get(k).map(|(_, cur)| *cur == *stamp).unwrap_or(false)
         });
+        let target_cap = self.cap.saturating_mul(2).max(64);
+        if self.order.capacity() > target_cap.saturating_mul(2) {
+            self.order.shrink_to(target_cap);
+        }
     }
 }
 

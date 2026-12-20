@@ -145,6 +145,7 @@ final class RustV4Tunnel: @unchecked Sendable {
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).RustV4Tunnel.pathMonitor", qos: .utility)
     private var sameExpensiveHandoverWork: DispatchWorkItem?
+    private var pendingTierChange: Bool = false
     private var satisfiedResumeWork: DispatchWorkItem?
     private var lastSameExpensiveReconnectUptime: TimeInterval = 0
     private var lastPathMonitorRebindUptime: TimeInterval = 0
@@ -244,6 +245,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             if path.status != .satisfied {
                 self.satisfiedResumeWork?.cancel()
                 self.satisfiedResumeWork = nil
+                self.sameExpensiveHandoverWork?.cancel()
+                self.sameExpensiveHandoverWork = nil
+                self.pendingTierChange = false
             } else if isRunningNow && isSleepingNow && activeIdx > 0 {
                 self.satisfiedResumeWork?.cancel()
                 let resumeWork = DispatchWorkItem { [weak self] in
@@ -265,11 +269,14 @@ final class RustV4Tunnel: @unchecked Sendable {
             if isRunningNow && !isSleepingNow && path.status == .satisfied
                 && activeIdx > 0 && (activeIdx != prevActive || isTierChange) {
                 self.sameExpensiveHandoverWork?.cancel()
+                self.pendingTierChange = self.pendingTierChange || isTierChange
+                let effectiveTierChange = self.pendingTierChange
                 let targetIdx = activeIdx
-                let debounceMs = isTierChange ? (path.isExpensive ? 550 : 350) : 1_500
-                let minCooldown: TimeInterval = isTierChange ? 0.5 : 3.0
+                let debounceMs = effectiveTierChange ? (path.isExpensive ? 550 : 350) : 1_500
+                let minCooldown: TimeInterval = effectiveTierChange ? 0.5 : 3.0
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }
+                    self.pendingTierChange = false
                     let now = Self.monotonicBootSeconds()
                     var shouldReconnect = false
                     var shouldNotifyTierChange = false
@@ -286,7 +293,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                     monExpensive = self.monitorIsExpensive
                     monUsesWifiNow = self.monitorUsesWifi
                     monUsesCellNow = self.monitorUsesCellular
-                    if self.running && !self.sleeping {
+                    if self.running && !self.sleeping && self.monitorPathSatisfied {
                         if let handle = self.engineHandle,
                            latestIdx > 0, latestIdx != prevDispatched,
                            (now - self.lastSameExpensiveReconnectUptime) >= minCooldown {
@@ -300,8 +307,8 @@ final class RustV4Tunnel: @unchecked Sendable {
                             reconnectHandle = handle
                             reconnectIdx = latestIdx
                             changeHandler = self.physicalInterfaceChangeHandler
-                            shouldNotifyTierChange = isTierChange
-                        } else if isTierChange {
+                            shouldNotifyTierChange = effectiveTierChange
+                        } else if effectiveTierChange {
                             changeHandler = self.physicalInterfaceChangeHandler
                             shouldNotifyTierChange = true
                         }
@@ -330,7 +337,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                         self.lastPathMonitorRebindUdpErrors = stBefore.udp_io_errors
                         self.lastPathMonitorRebindRxPackets = stBefore.rx_packets
                         self.lock.unlock()
-                        let tag = isTierChange ? "cross-tier interface change" : "same-tier interface change"
+                        let tag = effectiveTierChange ? "cross-tier interface change" : "same-tier interface change"
                         Diagnostics.record("\(tag) if=\(prevDispatched)->\(reconnectIdx) exp=\(monExpensive)", process: "tunnel")
                         _ = dsvpn_v4_reconnect_udp(handle.ptr, reconnectIdx)
                         }
@@ -587,6 +594,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.pendingTierChange = false
             self?.satisfiedResumeWork?.cancel()
             self?.satisfiedResumeWork = nil
         }
@@ -639,6 +647,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.pendingTierChange = false
         }
         let prevIdx = currentDispatchedIfIndex()
         let idx = currentInterfaceIndex(isExpensive: isExpensive)
@@ -670,6 +679,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.pendingTierChange = false
             self?.satisfiedResumeWork?.cancel()
             self?.satisfiedResumeWork = nil
         }
@@ -693,6 +703,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.pendingTierChange = false
         }
         if let handle = currentEngineHandle() {
             dsvpn_v4_set_sleep(handle.ptr, 0)

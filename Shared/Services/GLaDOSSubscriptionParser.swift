@@ -430,7 +430,7 @@ enum GLaDOSSubscriptionParser {
 
         var groups: [GLaDOSProxyGroup] = []
         for dict in groupEntries {
-            guard let name = dict["name"] as? String, !name.isEmpty,
+            guard let name = stringValue(dict["name"]), !name.isEmpty,
                   let rawType = dict["type"] as? String else {
                 continue
             }

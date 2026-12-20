@@ -432,6 +432,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 preferences.language = latest.language
                 preferences.notificationSettings = latest.notificationSettings
                 self.preferences = preferences
+                self.activeGLaDOSNode = nil
                 guard let account = try KeychainAccountStore.forSettings(preferences).load(kind), account.isRegistered,
                       let cache = try NodeCacheStore().load(for: preferences), cache.canExport(for: account, family: family),
                       cache.results.contains(where: { $0.endpoint == endpoint }) else {
@@ -878,7 +879,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let store = GLaDOSSubscriptionStore()
                 let sameGroup = store.resolvedGroups()
                     .first(where: { $0.nodes.contains(where: { $0.id == activeNodeID }) })?.nodes ?? []
-                let backupHosts = Array(Set(sameGroup.filter { $0.id != activeNodeID }.prefix(3).map(\.server)))
+                var seenHosts = Set<String>()
+                var backupHosts: [String] = []
+                for candidate in sameGroup where candidate.id != activeNodeID {
+                    let host = candidate.server.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !host.isEmpty, seenHosts.insert(host).inserted {
+                        backupHosts.append(candidate.server)
+                        if backupHosts.count >= 3 { break }
+                    }
+                }
                 for host in backupHosts {
                     TunnelNetworkSettings.resolveServerIPsAsync(
                         host,
@@ -1212,9 +1221,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: isExpensive)
             let tierChanged = self.lastPathExpensive != isExpensive
             let mtuChanged = self.appliedMTU != desiredMTU
+            guard tierChanged || mtuChanged else { return }
             self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
             self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
-            guard tierChanged || mtuChanged else { return }
 
             self.lastPathExpensive = isExpensive
             self.pathDebounceItem?.cancel()

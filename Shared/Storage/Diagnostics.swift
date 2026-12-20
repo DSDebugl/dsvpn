@@ -135,15 +135,15 @@ enum Diagnostics {
         logger.notice("\(process, privacy: .public): \(message, privacy: .public)")
         let timestamp = Date()
         ioQueue.async {
-            if let previous = lastRecordedByProcess[process],
+            let safeProcess = sanitizeProcess(process)
+            if let previous = lastRecordedByProcess[safeProcess],
                previous.message == message,
                timestamp.timeIntervalSince(previous.timestamp) < duplicateCoalesceWindow {
                 return
             }
-            lastRecordedByProcess[process] = (message, timestamp)
+            lastRecordedByProcess[safeProcess] = (message, timestamp)
             guard let root = try? WARPConfiguration.container() else { return }
-            _ = tryWithFileLock(root: root, process: process) {
-                let safeProcess = sanitizeProcess(process)
+            _ = tryWithFileLock(root: root, process: safeProcess) {
                 let boundedMessage = truncateEntry(message)
                 let url = root.appendingPathComponent("\(safeProcess).log")
                 let archive = root.appendingPathComponent("\(safeProcess).log.1")

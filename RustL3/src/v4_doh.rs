@@ -425,7 +425,7 @@ impl WarpDohClient {
         if !self.is_enabled() {
             return false;
         }
-        if self.queue.len() >= DOH_MAX_QUEUE {
+        if dns_payload.is_empty() || dns_payload.len() > 4096 || self.queue.len() >= DOH_MAX_QUEUE {
             return false;
         }
         self.queue.push_back((sport_key, dns_payload));

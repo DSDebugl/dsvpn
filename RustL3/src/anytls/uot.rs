@@ -496,12 +496,7 @@ impl UotManager {
                 return;
             }
             let mux_sess = match pool.acquire_mux_session().await {
-                Ok(sess) => {
-                    if let Some(ref b) = breaker {
-                        b.record_success();
-                    }
-                    sess
-                }
+                Ok(sess) => sess,
                 Err(ref e) => {
                     if let Some(ref b) = breaker {
                         if e.contains("network handoff") {
@@ -516,13 +511,24 @@ impl UotManager {
             let magic_host = match mode {
                 UotDowngradeState::V2 => UOT_V2_MAGIC_HOST,
                 UotDowngradeState::V1Fallback => UOT_V1_MAGIC_HOST,
-                UotDowngradeState::Drop => return,
+                UotDowngradeState::Drop => {
+                    if let Some(ref b) = breaker {
+                        b.release_probe(probe_token);
+                    }
+                    return;
+                }
             };
             if rx.is_closed() {
+                if let Some(ref b) = breaker {
+                    b.release_probe(probe_token);
+                }
                 return;
             }
             let magic_target = TargetAddr::Domain(magic_host.to_string(), 0);
             let Ok(mut stream) = mux_sess.open_stream(&magic_target).await else {
+                if let Some(ref b) = breaker {
+                    b.record_failure_with_token(probe_token);
+                }
                 return;
             };
 
@@ -530,17 +536,29 @@ impl UotManager {
             if mode == UotDowngradeState::V2 {
                 let hdr = encode_uot_v2_header(false);
                 if stream.send_data(&hdr).await.is_err() {
+                    if let Some(ref b) = breaker {
+                        b.record_failure_with_token(probe_token);
+                    }
                     return;
                 }
+            }
+            if let Some(ref b) = breaker {
+                b.record_success();
             }
 
             let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
             let mut last_dst: (IpAddr, u16) = (orig_dst_ip, orig_dst_port);
             let mut received_any_reply = false;
+            let mut last_activity_boot_ms = stream_opened_ms;
+            let idle_timeout_ms = UOT_IDLE_TIMEOUT.as_millis() as u64;
             let idle_sleep = tokio::time::sleep(UOT_IDLE_TIMEOUT);
             tokio::pin!(idle_sleep);
 
             loop {
+                if crate::anytls::monotonic_boot_ms().saturating_sub(last_activity_boot_ms) >= idle_timeout_ms {
+                    stream.send_fin_best_effort();
+                    break;
+                }
                 tokio::select! {
                     _ = &mut idle_sleep => {
                         stream.send_fin_best_effort();
@@ -549,10 +567,14 @@ impl UotManager {
                     up = rx.recv() => {
                         match up {
                             Some(p) => {
+                                last_activity_boot_ms = crate::anytls::monotonic_boot_ms();
                                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + UOT_IDLE_TIMEOUT);
                                 last_dst = (p.orig_dst_ip, p.orig_dst_port);
                                 if let Ok(frame) = encode_uot_packet(&p.target, &p.payload) {
                                     if stream.send_data(&frame).await.is_err() {
+                                        if let Some(ref b) = breaker {
+                                            b.record_failure();
+                                        }
                                         break;
                                     }
                                 }
@@ -566,6 +588,7 @@ impl UotManager {
                     down = stream.recv() => {
                         match down {
                             Some(DownlinkEvent::Data(chunk)) => {
+                                last_activity_boot_ms = crate::anytls::monotonic_boot_ms();
                                 idle_sleep.as_mut().reset(tokio::time::Instant::now() + UOT_IDLE_TIMEOUT);
                                 if read_buf.len().saturating_add(chunk.len()) > UOT_MAX_READ_BUF_BYTES {
                                     stream.send_fin_best_effort();

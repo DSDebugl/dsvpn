@@ -675,6 +675,15 @@ extension VPNModel {
             private let lock = NSLock()
             private var finished = false
             private var onCancel: (@Sendable () -> Void)?
+            private var timeoutWork: DispatchWorkItem?
+
+            func setTimeoutWork(_ work: DispatchWorkItem) {
+                lock.lock()
+                let alreadyFinished = finished
+                if !alreadyFinished { timeoutWork = work }
+                lock.unlock()
+                if alreadyFinished { work.cancel() }
+            }
 
             func setCancelHandler(_ handler: @escaping @Sendable () -> Void) {
                 let runNow: Bool
@@ -691,10 +700,16 @@ extension VPNModel {
 
             func claim() -> Bool {
                 lock.lock()
-                defer { lock.unlock() }
-                guard !finished else { return false }
+                guard !finished else {
+                    lock.unlock()
+                    return false
+                }
                 finished = true
                 onCancel = nil
+                let work = timeoutWork
+                timeoutWork = nil
+                lock.unlock()
+                work?.cancel()
                 return true
             }
 
@@ -717,6 +732,7 @@ extension VPNModel {
 
                 @Sendable func complete(_ value: Int) {
                     guard state.claim() else { return }
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
                     continuation.resume(returning: value)
                 }
@@ -741,9 +757,11 @@ extension VPNModel {
                     }
                 }
 
-                queue.asyncAfter(deadline: .now() + 2.5) {
+                let timeoutWork = DispatchWorkItem {
                     complete(-1)
                 }
+                state.setTimeoutWork(timeoutWork)
+                queue.asyncAfter(deadline: .now() + 2.5, execute: timeoutWork)
                 connection.start(queue: queue)
             }
         }, onCancel: {

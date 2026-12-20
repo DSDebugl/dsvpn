@@ -816,6 +816,7 @@ extension VPNModel {
                 defer {
                     if self?.stopTaskToken == stopToken {
                         self?.stopTask = nil
+                        self?.endBackgroundExecution()
                     }
                 }
                 if let self, self.status != .invalid && manager.isOnDemandEnabled {
@@ -858,6 +859,7 @@ extension VPNModel {
                 defer {
                     if self?.stopTaskToken == stopToken {
                         self?.stopTask = nil
+                        self?.endBackgroundExecution()
                     }
                 }
                 try? await Task.sleep(for: .seconds(5))

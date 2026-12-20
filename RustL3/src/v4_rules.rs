@@ -218,7 +218,8 @@ impl RuleEngine {
                 };
 
                 let v4_count = read_u32(&mut p)? as usize;
-                let v4_start = take(&mut p, v4_count.saturating_mul(5))?;
+                let v4_bytes = v4_count.checked_mul(5).ok_or_else(|| "ipv4 rule offset overflow".to_string())?;
+                let v4_start = take(&mut p, v4_bytes)?;
                 let mut v4 = Vec::with_capacity(v4_count);
                 for j in 0..v4_count {
                     let off = v4_start + j * 5;
@@ -232,7 +233,8 @@ impl RuleEngine {
                 }
 
                 let v6_count = read_u32(&mut p)? as usize;
-                let v6_start = take(&mut p, v6_count.saturating_mul(17))?;
+                let v6_bytes = v6_count.checked_mul(17).ok_or_else(|| "ipv6 rule offset overflow".to_string())?;
+                let v6_start = take(&mut p, v6_bytes)?;
                 let mut v6 = Vec::with_capacity(v6_count);
                 for j in 0..v6_count {
                     let off = v6_start + j * 17;
@@ -314,7 +316,8 @@ impl RuleEngine {
             let kinds = [MatchKind::Exact, MatchKind::Suffix, MatchKind::Keyword];
             for kind in kinds {
                 let rows = read_u32(&mut p)? as usize;
-                let offsets_start = take(&mut p, rows.saturating_add(1).saturating_mul(4))?;
+                let offset_bytes = rows.checked_add(1).and_then(|n| n.checked_mul(4)).ok_or_else(|| "domain offset overflow".to_string())?;
+                let offsets_start = take(&mut p, offset_bytes)?;
                 let end_word_off = offsets_start + rows * 4;
                 let blob_size = u32::from_le_bytes([
                     data[end_word_off],
