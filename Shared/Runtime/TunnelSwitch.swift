@@ -734,11 +734,11 @@ struct WatchdogFailedEndpointTable: Sendable {
 
     mutating func pruneExpired(now: TimeInterval) {
         entries = entries.filter { id, ts in
-            now >= ts && (now - ts) < cooldown(for: id)
+            abs(now - ts) < cooldown(for: id)
         }
         let decayWindow = max(ttl * 2, 1_200)
         lastFailureAt = lastFailureAt.filter { _, ts in
-            now >= ts && (now - ts) < decayWindow
+            abs(now - ts) < decayWindow
         }
         failureCounts = failureCounts.filter { id, _ in
             entries[id] != nil || lastFailureAt[id] != nil
@@ -774,7 +774,7 @@ struct WatchdogFailedEndpointTable: Sendable {
 
     func activeIDs(now: TimeInterval, excluding excludedID: String? = nil) -> [String] {
         entries.compactMap { id, ts in
-            guard now >= ts, (now - ts) < cooldown(for: id), id != excludedID else { return nil }
+            guard abs(now - ts) < cooldown(for: id), id != excludedID else { return nil }
             return id
         }
     }
@@ -813,7 +813,7 @@ struct WatchdogFailedEndpointTable: Sendable {
     ) -> (node: AnyTLSNode, exhaustedHealthyPool: Bool)? {
         let isCoolingDown: (String) -> Bool = { id in
             guard let ts = entries[id] else { return false }
-            return now >= ts && (now - ts) < cooldown(for: id)
+            return abs(now - ts) < cooldown(for: id)
         }
         let healthy = nodes.filter { $0.id != currentID && !isCoolingDown($0.id) }
         let pool = healthy.isEmpty ? nodes.filter { $0.id != currentID } : healthy
