@@ -255,11 +255,15 @@ final class RustV4Tunnel: @unchecked Sendable {
                     var reconnectIdx: UInt32 = 0
                     var prevDispatched: UInt32 = 0
                     var monExpensive = false
+                    var monUsesWifiNow = false
+                    var monUsesCellNow = false
                     var changeHandler: ((Bool) -> Void)?
                     self.lock.lock()
                     let latestIdx = self.monitorActiveIfIndex > 0 ? self.monitorActiveIfIndex : targetIdx
                     prevDispatched = self.lastDispatchedIfIndex
                     monExpensive = self.monitorIsExpensive
+                    monUsesWifiNow = self.monitorUsesWifi
+                    monUsesCellNow = self.monitorUsesCellular
                     if self.running && !self.sleeping {
                         if let handle = self.engineHandle,
                            latestIdx > 0, latestIdx != prevDispatched,
@@ -282,6 +286,21 @@ final class RustV4Tunnel: @unchecked Sendable {
                     }
                     self.lock.unlock()
                     if shouldReconnect, let handle = reconnectHandle {
+                        let isHotspotWifi = monExpensive && monUsesWifiNow && !monUsesCellNow
+                        if monExpensive && !isHotspotWifi {
+                            let liveCell = Self.liveCellularInterfaces()
+                            if !liveCell.all.contains(reconnectIdx), let preferred = liveCell.preferred {
+                                reconnectIdx = preferred
+                                self.lock.lock()
+                                self.lastDispatchedIfIndex = preferred
+                                self.cachedCellularIfIndex = preferred
+                                self.lock.unlock()
+                                if reconnectIdx == prevDispatched {
+                                    shouldReconnect = false
+                                }
+                            }
+                        }
+                        if shouldReconnect {
                         var stBefore = DSVPNV4Stats()
                         dsvpn_v4_get_stats(handle.ptr, &stBefore)
                         self.lock.lock()
@@ -292,6 +311,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                         let tag = isTierChange ? "cross-tier interface change" : "same-tier interface change"
                         Diagnostics.record("\(tag) if=\(prevDispatched)->\(reconnectIdx) exp=\(monExpensive)", process: "tunnel")
                         _ = dsvpn_v4_reconnect_udp(handle.ptr, reconnectIdx)
+                        }
                     }
                     if shouldNotifyTierChange {
                         changeHandler?(monExpensive)
@@ -1254,10 +1274,13 @@ final class RustV4Tunnel: @unchecked Sendable {
         let providerExpensive: Bool? = (provider?.defaultPath?.status == .satisfied) ? provider?.defaultPath?.isExpensive : nil
         let expensive = isExpensive ?? providerExpensive ?? physicalNetworkStatus().isExpensive
         if expensive {
-            if monExpensive && monUsesWifi && !monUsesCell && wifiIdx > 0 { return wifiIdx }
-            if cellIdx > 0 { return cellIdx }
-            if activeIdx > 0 { return activeIdx }
-            if let livePdp = Self.activeCellularInterfaceIndex() { return livePdp }
+            if monExpensive && monUsesWifi && !monUsesCell && wifiIdx > 0 && Self.activeWifiOrWiredInterfaceIndex() != nil {
+                return wifiIdx
+            }
+            let liveCell = Self.liveCellularInterfaces()
+            if cellIdx > 0 && liveCell.all.contains(cellIdx) { return cellIdx }
+            if let preferred = liveCell.preferred { return preferred }
+            if activeIdx > 0 && activeIdx != cellIdx { return activeIdx }
             return 0
         } else {
             let liveWifiOrWired = Self.activeWifiOrWiredInterfaceIndex()
@@ -1265,8 +1288,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             if activeIdx > 0 && activeIdx != cellIdx && liveWifiOrWired != nil { return activeIdx }
             if let liveWifiOrWired { return liveWifiOrWired }
             if otherIdx > 0 && otherIdx != cellIdx { return otherIdx }
-            if cellIdx > 0 { return cellIdx }
-            if let livePdp = Self.activeCellularInterfaceIndex() { return livePdp }
+            let liveCell = Self.liveCellularInterfaces()
+            if cellIdx > 0 && liveCell.all.contains(cellIdx) { return cellIdx }
+            if let preferred = liveCell.preferred { return preferred }
             return 0
         }
     }
@@ -1326,15 +1350,16 @@ final class RustV4Tunnel: @unchecked Sendable {
         return en0Candidate ?? ipv4Candidate ?? ipv6Candidate
     }
 
-    /// Fallback finder for an active cellular `pdp_ip*` interface when `NWPath` has not yet reported one.
-    /// Filters out link-local, loopback, and unspecified addresses and prefers `pdp_ip0` over IMS PDP contexts.
-    private static func activeCellularInterfaceIndex() -> UInt32? {
+    /// Finds all active cellular `pdp_ip*` interfaces that are UP+RUNNING with a routable IPv4/IPv6 address,
+    /// preferring `pdp_ip0` over secondary PDP contexts so stale cached cellular indices are never dispatched.
+    private static func liveCellularInterfaces() -> (preferred: UInt32?, all: Set<UInt32>) {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+        guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (nil, []) }
         defer { freeifaddrs(ifaddrPtr) }
         var pdp0Candidate: UInt32?
         var ipv4Candidate: UInt32?
         var ipv6Candidate: UInt32?
+        var allLive = Set<UInt32>()
         var ptr: UnsafeMutablePointer<ifaddrs>? = first
         while let current = ptr {
             let flags = current.pointee.ifa_flags
@@ -1355,6 +1380,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                         if isUsableV4 {
                             let idx = if_nametoindex(name)
                             if idx > 0 {
+                                allLive.insert(idx)
                                 if name == "pdp_ip0" { pdp0Candidate = idx }
                                 ipv4Candidate = ipv4Candidate ?? idx
                             }
@@ -1369,6 +1395,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                         if !isUnspecified && !isLoopback && !isLinkLocal {
                             let idx = if_nametoindex(name)
                             if idx > 0 {
+                                allLive.insert(idx)
                                 if name == "pdp_ip0" { pdp0Candidate = pdp0Candidate ?? idx }
                                 ipv6Candidate = ipv6Candidate ?? idx
                             }
@@ -1378,7 +1405,11 @@ final class RustV4Tunnel: @unchecked Sendable {
             }
             ptr = current.pointee.ifa_next
         }
-        return pdp0Candidate ?? ipv4Candidate ?? ipv6Candidate
+        return (pdp0Candidate ?? ipv4Candidate ?? ipv6Candidate, allLive)
+    }
+
+    private static func activeCellularInterfaceIndex() -> UInt32? {
+        liveCellularInterfaces().preferred
     }
 
     private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount) throws -> String {

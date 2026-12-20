@@ -625,6 +625,68 @@ fn probe_physical_network_is_ipv6_only() -> bool {
     !has_phys_v4 && has_phys_v6
 }
 
+/// Scans `getifaddrs` for a live physical interface (`en*` or `pdp_ip*`, never `utun*`/`lo*`)
+/// that is UP+RUNNING with a routable IPv4 or global IPv6 address, excluding `exclude_if`.
+fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return None;
+    }
+    let mut en0_idx: Option<u32> = None;
+    let mut en_other_idx: Option<u32> = None;
+    let mut pdp0_idx: Option<u32> = None;
+    let mut pdp_other_idx: Option<u32> = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        let flags = ifa.ifa_flags as i32;
+        if (flags & libc::IFF_UP) == 0
+            || (flags & libc::IFF_RUNNING) == 0
+            || ifa.ifa_addr.is_null()
+            || ifa.ifa_name.is_null()
+        {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        let is_en = name.starts_with("en");
+        let is_pdp = name.starts_with("pdp_ip");
+        if !is_en && !is_pdp {
+            continue;
+        }
+        let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+        let routable = if family == libc::AF_INET {
+            let sin = unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let ip4 = Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            !ip4.is_loopback() && !ip4.is_link_local() && !ip4.is_unspecified()
+        } else if family == libc::AF_INET6 {
+            let sin6 = unsafe { std::ptr::read_unaligned(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            let ip6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            (ip6.segments()[0] & 0xe000) == 0x2000
+        } else {
+            false
+        };
+        if !routable {
+            continue;
+        }
+        let idx = unsafe { libc::if_nametoindex(ifa.ifa_name) };
+        if idx == 0 || idx == exclude_if {
+            continue;
+        }
+        if name == "en0" {
+            en0_idx = Some(idx);
+        } else if is_en && en_other_idx.is_none() {
+            en_other_idx = Some(idx);
+        } else if name == "pdp_ip0" {
+            pdp0_idx = Some(idx);
+        } else if is_pdp && pdp_other_idx.is_none() {
+            pdp_other_idx = Some(idx);
+        }
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    en0_idx.or(en_other_idx).or(pdp0_idx).or(pdp_other_idx)
+}
+
 /// Returns cached IPv6-only 5G/NAT64 detection, probing `getifaddrs` only when invalidated
 /// (on `ReconnectUdp`, `SwitchEndpoint`, interface errors, or periodic `nat_gc_tick`).
 #[inline]
@@ -858,8 +920,24 @@ async fn connect_and_handshake_tunnel_udp_he(
     let SocketAddr::V4(v4) = target else {
         let sock = match connect_udp_raw(target, effective_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await {
             Ok(s) => s,
-            Err(_) if effective_if > 0 && !is_global_mode => {
-                connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await?
+            Err(first_err) if effective_if > 0 => {
+                if let Some(alt_if) = detect_live_physical_if_index(effective_if) {
+                    match connect_udp_raw(target, alt_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await {
+                        Ok(s) => {
+                            ACTIVE_PHYSICAL_IF_INDEX.store(alt_if, Ordering::Relaxed);
+                            invalidate_nat64_cache();
+                            s
+                        }
+                        Err(_) if !is_global_mode => {
+                            connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await?
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else if !is_global_mode {
+                    connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await?
+                } else {
+                    return Err(first_err);
+                }
             }
             Err(e) => return Err(e),
         };
@@ -884,19 +962,47 @@ async fn connect_and_handshake_tunnel_udp_he(
         connect_udp_raw(target, effective_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
         connect_udp_raw(v6_target, effective_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
     );
+    let err_v4 = res_v4.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+    let err_v6 = res_v6.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
     let (mut sock_v4, mut sock_v6) = (res_v4.ok(), res_v6.ok());
-    if sock_v4.is_none() && sock_v6.is_none() && effective_if > 0 && !is_global_mode {
-        let (fb_v4, fb_v6) = tokio::join!(
-            connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
-            connect_udp_raw(v6_target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
-        );
-        sock_v4 = fb_v4.ok();
-        sock_v6 = fb_v6.ok();
+    let mut alt_diag = String::new();
+    if sock_v4.is_none() && sock_v6.is_none() && effective_if > 0 {
+        // First fallback (loop-free in both global & split modes): switch to another live physical interface
+        // (e.g. pdp_ip1 or en0 when pdp_ip0 just tore down during Wi-Fi <-> Cellular handover).
+        if let Some(alt_if) = detect_live_physical_if_index(effective_if) {
+            let (alt_v4, alt_v6) = tokio::join!(
+                connect_udp_raw(target, alt_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
+                connect_udp_raw(v6_target, alt_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
+            );
+            let alt_e4 = alt_v4.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
+            sock_v4 = alt_v4.ok();
+            sock_v6 = alt_v6.ok();
+            if sock_v4.is_some() || sock_v6.is_some() {
+                ACTIVE_PHYSICAL_IF_INDEX.store(alt_if, Ordering::Relaxed);
+                invalidate_nat64_cache();
+            } else {
+                alt_diag = format!(" alt_if={alt_if}({alt_e4})");
+            }
+        }
+        // Second fallback: split mode tries unbound v4+v6; global mode tries unbound exact IPv4 endpoint only
+        // (safe because PacketTunnelProvider explicitly places the WARP endpoint IPv4/32 in excludedRoutes).
+        if sock_v4.is_none() && sock_v6.is_none() {
+            if !is_global_mode {
+                let (fb_v4, fb_v6) = tokio::join!(
+                    connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
+                    connect_udp_raw(v6_target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
+                );
+                sock_v4 = fb_v4.ok();
+                sock_v6 = fb_v6.ok();
+            } else {
+                sock_v4 = connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await.ok();
+            }
+        }
     }
     if sock_v4.is_none() && sock_v6.is_none() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
-            "both ipv4 and nat64 ipv6 udp connect failed",
+            format!("both ipv4 and nat64 ipv6 udp connect failed (if={effective_if} v4={err_v4} v6={err_v6}{alt_diag})"),
         ));
     }
 
@@ -3423,7 +3529,9 @@ async fn run_engine_loop(
                         }
                         if seq == rebind_seq && !is_primary_anytls && !is_sleeping {
                             warp_udp = None;
-                            stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                            if post_rebind_retry_count == 0 || post_rebind_retry_count % 3 == 0 {
+                                stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
+                            }
                             push_error_log(&error_logs, &error_throttle, start_instant, "udp_rebind", format!("rebind {addr}: {err}"));
                             if post_rebind_retry_count < 6 {
                                 let delay_ms = match post_rebind_retry_count {
