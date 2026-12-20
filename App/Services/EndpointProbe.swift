@@ -23,12 +23,14 @@ enum EndpointProbe {
 
     static func run(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
                     bindInterface: String? = nil,
+                    isExpensiveNetwork: Bool = false,
                     progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
-        try await AppProbeCore.shared.use { try await scan(journal: journal, account: account, settings: settings, bindInterface: bindInterface, progress: progress) }
+        try await AppProbeCore.shared.use { try await scan(journal: journal, account: account, settings: settings, bindInterface: bindInterface, isExpensiveNetwork: isExpensiveNetwork, progress: progress) }
     }
 
     private static func scan(journal: OptimizationJournal, account: WARPAccount, settings: UserSettings,
         bindInterface: String? = nil,
+        isExpensiveNetwork: Bool = false,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
         let tier = settings.strength
         let deadline = now + Double(tier.budgetSeconds)
@@ -39,7 +41,7 @@ enum EndpointProbe {
         var waves = 0
         var didResetCursorForSupplement = state.didResetCursorForSupplement ?? false
         var consecutiveSocketUnavailable = 0
-        var throttledWaveMode = false
+        var waveController = AdaptiveWaveController(isCellular: isExpensiveNetwork)
         let minimumDesiredNodes = min(3, targetCount)
         while state.completed.count < targetCount {
             try Task.checkCancellation()
@@ -62,7 +64,8 @@ enum EndpointProbe {
             do {
                 guard now < deadline else { throw BudgetReached() }
                 if state.pending.isEmpty || (waves == 1 && state.pending.count < targetCount && !remaining.isEmpty) {
-                    let udpBatchSize = min(throttledWaveMode ? 16 : 64, remaining.count)
+                    let profile = waveController.currentProfile
+                    let udpBatchSize = min(profile.batchSize, remaining.count)
                     let rawBatch = Array(remaining.prefix(udpBatchSize))
                     var excludedIDs = Set(state.completed.map(\.endpoint.id))
                     excludedIDs.formUnion(state.pending.map(\.id))
@@ -83,10 +86,10 @@ enum EndpointProbe {
                         udpMatches = try await FastHandshakeScreener.screen(
                             endpoints: nodes,
                             account: account,
-                            timeout: min(throttledWaveMode ? 2.2 : 1.8, max(0.9, deadline - now)),
+                            timeout: min(profile.timeoutSeconds, max(0.9, deadline - now)),
                             maxWinners: max(targetCount * 2, 12),
                             bindInterface: bindInterface,
-                            pacingMicroseconds: throttledWaveMode ? 4000 : 200
+                            pacingMicroseconds: profile.pacingMicroseconds
                         )
                     } catch let err as FastHandshakeScreener.ScreeningUnavailableError {
                         consecutiveSocketUnavailable += 1
@@ -100,7 +103,7 @@ enum EndpointProbe {
                     try Task.checkCancellation()
                     let passed = udpMatches.map(\.endpoint)
                     let ms = Int((now - waveStart) * 1000)
-                    Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms", process: "probe")
+                    Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms tier=\(profile.tier) pacing=\(profile.pacingMicroseconds)us", process: "probe")
                     if passed.isEmpty && ms < 25 {
                         consecutiveSocketUnavailable += 1
                         if consecutiveSocketUnavailable >= 3 {
@@ -110,15 +113,9 @@ enum EndpointProbe {
                         continue
                     }
                     consecutiveSocketUnavailable = 0
-                    if passed.isEmpty && ms >= 500 {
-                        // Router/ISP UDP flood rate-limit detected on high-concurrency wave:
-                        // back off to 16-node paced waves and briefly let NAT/route tables settle.
-                        throttledWaveMode = true
-                        if now + 0.5 < deadline {
-                            try await Task.sleep(for: .milliseconds(350))
-                        }
-                    } else if !passed.isEmpty {
-                        throttledWaveMode = false
+                    let needsCooldown = waveController.recordWave(tested: nodes.count, passed: passed.count, elapsedMs: ms)
+                    if needsCooldown && now + 0.5 < deadline {
+                        try await Task.sleep(for: .milliseconds(350))
                     }
                     try await journal.advance(waveSize: rawBatch.count, passed: passed)
                     waves += 1

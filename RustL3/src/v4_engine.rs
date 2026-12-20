@@ -5355,11 +5355,11 @@ async fn run_engine_loop(
                                     stats.proxy_tx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                                     if last_expired_handshake.elapsed() >= Duration::from_secs(2) {
                                         last_expired_handshake = Instant::now();
-                                        stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
-                                        push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                         if !rebind_in_flight && last_auto_rebind.elapsed() >= Duration::from_secs(5) {
                                             trigger_auto_rebind = true;
                                         } else {
+                                            stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                            push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                             let mut hs = [0u8; 256];
                                             if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, true) {
                                                 send_awg_handshake_preamble_try(sock, cfg.is_awg);
@@ -6088,11 +6088,11 @@ async fn run_engine_loop(
                                     stats.proxy_tx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
                                     if last_expired_handshake.elapsed() >= Duration::from_secs(2) {
                                         last_expired_handshake = Instant::now();
-                                        stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
-                                        push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                         if !rebind_in_flight && last_auto_rebind.elapsed() >= Duration::from_secs(5) {
                                             trigger_auto_rebind = true;
                                         } else {
+                                            stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                            push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                             let mut hs = [0u8; 256];
                                             if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, true) {
                                                 send_awg_handshake_preamble_try(sock, cfg.is_awg);

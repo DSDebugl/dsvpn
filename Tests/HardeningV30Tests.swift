@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.60")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.63")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -845,5 +845,111 @@ final class HardeningV30Tests: XCTestCase {
         let data = try JSONEncoder().encode(legacy)
         let decoded = try JSONDecoder().decode(TunnelRuntimeTelemetry.self, from: data)
         XCTAssertNil(decoded.restoredHealth(for: sid, now: base))
+    }
+
+    func testAdaptiveWaveControllerTiersAndHysteresis() {
+        // Wi-Fi starts at Tier 0 (64, 200us)
+        var wifi = AdaptiveWaveController(isCellular: false)
+        XCTAssertEqual(wifi.currentProfile.tier, 0)
+        XCTAssertEqual(wifi.currentProfile.batchSize, 64)
+
+        // 0 passed with elapsed >= 500ms drops 2 tiers -> Tier 2 (16) and requests cooldown
+        XCTAssertTrue(wifi.recordWave(tested: 64, passed: 0, elapsedMs: 900))
+        XCTAssertEqual(wifi.currentProfile.tier, 2)
+        XCTAssertEqual(wifi.currentProfile.batchSize, 16)
+
+        // Single healthy wave (>= 25%) does NOT step back up yet (hysteresis = 2)
+        XCTAssertFalse(wifi.recordWave(tested: 16, passed: 6, elapsedMs: 300))
+        XCTAssertEqual(wifi.currentProfile.tier, 2)
+
+        // Second consecutive healthy wave steps up by 1 -> Tier 1 (32)
+        XCTAssertFalse(wifi.recordWave(tested: 16, passed: 5, elapsedMs: 280))
+        XCTAssertEqual(wifi.currentProfile.tier, 1)
+
+        // Cellular starts at Tier 1 (32) and never steps above Tier 1
+        var cell = AdaptiveWaveController(isCellular: true)
+        XCTAssertEqual(cell.currentProfile.tier, 1)
+        XCTAssertFalse(cell.recordWave(tested: 32, passed: 16, elapsedMs: 250))
+        XCTAssertFalse(cell.recordWave(tested: 32, passed: 16, elapsedMs: 250))
+        XCTAssertEqual(cell.currentProfile.tier, 1)
+
+        // Low pass rate (< 10%) drops 1 tier -> Tier 2
+        XCTAssertFalse(cell.recordWave(tested: 32, passed: 2, elapsedMs: 400))
+        XCTAssertEqual(cell.currentProfile.tier, 2)
+
+        // Negative passed must clamp to 0 and back off safely
+        XCTAssertTrue(cell.recordWave(tested: 16, passed: -5, elapsedMs: 600))
+        XCTAssertEqual(cell.currentProfile.tier, 3)
+    }
+
+    func testNodeDegradationTrackerGuardsAndEscalation() {
+        var tracker = NodeDegradationTracker()
+        tracker.recordHandoverOrWake(bootNow: 100.0)
+
+        // Within 12s post-handover grace window -> must not trigger
+        let graceSample = NodeDegradationSample(
+            bootNow: 108.0, endpointKey: "wg:1.2.3.4:443", isAnyTLS: false,
+            proxyRxPackets: 0, proxyRxBytes: 0, wgHandshakeFailures: 5,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        XCTAssertEqual(tracker.evaluate(sample: graceSample, autoFailoverEnabled: true, physicalNetworkSatisfied: true), .none)
+
+        // Anchor at t=120
+        let anchor = NodeDegradationSample(
+            bootNow: 120.0, endpointKey: "wg:1.2.3.4:443", isAnyTLS: false,
+            proxyRxPackets: 10, proxyRxBytes: 2048, wgHandshakeFailures: 0,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        XCTAssertEqual(tracker.evaluate(sample: anchor, autoFailoverEnabled: true, physicalNetworkSatisfied: true), .none)
+
+        // WG handshake failure burst (+3 within 20s, 0 RX delta) -> direct stage2Failover
+        let burst = NodeDegradationSample(
+            bootNow: 132.0, endpointKey: "wg:1.2.3.4:443", isAnyTLS: false,
+            proxyRxPackets: 10, proxyRxBytes: 2048, wgHandshakeFailures: 3,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        if case .stage2Failover = tracker.evaluate(sample: burst, autoFailoverEnabled: true, physicalNetworkSatisfied: true) {
+            // expected
+        } else {
+            XCTFail("Expected direct stage2Failover on WG handshake failure burst")
+        }
+
+        // Disabled autoFailover must never trigger
+        let anytlsAnchor = NodeDegradationSample(
+            bootNow: 200.0, endpointKey: "glados:TW-01", isAnyTLS: true,
+            proxyRxPackets: 20, proxyRxBytes: 4096, wgHandshakeFailures: 0,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        XCTAssertEqual(tracker.evaluate(sample: anytlsAnchor, autoFailoverEnabled: true, physicalNetworkSatisfied: true), .none)
+        let breakerOpen = NodeDegradationSample(
+            bootNow: 205.0, endpointKey: "glados:TW-01", isAnyTLS: true,
+            proxyRxPackets: 20, proxyRxBytes: 4096, wgHandshakeFailures: 0,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: true, anytlsHandshakeFailures: 3
+        )
+        XCTAssertEqual(tracker.evaluate(sample: breakerOpen, autoFailoverEnabled: false, physicalNetworkSatisfied: true), .none)
+        if case .stage2Failover = tracker.evaluate(sample: breakerOpen, autoFailoverEnabled: true, physicalNetworkSatisfied: true) {
+            // expected
+        } else {
+            XCTFail("Expected direct stage2Failover when AnyTLS primary breaker is open with >=3 failures")
+        }
+
+        // Fresh tracker with bootNow < 12.0 (no prior handover) must NOT be suppressed by grace window
+        var fresh = NodeDegradationTracker()
+        let t1 = NodeDegradationSample(
+            bootNow: 2.0, endpointKey: "wg:1.2.3.4:443", isAnyTLS: false,
+            proxyRxPackets: 0, proxyRxBytes: 0, wgHandshakeFailures: 0,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        XCTAssertEqual(fresh.evaluate(sample: t1, autoFailoverEnabled: true, physicalNetworkSatisfied: true), .none)
+        let t2 = NodeDegradationSample(
+            bootNow: 6.0, endpointKey: "wg:1.2.3.4:443", isAnyTLS: false,
+            proxyRxPackets: 0, proxyRxBytes: 0, wgHandshakeFailures: 3,
+            dnsProxyTimeouts: 0, proxyErrors: 0, anytlsPrimaryBreakerOpen: false, anytlsHandshakeFailures: 0
+        )
+        if case .stage2Failover = fresh.evaluate(sample: t2, autoFailoverEnabled: true, physicalNetworkSatisfied: true) {
+            // expected
+        } else {
+            XCTFail("Expected fresh tracker without handover to evaluate immediately even when bootNow < 12s")
+        }
     }
 }

@@ -177,6 +177,11 @@ final class VPNModel {
         }
         return path.status == .satisfied && hasPhysical
     }
+
+    /// Synchronous check for expensive/cellular physical paths so UDP screening starts at a carrier-safe wave size.
+    var isCurrentPhysicalPathExpensive: Bool {
+        pathMonitor?.currentPath.isExpensive ?? false
+    }
     @ObservationIgnored var lastRestoredVerifyFailureUptime: TimeInterval = 0
     var restoredVerifyFailCount = 0
     var isCheckingRestoredTunnelHealth = false

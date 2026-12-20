@@ -734,11 +734,11 @@ struct WatchdogFailedEndpointTable: Sendable {
 
     mutating func pruneExpired(now: TimeInterval) {
         entries = entries.filter { id, ts in
-            now - ts < cooldown(for: id)
+            now >= ts && (now - ts) < cooldown(for: id)
         }
         let decayWindow = max(ttl * 2, 1_200)
         lastFailureAt = lastFailureAt.filter { _, ts in
-            now - ts < decayWindow
+            now >= ts && (now - ts) < decayWindow
         }
         failureCounts = failureCounts.filter { id, _ in
             entries[id] != nil || lastFailureAt[id] != nil
@@ -774,7 +774,7 @@ struct WatchdogFailedEndpointTable: Sendable {
 
     func activeIDs(now: TimeInterval, excluding excludedID: String? = nil) -> [String] {
         entries.compactMap { id, ts in
-            guard now - ts < cooldown(for: id), id != excludedID else { return nil }
+            guard now >= ts, (now - ts) < cooldown(for: id), id != excludedID else { return nil }
             return id
         }
     }
@@ -801,6 +801,31 @@ struct WatchdogFailedEndpointTable: Sendable {
         }
         // Prefer an endpoint on a different UDP port to bypass single-port QoS/UDP blackholing.
         return candidates.first(where: { $0.port != current.port }) ?? candidates.first
+    }
+
+    /// Selects the best AnyTLS failover candidate without mutating cooldown state for `currentID`,
+    /// so callers can commit `markFailed([currentID], ...)` only after the switch actually succeeds.
+    func peekFailoverAnyTLSNode(
+        in nodes: [AnyTLSNode],
+        currentID: String,
+        latencies: [String: Int],
+        now: TimeInterval
+    ) -> (node: AnyTLSNode, exhaustedHealthyPool: Bool)? {
+        let isCoolingDown: (String) -> Bool = { id in
+            guard let ts = entries[id] else { return false }
+            return now >= ts && (now - ts) < cooldown(for: id)
+        }
+        let healthy = nodes.filter { $0.id != currentID && !isCoolingDown($0.id) }
+        let pool = healthy.isEmpty ? nodes.filter { $0.id != currentID } : healthy
+        guard let best = pool.min(by: { lhs, rhs in
+            let lLat = latencies[lhs.id].flatMap { $0 > 0 ? $0 : nil } ?? Int.max
+            let rLat = latencies[rhs.id].flatMap { $0 > 0 ? $0 : nil } ?? Int.max
+            if lLat != rLat { return lLat < rLat }
+            return lhs.id < rhs.id
+        }) else {
+            return nil
+        }
+        return (best, healthy.isEmpty)
     }
 
     mutating func selectFailoverAnyTLSNode(
@@ -1073,5 +1098,227 @@ enum RestoredTunnelFastPathPolicy {
         guard !health.txStalled else { return false }
         guard health.proxyRxPackets > 0 else { return false }
         return health.lastRxAgeMs < maxFreshRxAgeMs
+    }
+}
+
+// MARK: - Adaptive UDP Screening Wave Controller
+
+struct AdaptiveWaveProfile: Equatable, Sendable {
+    let tier: Int
+    let batchSize: Int
+    let pacingMicroseconds: Int
+    let timeoutSeconds: TimeInterval
+}
+
+/// Smooth 4-tier adaptive concurrency controller with hysteresis for `FastHandshakeScreener`.
+/// Starts at Tier 1 (32) on cellular to avoid carrier UDP burst rate-limiting, drops smoothly on
+/// high packet loss, and requires 2 consecutive healthy waves before stepping back up.
+struct AdaptiveWaveController: Equatable, Sendable {
+    static let profiles: [AdaptiveWaveProfile] = [
+        AdaptiveWaveProfile(tier: 0, batchSize: 64, pacingMicroseconds: 200, timeoutSeconds: 1.8),
+        AdaptiveWaveProfile(tier: 1, batchSize: 32, pacingMicroseconds: 1_000, timeoutSeconds: 2.0),
+        AdaptiveWaveProfile(tier: 2, batchSize: 16, pacingMicroseconds: 3_500, timeoutSeconds: 2.2),
+        AdaptiveWaveProfile(tier: 3, batchSize: 8, pacingMicroseconds: 8_000, timeoutSeconds: 2.6),
+    ]
+
+    let isCellular: Bool
+    private(set) var tierIndex: Int
+    private(set) var consecutiveHealthyWaves: Int = 0
+
+    init(isCellular: Bool) {
+        self.isCellular = isCellular
+        self.tierIndex = isCellular ? 1 : 0
+    }
+
+    var minTierIndex: Int { isCellular ? 1 : 0 }
+    var maxTierIndex: Int { Self.profiles.count - 1 }
+    var currentProfile: AdaptiveWaveProfile { Self.profiles[tierIndex] }
+
+    /// Updates tier based on observed wave outcome and returns whether a brief settle cooldown is recommended.
+    @discardableResult
+    mutating func recordWave(tested: Int, passed: Int, elapsedMs: Int) -> Bool {
+        guard tested > 0 else { return false }
+        let safePassed = max(0, min(passed, tested))
+        if safePassed == 0 && elapsedMs >= 500 {
+            consecutiveHealthyWaves = 0
+            tierIndex = min(maxTierIndex, tierIndex + 2)
+            return true
+        }
+        let passRate = Double(safePassed) / Double(tested)
+        if safePassed > 0 && passRate < 0.10 {
+            consecutiveHealthyWaves = 0
+            tierIndex = min(maxTierIndex, tierIndex + 1)
+            return false
+        }
+        if passRate >= 0.25 {
+            consecutiveHealthyWaves += 1
+            if consecutiveHealthyWaves >= 2 {
+                consecutiveHealthyWaves = 0
+                tierIndex = max(minTierIndex, tierIndex - 1)
+            }
+        } else {
+            consecutiveHealthyWaves = 0
+        }
+        return false
+    }
+}
+
+// MARK: - Weak-Network / Node Degradation Auto-Failover Policy
+
+struct NodeDegradationSample: Equatable, Sendable {
+    let bootNow: TimeInterval
+    let endpointKey: String
+    let isAnyTLS: Bool
+    let proxyRxPackets: UInt64
+    let proxyRxBytes: UInt64
+    let wgHandshakeFailures: UInt64
+    let dnsProxyTimeouts: UInt64
+    let proxyErrors: UInt64
+    let anytlsPrimaryBreakerOpen: Bool
+    let anytlsHandshakeFailures: UInt64
+}
+
+enum NodeDegradationDecision: Equatable, Sendable {
+    case none
+    case stage1Rebuild(reason: String)
+    case stage2Failover(reason: String)
+}
+
+/// Evaluates sustained handshake failures, open AnyTLS circuit breakers, and high proxy timeout
+/// degradation while enforcing post-handover grace windows and failover rate limits.
+struct NodeDegradationTracker: Equatable, Sendable {
+    static let postHandoverGraceSeconds: TimeInterval = 12.0
+    static let handshakeWindowSeconds: TimeInterval = 20.0
+    static let timeoutWindowSeconds: TimeInterval = 30.0
+    static let maxFailoversPerWindow: Int = 3
+    static let failoverWindowSeconds: TimeInterval = 180.0
+
+    private var trackedEndpointKey: String?
+    private var windowStartBoot: TimeInterval = 0
+    private var baseProxyRxPackets: UInt64 = 0
+    private var baseProxyRxBytes: UInt64 = 0
+    private var baseWgHandshakeFailures: UInt64 = 0
+    private var baseDnsProxyTimeouts: UInt64 = 0
+    private var baseProxyErrors: UInt64 = 0
+    private var baseAnytlsHandshakeFailures: UInt64 = 0
+    private var consecutiveTimeoutWindows: Int = 0
+    private var stage1RebuildAttemptedForDegradation: Bool = false
+    private(set) var lastHandoverOrWakeBoot: TimeInterval = 0
+    private var recentFailoverBoots: [TimeInterval] = []
+
+    mutating func reset(preservingHandoverGrace: Bool = false) {
+        trackedEndpointKey = nil
+        windowStartBoot = 0
+        baseProxyRxPackets = 0
+        baseProxyRxBytes = 0
+        baseWgHandshakeFailures = 0
+        baseDnsProxyTimeouts = 0
+        baseProxyErrors = 0
+        baseAnytlsHandshakeFailures = 0
+        consecutiveTimeoutWindows = 0
+        stage1RebuildAttemptedForDegradation = false
+        if !preservingHandoverGrace {
+            lastHandoverOrWakeBoot = 0
+            recentFailoverBoots.removeAll(keepingCapacity: true)
+        }
+    }
+
+    mutating func recordHandoverOrWake(bootNow: TimeInterval) {
+        lastHandoverOrWakeBoot = bootNow
+        reset(preservingHandoverGrace: true)
+    }
+
+    mutating func evaluate(
+        sample: NodeDegradationSample,
+        autoFailoverEnabled: Bool,
+        physicalNetworkSatisfied: Bool
+    ) -> NodeDegradationDecision {
+        guard autoFailoverEnabled, physicalNetworkSatisfied, sample.bootNow.isFinite else {
+            return .none
+        }
+        if lastHandoverOrWakeBoot > 0 {
+            if sample.bootNow < lastHandoverOrWakeBoot {
+                lastHandoverOrWakeBoot = sample.bootNow
+            }
+            guard sample.bootNow - lastHandoverOrWakeBoot >= Self.postHandoverGraceSeconds else {
+                return .none
+            }
+        }
+        recentFailoverBoots.removeAll { sample.bootNow < $0 || (sample.bootNow - $0) > Self.failoverWindowSeconds }
+        if recentFailoverBoots.count >= Self.maxFailoversPerWindow {
+            return .none
+        }
+
+        if trackedEndpointKey != sample.endpointKey || windowStartBoot <= 0 || sample.bootNow < windowStartBoot {
+            anchorWindow(to: sample)
+            return .none
+        }
+
+        if sample.proxyRxPackets < baseProxyRxPackets
+            || sample.proxyRxBytes < baseProxyRxBytes
+            || sample.wgHandshakeFailures < baseWgHandshakeFailures
+            || sample.dnsProxyTimeouts < baseDnsProxyTimeouts
+            || sample.proxyErrors < baseProxyErrors
+            || sample.anytlsHandshakeFailures < baseAnytlsHandshakeFailures {
+            anchorWindow(to: sample)
+            return .none
+        }
+
+        let elapsed = sample.bootNow - windowStartBoot
+        let rxPktsDelta = sample.proxyRxPackets - baseProxyRxPackets
+        let rxBytesDelta = sample.proxyRxBytes - baseProxyRxBytes
+        let wgFailDelta = sample.wgHandshakeFailures - baseWgHandshakeFailures
+        let dnsToDelta = sample.dnsProxyTimeouts - baseDnsProxyTimeouts
+        let proxyErrDelta = sample.proxyErrors - baseProxyErrors
+        let anytlsFailDelta = sample.anytlsHandshakeFailures - baseAnytlsHandshakeFailures
+
+        // Fast-path A: sustained protocol handshake failure or open AnyTLS breaker -> direct Stage 2 failover.
+        if !sample.isAnyTLS && elapsed <= Self.handshakeWindowSeconds && wgFailDelta >= 3 && rxPktsDelta == 0 {
+            recentFailoverBoots.append(sample.bootNow)
+            anchorWindow(to: sample)
+            return .stage2Failover(reason: "wg_handshake_fail_burst(\(wgFailDelta))")
+        }
+        if sample.isAnyTLS && sample.anytlsPrimaryBreakerOpen && anytlsFailDelta >= 3 {
+            recentFailoverBoots.append(sample.bootNow)
+            anchorWindow(to: sample)
+            return .stage2Failover(reason: "anytls_breaker_open(\(anytlsFailDelta))")
+        }
+
+        // Fast-path B: sustained high proxy DNS timeouts / proxy errors despite keepalive packets.
+        if elapsed >= 15.0 {
+            let highTimeoutDegraded = (dnsToDelta >= 4 || (sample.isAnyTLS && proxyErrDelta >= 8)) && rxBytesDelta < 1024
+            if highTimeoutDegraded {
+                consecutiveTimeoutWindows += 1
+                anchorWindow(to: sample, preservingDegradationStreak: true)
+                if consecutiveTimeoutWindows >= 2 {
+                    if !stage1RebuildAttemptedForDegradation {
+                        stage1RebuildAttemptedForDegradation = true
+                        return .stage1Rebuild(reason: "proxy_timeout_degraded(dnsTo=\(dnsToDelta),err=\(proxyErrDelta))")
+                    } else {
+                        recentFailoverBoots.append(sample.bootNow)
+                        anchorWindow(to: sample)
+                        return .stage2Failover(reason: "proxy_timeout_persistent(dnsTo=\(dnsToDelta),err=\(proxyErrDelta))")
+                    }
+                }
+            } else if elapsed >= Self.timeoutWindowSeconds || rxBytesDelta >= 4096 {
+                anchorWindow(to: sample)
+            }
+        }
+        return .none
+    }
+
+    private mutating func anchorWindow(to sample: NodeDegradationSample, preservingDegradationStreak: Bool = false) {
+        trackedEndpointKey = sample.endpointKey
+        windowStartBoot = sample.bootNow
+        baseProxyRxPackets = sample.proxyRxPackets
+        baseProxyRxBytes = sample.proxyRxBytes
+        baseWgHandshakeFailures = sample.wgHandshakeFailures
+        baseDnsProxyTimeouts = sample.dnsProxyTimeouts
+        baseProxyErrors = sample.proxyErrors
+        baseAnytlsHandshakeFailures = sample.anytlsHandshakeFailures
+        if !preservingDegradationStreak {
+            consecutiveTimeoutWindows = 0
+            stage1RebuildAttemptedForDegradation = false
+        }
     }
 }

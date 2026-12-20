@@ -29,16 +29,18 @@ actor MihomoOptimizer: NodeOptimizing {
     private let caches: NodeCacheStore
     private let userInitiated: Bool
     private let bindInterface: String?
+    private let isExpensiveNetwork: Bool
     let configuration: UserSettings
     init(family: IPAddressFamily = .ipv4, settings: UserSettings? = nil,
         checkpoints: any OptimizationCheckpointStoring = OptimizationCheckpointStore(),
         caches: NodeCacheStore = NodeCacheStore(), userInitiated: Bool = false,
-        bindInterface: String? = nil) {
+        bindInterface: String? = nil, isExpensiveNetwork: Bool = false) {
         var value = settings ?? UserSettings(); value.addressFamily = family; configuration = value
         self.checkpoints = checkpoints
         self.caches = caches
         self.userInitiated = userInitiated
         self.bindInterface = bindInterface
+        self.isExpensiveNetwork = isExpensiveNetwork
     }
     func optimize(account: WARPAccount, previous: NodeCache?,
         progress: @escaping @Sendable (PreparationUpdate) async -> Void) async throws -> [ProbeResult] {
@@ -63,7 +65,7 @@ actor MihomoOptimizer: NodeOptimizing {
         let publish: @Sendable (PreparationUpdate) async -> Void = { await journal.publish($0, to: progress) }
         await publish(.progress(initial.progress))
         for result in initial.completed { await publish(.sample(result)) }
-        let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, bindInterface: bindInterface, progress: publish)
+        let measured = try await EndpointProbe.run(journal: journal, account: account, settings: config, bindInterface: bindInterface, isExpensiveNetwork: isExpensiveNetwork, progress: publish)
         guard !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()

@@ -96,6 +96,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var watchdogConsecutiveZeroRxFailovers: Int = 0
     private var watchdogLastZeroRxFailoverBootTime: TimeInterval = 0
     private var watchdogFailedEndpoints = WatchdogFailedEndpointTable(ttl: PacketTunnelProvider.watchdogFailedTTL, useExponentialBackoff: true)
+    private var degradationTracker = NodeDegradationTracker()
     private var controlObserverRegistered = false
     private var controlObserverToken: Unmanaged<ControlObserverBox>?
     private var pendingControlEnvelopes: [TunnelControlEnvelope] = []
@@ -686,7 +687,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStage1RebuiltForStall = false
             watchdogStage1HistoryEndpointID = ""
             watchdogStage1RebuildUptimes.removeAll(keepingCapacity: false)
-            watchdogFailedEndpoints.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
+            watchdogFailedEndpoints.reset(); degradationTracker.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
+            lastTelemetrySaveUptime = 0
+            lastTelemetrySavedHadProxyRx = false
 
             let engine = RustV4Tunnel(provider: self)
             let anytlsHandlerGen = self.lifecycleGeneration
@@ -702,6 +705,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         }
                     }
                     self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+                    self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
                 }
             }
             engine.configureMTU(mtu)
@@ -797,6 +801,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                 }
                                 self.nativeL3?.configurePrivacy(preferences: self.preferences)
                                 self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+                                self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
                                 if let h = self.nativeL3?.healthSnapshot() {
                                     let now = ProcessInfo.processInfo.systemUptime
                                     if self.watchdogStallSinceUptime == nil || h.proxyRxPackets > self.watchdogLastRxPackets || h.proxyRxBytes > self.watchdogLastRxBytes {
@@ -938,7 +943,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 watchdogStage1RebuiltForStall = false
                 watchdogStage1HistoryEndpointID = ""
                 watchdogStage1RebuildUptimes.removeAll(keepingCapacity: false)
-                watchdogFailedEndpoints.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
+                watchdogFailedEndpoints.reset(); degradationTracker.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
+                lastTelemetrySaveUptime = 0
+                lastTelemetrySavedHadProxyRx = false
                 if let initialFailed = config["failedEndpointIDs"] as? [String], !initialFailed.isEmpty {
                     watchdogFailedEndpoints.markFailed(initialFailed, now: Self.monotonicBootSeconds(), excluding: endpoint.id)
                 }
@@ -956,6 +963,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             }
                         }
                         self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+                        self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
                     }
                 }
                 engine.configureMTU(mtu)
@@ -1049,6 +1057,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                     }
                                     self.nativeL3?.configurePrivacy(preferences: self.preferences)
                                     self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+                                    self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
                                     if let h = self.nativeL3?.healthSnapshot() {
                                         let now = ProcessInfo.processInfo.systemUptime
                                         if self.watchdogStallSinceUptime == nil || h.proxyRxPackets > self.watchdogLastRxPackets || h.proxyRxBytes > self.watchdogLastRxBytes {
@@ -1216,6 +1225,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         watchdogLastTxActivityUptime = 0
         watchdogStage1RebuiltForStall = false
         watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+        degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
         lastPathStatus = defaultPath?.status ?? .satisfied
         let desiredMTU = effectiveTunnelMTU(for: preferences, isCellular: phys.isExpensive)
         if lastPathExpensive != phys.isExpensive || appliedMTU != desiredMTU {
@@ -1313,8 +1323,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         // 4. In-extension blackhole watchdog (TX rising + 0 RX for >= 15s pure-TX / 10s transport error / 7s post-wake / 2s fast transport fail -> auto-failover)
         let health = nativeL3.healthSnapshot()
-        checkBlackholeWatchdog(health: health)
-        recordPeriodicHealthIfNeeded(nativeL3: nativeL3, uiViewerActive: logViewerActive || statsViewerActive)
+        let errStats = nativeL3.errorStats()
+        let cachedAnyTLSOutbounds: [AnyTLSOutboundMetrics]? = {
+            guard activeGLaDOSNode != nil,
+                  let raw = nativeL3.anytlsMetricsJSON(),
+                  let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode([AnyTLSOutboundMetrics].self, from: data)
+        }()
+        checkBlackholeWatchdog(health: health, errStats: errStats, anytlsOutbounds: cachedAnyTLSOutbounds)
+        recordPeriodicHealthIfNeeded(
+            nativeL3: nativeL3,
+            uiViewerActive: logViewerActive || statsViewerActive,
+            health: health,
+            errStats: errStats,
+            cachedAnyTLSOutbounds: cachedAnyTLSOutbounds
+        )
 
         // 5. Adaptive timer scaling: 2s when active or UI viewer open, 15s when idle in background
         let desiredInterval = (health.isRecentlyActive || logViewerActive || statsViewerActive) ? 2_000 : 15_000
@@ -1544,9 +1567,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
-    private func recordPeriodicHealthIfNeeded(nativeL3: RustV4Tunnel, uiViewerActive: Bool) {
+    private func recordPeriodicHealthIfNeeded(
+        nativeL3: RustV4Tunnel,
+        uiViewerActive: Bool,
+        health: RustV4Tunnel.HealthSnapshot? = nil,
+        errStats preloadedErrStats: RustV4Tunnel.EngineErrorStats? = nil,
+        cachedAnyTLSOutbounds: [AnyTLSOutboundMetrics]? = nil
+    ) {
         let now = ProcessInfo.processInfo.systemUptime
-        let errStats = nativeL3.errorStats()
+        let errStats = preloadedErrStats ?? nativeL3.errorStats()
         let rssBytes = Self.processMemoryFootprint()
         let rssMB = rssBytes / 1_048_576
         if !errStats.txStalled {
@@ -1571,7 +1600,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             Diagnostics.record("tunnel memory high rss=\(rssMB)MiB trimmed", process: "tunnel")
         }
         let telemetryInterval: TimeInterval = uiViewerActive ? 5.0 : 15.0
-        let health = nativeL3.healthSnapshot()
+        let health = health ?? nativeL3.healthSnapshot()
         let firstProxyRxArrived = !lastTelemetrySavedHadProxyRx && health.proxyRxPackets > 0
         if firstProxyRxArrived || (now - lastTelemetrySaveUptime) >= telemetryInterval {
             lastTelemetrySaveUptime = now
@@ -1580,7 +1609,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
             let exactRssMiB = Double(rssBytes) / 1_048_576.0
             let ep = activeGLaDOSNode.map { "glados:\($0.tag)" } ?? runtimeState?.effectiveEndpointID ?? "-" 
-            let outbounds: [AnyTLSOutboundMetrics] = {
+            let outbounds: [AnyTLSOutboundMetrics] = cachedAnyTLSOutbounds ?? {
                 guard let raw = nativeL3.anytlsMetricsJSON(),
                       let data = raw.data(using: .utf8),
                       let decoded = try? JSONDecoder().decode([AnyTLSOutboundMetrics].self, from: data) else {
@@ -1900,7 +1929,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                 self.watchdogStallSinceUptime = nil
                                 self.watchdogLastTxActivityUptime = 0
                                 self.watchdogStage1RebuiltForStall = false
-                                self.watchdogFailedEndpoints.clear(targetNode.id); self.watchdogConsecutiveZeroRxFailovers = 0; self.watchdogLastZeroRxFailoverBootTime = 0
+                                self.watchdogFailedEndpoints.clear(targetNode.id); self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds()); self.watchdogConsecutiveZeroRxFailovers = 0; self.watchdogLastZeroRxFailoverBootTime = 0
                                 self.finishApplyingSettingsOrSwitching()
                                 Diagnostics.record("control switch_anytls seq=\(seq) node=glados:\(targetNode.tag) ips=\(resolvedIPs.count)", process: "tunnel")
                                 self.writeControlAckIfCurrent(seq: seq, success: true, error: nil)
@@ -1989,7 +2018,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         watchdogLastZeroRxFailoverBootTime = now
     }
 
-    private func checkBlackholeWatchdog(health: RustV4Tunnel.HealthSnapshot) {
+    private func checkBlackholeWatchdog(
+        health: RustV4Tunnel.HealthSnapshot,
+        errStats: RustV4Tunnel.EngineErrorStats? = nil,
+        anytlsOutbounds: [AnyTLSOutboundMetrics]? = nil
+    ) {
         guard !isSleeping, !isNetworkSuspended,
               let current = runtimeState,
               livePhysicalNetworkState().satisfied else {
@@ -2004,6 +2037,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
+            degradationTracker.reset(preservingHandoverGrace: true)
             return
         }
         guard !isApplyingSettingsOrSwitching, !isSettingsOutcomeBlocked() else {
@@ -2016,6 +2050,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if !hasClearedRapidStartFailures, let startedAt = started, Date().timeIntervalSince(startedAt) >= 20.0 {
             hasClearedRapidStartFailures = true
             clearRapidStartFailures()
+        }
+        if evaluateNodeDegradationIfNeeded(health: health, current: current, errStats: errStats, anytlsOutbounds: anytlsOutbounds) {
+            return
         }
         // P1-8: Drive blackhole detection strictly from upstream proxy (WARP/AnyTLS) counters
         // so local Fake-IP DNS replies, lwIP RSTs, or direct split traffic cannot mask a dead upstream.
@@ -2185,6 +2222,91 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    /// Evaluates sustained weak-network / node degradation (handshake failure bursts, open AnyTLS breaker,
+    /// or persistent proxy DNS/error timeouts even when keepalive packets trickle through).
+    private func evaluateNodeDegradationIfNeeded(
+        health: RustV4Tunnel.HealthSnapshot,
+        current: ActiveTunnelState,
+        errStats preloadedErrStats: RustV4Tunnel.EngineErrorStats? = nil,
+        anytlsOutbounds preloadedOutbounds: [AnyTLSOutboundMetrics]? = nil
+    ) -> Bool {
+        guard preferences.autoFailover else { return false }
+        let bootNow = Self.monotonicBootSeconds()
+        let errStats = preloadedErrStats ?? nativeL3?.errorStats() ?? .zero
+        var anytlsBreakerOpen = false
+        var anytlsHandshakeFailures: UInt64 = 0
+        if let gladosNode = activeGLaDOSNode {
+            let outbounds: [AnyTLSOutboundMetrics] = preloadedOutbounds ?? {
+                guard let raw = nativeL3?.anytlsMetricsJSON(),
+                      let data = raw.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode([AnyTLSOutboundMetrics].self, from: data) else {
+                    return []
+                }
+                return decoded
+            }()
+            let primary = outbounds.first(where: { $0.label == gladosNode.tag }) ?? outbounds.first
+            if let primary {
+                anytlsBreakerOpen = primary.breakerState.lowercased() == "open"
+                anytlsHandshakeFailures = primary.handshakeFailures ?? 0
+            }
+        }
+        let sample = NodeDegradationSample(
+            bootNow: bootNow,
+            endpointKey: current.effectiveEndpointID,
+            isAnyTLS: activeGLaDOSNode != nil,
+            proxyRxPackets: health.proxyRxPackets,
+            proxyRxBytes: health.proxyRxBytes,
+            wgHandshakeFailures: health.wgHandshakeFailures,
+            dnsProxyTimeouts: errStats.dnsProxyTimeouts,
+            proxyErrors: health.proxyErrors,
+            anytlsPrimaryBreakerOpen: anytlsBreakerOpen,
+            anytlsHandshakeFailures: anytlsHandshakeFailures
+        )
+        switch degradationTracker.evaluate(
+            sample: sample,
+            autoFailoverEnabled: preferences.autoFailover,
+            physicalNetworkSatisfied: true
+        ) {
+        case .none:
+            return false
+        case .stage1Rebuild(let reason):
+            let now = ProcessInfo.processInfo.systemUptime
+            let endpointKey = current.effectiveEndpointID
+            if watchdogStage1HistoryEndpointID != endpointKey {
+                watchdogStage1HistoryEndpointID = endpointKey
+                watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
+            }
+            watchdogStage1RebuildUptimes.removeAll { bootNow - $0 > 180.0 }
+            watchdogStage1RebuiltForStall = true
+            watchdogStage1RebuildUptimes.append(bootNow)
+            watchdogStallSinceUptime = now
+            watchdogLastTxActivityUptime = now
+            watchdogTxAtStallStart = health.proxyTxPackets
+            watchdogTxBytesAtStallStart = health.proxyTxBytes
+            watchdogUdpErrorsAtStallStart = health.udpIOErrors
+            watchdogWgHandshakeFailuresAtStallStart = health.wgHandshakeFailures
+            watchdogProxyErrorsAtStallStart = health.proxyErrors
+            watchdogLastTxPackets = health.proxyTxPackets
+            watchdogLastTxBytes = health.proxyTxBytes
+            watchdogLastUdpIOErrors = health.udpIOErrors
+            watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
+            watchdogLastProxyErrors = health.proxyErrors
+            nativeL3?.reconnectForWake(reason: "degradation-stage1", isExpensive: livePhysicalNetworkState().isExpensive, forceRebind: true)
+            Diagnostics.record("watchdog degradation stage-1 rebuild endpoint=\(endpointKey) reason=\(reason) recent=\(watchdogStage1RebuildUptimes.count)", process: "tunnel")
+            return true
+        case .stage2Failover(let reason):
+            watchdogStage1RebuiltForStall = false
+            watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
+            Diagnostics.record("watchdog degradation stage-2 failover endpoint=\(current.effectiveEndpointID) reason=\(reason)", process: "tunnel")
+            if let gladosNode = activeGLaDOSNode {
+                performAnyTLSInExtensionFailover(now: bootNow, currentNode: gladosNode, currentState: current)
+            } else {
+                performInExtensionFailover(now: bootNow, current: current)
+            }
+            return true
+        }
+    }
+
     private func performAnyTLSInExtensionFailover(
         now: TimeInterval,
         currentNode: AnyTLSNode,
@@ -2195,8 +2317,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let store = GLaDOSSubscriptionStore()
         let nodes = store.allNodes()
         let savedLatencies = store.loadLatencies()
-        guard let nextNode = watchdogFailedEndpoints.selectFailoverAnyTLSNode(
-            in: nodes,
+        watchdogFailedEndpoints.pruneExpired(now: now)
+        let sameGroupNodes: [AnyTLSNode] = store.resolvedGroups()
+            .first(where: { $0.nodes.contains(where: { $0.id == currentNode.id }) })?.nodes ?? []
+        let hasHealthySameGroupBackup = sameGroupNodes.contains {
+            $0.id != currentNode.id && watchdogFailedEndpoints.entries[$0.id] == nil
+        }
+        let candidatePool = hasHealthySameGroupBackup ? sameGroupNodes : nodes
+        guard let pick = watchdogFailedEndpoints.peekFailoverAnyTLSNode(
+            in: candidatePool,
             currentID: currentNode.id,
             latencies: savedLatencies,
             now: now
@@ -2214,6 +2343,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             nativeL3.reconnectForWake(reason: "anytls-single-node-blackhole", isExpensive: livePhysicalNetworkState().isExpensive)
             return
         }
+        let nextNode = pick.node
+        let exhaustedHealthyPool = pick.exhaustedHealthyPool
         watchdogStallSinceUptime = nil
         watchdogLastTxActivityUptime = 0
         let expectedCurrentID = currentNode.id
@@ -2289,9 +2420,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             l3.configureMTU(mtu)
                             self.appliedMTU = mtu
                             let switchNow = Self.monotonicBootSeconds()
-                            self.watchdogFailedEndpoints.touchFailed(currentNode.id, now: switchNow)
+                            if exhaustedHealthyPool {
+                                self.watchdogFailedEndpoints.reset()
+                            }
+                            self.watchdogFailedEndpoints.markFailed([currentNode.id], now: switchNow)
                             self.watchdogLastFailoverUptime = switchNow
                             self.watchdogPostWakeGraceUptime = nil
+                            self.degradationTracker.recordHandoverOrWake(bootNow: switchNow)
                             self.recordZeroRxFailover(now: switchNow)
                             self.installedSettings = nextPlan.settings
                             self.activeRouteMode = nextPlan.mode
@@ -2393,6 +2528,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 self.watchdogFailedEndpoints.touchFailed(currentID, now: switchNow)
                 self.watchdogLastFailoverUptime = switchNow
                 self.watchdogPostWakeGraceUptime = nil
+                self.degradationTracker.recordHandoverOrWake(bootNow: switchNow)
                 self.recordZeroRxFailover(now: switchNow)
                 self.postTunnelAlert(
                     key: "failover_switched",
@@ -3047,7 +3183,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         watchdogStallSinceUptime = nil
         watchdogLastTxActivityUptime = 0
         watchdogPostWakeGraceUptime = nil
-        watchdogFailedEndpoints.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
+        watchdogFailedEndpoints.reset(); degradationTracker.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
         lastProcessedControlSeq = 0
         lastSwitchAnyTLSControlSeq = 0
         lastReportedErrorStats = .zero
@@ -3421,6 +3557,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             self.watchdogStallSinceUptime = nil
                             self.watchdogLastTxActivityUptime = 0
                             self.watchdogStage1RebuiltForStall = false
+                            self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
                         }
                         self.activeAccount = account
                         self.installedSettings = target
@@ -3491,6 +3628,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+            degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
             guard let engine = nativeL3 else {
                 Diagnostics.record("device wake (no-engine)", process: "tunnel")
                 return
