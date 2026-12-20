@@ -179,6 +179,7 @@ final class VPNModel {
     }
     @ObservationIgnored var lastRestoredVerifyFailureUptime: TimeInterval = 0
     var restoredVerifyFailCount = 0
+    var isCheckingRestoredTunnelHealth = false
     @ObservationIgnored var rapidDisconnectTimestamps: [TimeInterval] = []
     var preparingApp = false
     @ObservationIgnored var lastPreparedUptime: TimeInterval = 0
@@ -331,6 +332,7 @@ final class VPNModel {
     var displayedVPNStatus: NEVPNStatus {
         if authorizingVPN && !active { return .connecting }
         if systemConnected && !connected {
+            if isCheckingRestoredTunnelHealth && !restoredVerificationDegraded { return .connected }
             return restoredVerificationDegraded ? .reasserting : .connecting
         }
         return status
@@ -365,7 +367,7 @@ final class VPNModel {
     var statusLabel: String {
         if switching { return "正在切换" }
         if !isPhysicalNetworkSatisfied && systemConnected { return "等待网络" }
-        if systemConnected && !connected && !authorizingVPN && !restoredVerificationDegraded { return "正在验证" }
+        if systemConnected && !connected && !authorizingVPN && !restoredVerificationDegraded && !isCheckingRestoredTunnelHealth { return "正在验证" }
         switch displayedVPNStatus {
         case .connected: return isPhysicalNetworkSatisfied ? "已连接" : "等待网络"
         case .connecting: return "正在连接"
@@ -808,6 +810,7 @@ final class VPNModel {
         watchdog.stop()
         stopTrafficPolling()
         stopNetworkPathMonitor()
+        isCheckingRestoredTunnelHealth = false
         cancelSilentRestoredVerification()
         restoredVerifyRetryToken = UUID()
         restoredVerifyRetryTask?.cancel()
@@ -849,6 +852,7 @@ final class VPNModel {
         preparationTask?.cancel()
         measurementTask?.cancel()
         connectionTask?.cancel()
+        isCheckingRestoredTunnelHealth = false
         cancelSilentRestoredVerification()
         switchingTaskToken = UUID()
         switchingTask?.cancel()

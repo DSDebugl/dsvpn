@@ -147,6 +147,8 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var sameExpensiveHandoverWork: DispatchWorkItem?
     private var lastSameExpensiveReconnectUptime: TimeInterval = 0
     private var lastPathMonitorRebindUptime: TimeInterval = 0
+    private var lastPathMonitorRebindUdpErrors: UInt64 = 0
+    private var lastPathMonitorRebindRxPackets: UInt64 = 0
     private var physicalInterfaceChangeHandler: ((Bool) -> Void)?
     private static func monotonicBootSeconds() -> TimeInterval {
         let ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
@@ -263,7 +265,6 @@ final class RustV4Tunnel: @unchecked Sendable {
                            latestIdx > 0, latestIdx != prevDispatched,
                            (now - self.lastSameExpensiveReconnectUptime) >= minCooldown {
                             self.lastSameExpensiveReconnectUptime = now
-                            self.lastPathMonitorRebindUptime = now
                             self.lastWakeRebindBootSeconds = now
                             self.lastDispatchedIfIndex = latestIdx
                             self.errorStatsStallSinceMs = nil
@@ -281,6 +282,13 @@ final class RustV4Tunnel: @unchecked Sendable {
                     }
                     self.lock.unlock()
                     if shouldReconnect, let handle = reconnectHandle {
+                        var stBefore = DSVPNV4Stats()
+                        dsvpn_v4_get_stats(handle.ptr, &stBefore)
+                        self.lock.lock()
+                        self.lastPathMonitorRebindUptime = now
+                        self.lastPathMonitorRebindUdpErrors = stBefore.udp_io_errors
+                        self.lastPathMonitorRebindRxPackets = stBefore.rx_packets
+                        self.lock.unlock()
                         let tag = isTierChange ? "cross-tier interface change" : "same-tier interface change"
                         Diagnostics.record("\(tag) if=\(prevDispatched)->\(reconnectIdx) exp=\(monExpensive)", process: "tunnel")
                         _ = dsvpn_v4_reconnect_udp(handle.ptr, reconnectIdx)
@@ -485,6 +493,9 @@ final class RustV4Tunnel: @unchecked Sendable {
         lastObservedRxBootSeconds = nil
         lastObservedRxPacketsForBoot = 0
         lastWakeRebindBootSeconds = 0
+        lastPathMonitorRebindUptime = 0
+        lastPathMonitorRebindUdpErrors = 0
+        lastPathMonitorRebindRxPackets = 0
         lock.unlock()
 
         oldHandle?.invalidateCallback()
@@ -515,6 +526,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         suppressedSameIfWakeCount = 0
         lastDispatchedIfIndex = 0
         lastPathMonitorRebindUptime = 0
+        lastPathMonitorRebindUdpErrors = 0
+        lastPathMonitorRebindRxPackets = 0
         lastSameExpensiveReconnectUptime = 0
         physicalInterfaceChangeHandler = nil
         let oldHandle = engineHandle
@@ -553,6 +566,9 @@ final class RustV4Tunnel: @unchecked Sendable {
         lastObservedRxBootSeconds = nil
         lastObservedRxPacketsForBoot = 0
         lastWakeRebindBootSeconds = 0
+        lastPathMonitorRebindUptime = 0
+        lastPathMonitorRebindUdpErrors = 0
+        lastPathMonitorRebindRxPackets = 0
         lock.unlock()
     }
 
@@ -564,6 +580,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
         let recentPathRebind = (now - lastPathMonitorRebindUptime) < 3.0
+        let pmBaselineUdpErr = lastPathMonitorRebindUdpErrors
+        let pmBaselineRxPkts = lastPathMonitorRebindRxPackets
         lock.unlock()
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
@@ -573,8 +591,13 @@ final class RustV4Tunnel: @unchecked Sendable {
         let idx = currentInterfaceIndex(isExpensive: isExpensive)
         recordDispatchedIfIndex(idx)
         if reason == "interfaceSwitch" && !forceRebind && prevIdx == idx && idx > 0 && recentPathRebind {
-            Diagnostics.record("tunnel reconnect reason=\(reason) if=\(prevIdx)->\(idx) exp=\(isExpensive.map(String.init) ?? "auto") rebind=deduped", process: "tunnel")
-            return
+            var stNow = DSVPNV4Stats()
+            dsvpn_v4_get_stats(handle.ptr, &stNow)
+            let pathRebindHealthy = stNow.udp_io_errors == pmBaselineUdpErr && stNow.rx_packets > pmBaselineRxPkts
+            if pathRebindHealthy {
+                Diagnostics.record("tunnel reconnect reason=\(reason) if=\(prevIdx)->\(idx) exp=\(isExpensive.map(String.init) ?? "auto") rebind=deduped", process: "tunnel")
+                return
+            }
         }
         lock.lock()
         lastWakeRebindBootSeconds = now
@@ -741,6 +764,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             lastObservedRxBootSeconds = nil
             lastObservedRxPacketsForBoot = 0
             lastWakeRebindBootSeconds = 0
+            lastPathMonitorRebindUptime = 0
+            lastPathMonitorRebindUdpErrors = 0
+            lastPathMonitorRebindRxPackets = 0
             lock.unlock()
         }
         return rc

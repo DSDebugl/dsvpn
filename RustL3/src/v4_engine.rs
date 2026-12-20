@@ -3425,6 +3425,17 @@ async fn run_engine_loop(
                             warp_udp = None;
                             stats.udp_io_errors.fetch_add(1, Ordering::Relaxed);
                             push_error_log(&error_logs, &error_throttle, start_instant, "udp_rebind", format!("rebind {addr}: {err}"));
+                            if post_rebind_retry_count < 6 {
+                                let delay_ms = match post_rebind_retry_count {
+                                    0 => 400,
+                                    1 => 900,
+                                    2 => 1800,
+                                    3 => 3000,
+                                    _ => 5000,
+                                };
+                                post_rebind_rx_baseline = stats.rx_packets.load(Ordering::Relaxed);
+                                post_rebind_verify_deadline = Some(Instant::now() + Duration::from_millis(delay_ms));
+                            }
                         }
                         if let Some(tx_ack) = ack {
                             let _ = tx_ack.try_send(-1);
@@ -4051,22 +4062,24 @@ async fn run_engine_loop(
             _ = wg_tick.tick(), if !is_sleeping && tunn.is_some() => {
                 if !is_sleeping {
                     let mut trigger_auto_rebind = false;
-                    if !is_primary_anytls && warp_udp.is_none() && !rebind_in_flight && last_auto_rebind.elapsed() >= Duration::from_secs(3) {
-                        invalidate_nat64_cache();
-                        trigger_auto_rebind = true;
-                    } else if let Some(deadline) = post_rebind_verify_deadline {
-                        if stats.rx_packets.load(Ordering::Relaxed) > post_rebind_rx_baseline {
+                    if let Some(deadline) = post_rebind_verify_deadline {
+                        if warp_udp.is_some() && stats.rx_packets.load(Ordering::Relaxed) > post_rebind_rx_baseline {
                             post_rebind_verify_deadline = None;
                             post_rebind_retry_count = 0;
                         } else if Instant::now() >= deadline {
                             post_rebind_verify_deadline = None;
                             if !is_primary_anytls && !rebind_in_flight {
-                                stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                if warp_udp.is_some() {
+                                    stats.wg_handshake_failures.fetch_add(1, Ordering::Relaxed);
+                                }
                                 post_rebind_retry_count = post_rebind_retry_count.saturating_add(1);
                                 invalidate_nat64_cache();
                                 trigger_auto_rebind = true;
                             }
                         }
+                    } else if !is_primary_anytls && warp_udp.is_none() && !rebind_in_flight && last_auto_rebind.elapsed() >= Duration::from_secs(3) {
+                        invalidate_nat64_cache();
+                        trigger_auto_rebind = true;
                     }
                     if let (Some(ref mut t), Some(ref sock)) = (&mut tunn, &warp_udp) {
                         match t.update_timers(&mut wg_enc_buf) {

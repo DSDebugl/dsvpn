@@ -552,6 +552,7 @@ extension VPNModel {
     }
 
     func clearConnectionVerification() {
+        isCheckingRestoredTunnelHealth = false
         cancelSilentRestoredVerification()
         verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil; connectedAt = nil
         stopTrafficPolling()
@@ -886,8 +887,14 @@ extension VPNModel {
 
     func verifyRestoredTunnel() {
         guard foreground, hasLoadedVPNStatus, isPhysicalNetworkSatisfied, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil, silentVerifyTask == nil,
-              (runtimeState != nil || (manager?.connection as? NETunnelProviderSession) != nil) else { return }
+              (runtimeState != nil || (manager?.connection as? NETunnelProviderSession) != nil) else {
+            if connectionTask == nil {
+                isCheckingRestoredTunnelHealth = false
+            }
+            return
+        }
         if restoredVerifyFailCount > 0 {
+            isCheckingRestoredTunnelHealth = false
             let cooldown = restoredVerifyFailCount == 1
                 ? 3.0
                 : min(60.0, 8.0 * pow(2.0, Double(min(restoredVerifyFailCount - 1, 3))))
@@ -917,6 +924,7 @@ extension VPNModel {
         connectionTask = Task { [weak self] in
             guard let self else { return }
             defer {
+                self.isCheckingRestoredTunnelHealth = false
                 if self.connectionTaskToken == connToken {
                     self.connectionTask = nil
                 }
@@ -954,6 +962,7 @@ extension VPNModel {
                 if let runtime = runtimeState,
                    let liveHealth,
                    RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: liveHealth, restoredVerifyFailCount: restoredVerifyFailCount) {
+                    isCheckingRestoredTunnelHealth = false
                     verifiedRuntime = runtime
                     connectedAt = manager?.connection.connectedDate ?? runtime.startedAt
                     if connectionLocation == nil {
@@ -961,11 +970,18 @@ extension VPNModel {
                     }
                     errorMessage = nil
                     message = "隧道已建立"
+                    Diagnostics.record("restored fast-path connected rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets)", process: "app")
                     scheduleRoutingSync()
                     updateWatchdog()
                     updateTrafficPolling()
                     startSilentRestoredVerification(for: runtime)
                     return
+                }
+                isCheckingRestoredTunnelHealth = false
+                let fallbackLabel = statusLabel
+                if lastLoggedVPNStatusLabel != fallbackLabel {
+                    lastLoggedVPNStatusLabel = fallbackLabel
+                    Diagnostics.record("VPN status=\(fallbackLabel)", process: "app")
                 }
                 try await performRestoredVerificationProbe(runtime: runtimeState)
             } catch {
@@ -1154,6 +1170,13 @@ extension VPNModel {
                     selected = WARPEndpoint.placeholder(for: settings)
                 }
             }
+        }
+        if hasLoadedVPNStatus && systemConnected && !connected && restoredVerifyFailCount == 0 && runtimeState != nil
+            && !switching && !measuring && !stoppingConnection && !userInitiatedDisconnect && !authorizingVPN
+            && isPhysicalNetworkSatisfied && foreground && connectionTask == nil && silentVerifyTask == nil {
+            isCheckingRestoredTunnelHealth = true
+        } else if connectionTask == nil {
+            isCheckingRestoredTunnelHealth = false
         }
         if old != status {
             let currentStatusLabel = statusLabel
