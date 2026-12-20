@@ -873,6 +873,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let rssMB = Self.processMemoryFootprint() / 1_048_576
             Diagnostics.record("tunnel started core=Rust-lwIP-V4-AnyTLS mtu=\(mtu) node=\(node.tag) routing=\(preferences.routing.mode.rawValue) route=\(routePlan.mode.summary) included=\(routePlan.includedCount) excluded=\(routePlan.excludedCount) rss=\(rssMB)MiB", process: "tunnel")
             completionHandler(nil)
+            let activeNodeID = node.id
+            DispatchQueue.global(qos: .utility).async {
+                let store = GLaDOSSubscriptionStore()
+                let sameGroup = store.resolvedGroups()
+                    .first(where: { $0.nodes.contains(where: { $0.id == activeNodeID }) })?.nodes ?? []
+                let backupHosts = Array(Set(sameGroup.filter { $0.id != activeNodeID }.prefix(3).map(\.server)))
+                for host in backupHosts {
+                    TunnelNetworkSettings.resolveServerIPsAsync(
+                        host,
+                        timeout: 2.0,
+                        forceRefresh: false,
+                        callbackQueue: DispatchQueue.global(qos: .utility)
+                    ) { _ in }
+                }
+            }
         } catch {
             recordRapidStartFailure()
             cleanup()
@@ -1191,7 +1206,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         return (false, lastPathExpensive ?? (defaultPath?.isExpensive ?? false))
     }
 
-    @discardableResult
     private func handlePhysicalTierChange(isExpensive: Bool, generation: UInt64) {
         queue.async { [weak self] in
             guard let self, self.lifecycleGeneration == generation, !self.isSleeping else { return }
@@ -1248,6 +1262,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    @discardableResult
     private func resumeIfSuspendedWithLivePhysicalNetwork(reason: String) -> Bool {
         guard !isSleeping, (isNetworkSuspended || isEngineSleeping), let nativeL3 else { return false }
         let phys = livePhysicalNetworkState()
@@ -2408,9 +2423,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let trimmedNextHost = nextNode.server.trimmingCharacters(in: .whitespacesAndNewlines)
             let isLiteralNextIP = IPAddressFamily.ipv4.contains(trimmedNextHost) || IPAddressFamily.ipv6.contains(trimmedNextHost)
             guard isLiteralNextIP || !resolvedIPs.isEmpty else {
-                self.watchdogFailedEndpoints.markFailed([nextNode.id], now: Self.monotonicBootSeconds())
-                Diagnostics.record("in-extension AnyTLS failover aborted: dns_unresolved host=\(trimmedNextHost)", process: "tunnel")
-                scheduleCascadeRetry()
+                // DNS resolution failure (especially in global mode during handover or primary outage)
+                // reflects local DNS reachability rather than a broken backup node; do not blacklist
+                // healthy backup nodes or cascade-poison the entire group.
+                Diagnostics.record("in-extension AnyTLS failover deferred: dns_unresolved host=\(trimmedNextHost)", process: "tunnel")
+                nativeL3.reconnectForWake(reason: "anytls-failover-dns-recover", isExpensive: self.livePhysicalNetworkState().isExpensive)
                 return
             }
             guard !self.isSettingsOutcomeBlocked() else {

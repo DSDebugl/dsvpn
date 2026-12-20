@@ -568,7 +568,7 @@ pub(crate) fn invalidate_nat64_cache() {
     PHYSICAL_IPV6_ONLY_CACHE.store(0, Ordering::Release);
 }
 
-static ACTIVE_PHYSICAL_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub(crate) static ACTIVE_PHYSICAL_IF_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn probe_physical_network_is_ipv6_only() -> bool {
     let active_if = ACTIVE_PHYSICAL_IF_INDEX.load(Ordering::Relaxed);
@@ -627,7 +627,7 @@ fn probe_physical_network_is_ipv6_only() -> bool {
 
 /// Scans `getifaddrs` for a live physical interface (`en*` or `pdp_ip*`, never `utun*`/`lo*`)
 /// that is UP+RUNNING with a routable IPv4 or global IPv6 address, excluding `exclude_if`.
-fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
+pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
         return None;
@@ -811,7 +811,7 @@ async fn connect_dns_udp(target: SocketAddr, if_index: u32) -> std::io::Result<U
     connect_udp_with_buffers(target, if_index, 16 * 1024, 16 * 1024, None).await
 }
 
-fn is_interface_send_error(err: &std::io::Error) -> bool {
+pub(crate) fn is_interface_send_error(err: &std::io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(libc::ENOBUFS)
