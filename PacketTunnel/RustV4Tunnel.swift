@@ -145,11 +145,13 @@ final class RustV4Tunnel: @unchecked Sendable {
     private let pathMonitor = NWPathMonitor()
     private let pathMonitorQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).RustV4Tunnel.pathMonitor", qos: .utility)
     private var sameExpensiveHandoverWork: DispatchWorkItem?
+    private var satisfiedResumeWork: DispatchWorkItem?
     private var lastSameExpensiveReconnectUptime: TimeInterval = 0
     private var lastPathMonitorRebindUptime: TimeInterval = 0
     private var lastPathMonitorRebindUdpErrors: UInt64 = 0
     private var lastPathMonitorRebindRxPackets: UInt64 = 0
     private var physicalInterfaceChangeHandler: ((Bool) -> Void)?
+    private var physicalPathSatisfiedHandler: ((Bool) -> Void)?
     private static func monotonicBootSeconds() -> TimeInterval {
         let ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         if ns > 0 {
@@ -239,6 +241,26 @@ final class RustV4Tunnel: @unchecked Sendable {
             self.monitorUsesCellular = usesCell
             self.lock.unlock()
 
+            if path.status != .satisfied {
+                self.satisfiedResumeWork?.cancel()
+                self.satisfiedResumeWork = nil
+            } else if isRunningNow && isSleepingNow && activeIdx > 0 {
+                self.satisfiedResumeWork?.cancel()
+                let resumeWork = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let shouldNotify = self.running && self.sleeping && self.monitorPathSatisfied
+                    let exp = self.monitorIsExpensive
+                    let handler = self.physicalPathSatisfiedHandler
+                    self.lock.unlock()
+                    if shouldNotify {
+                        handler?(exp)
+                    }
+                }
+                self.satisfiedResumeWork = resumeWork
+                self.pathMonitorQueue.asyncAfter(deadline: .now() + .milliseconds(300), execute: resumeWork)
+            }
+
             let isTierChange = prevExpensive != path.isExpensive
             if isRunningNow && !isSleepingNow && path.status == .satisfied
                 && activeIdx > 0 && (activeIdx != prevActive || isTierChange) {
@@ -327,6 +349,8 @@ final class RustV4Tunnel: @unchecked Sendable {
     deinit {
         sameExpensiveHandoverWork?.cancel()
         sameExpensiveHandoverWork = nil
+        satisfiedResumeWork?.cancel()
+        satisfiedResumeWork = nil
         pathMonitor.cancel()
         stop()
     }
@@ -345,6 +369,12 @@ final class RustV4Tunnel: @unchecked Sendable {
     func setPhysicalInterfaceChangeHandler(_ handler: ((Bool) -> Void)?) {
         lock.lock()
         physicalInterfaceChangeHandler = handler
+        lock.unlock()
+    }
+
+    func setPhysicalPathSatisfiedHandler(_ handler: ((Bool) -> Void)?) {
+        lock.lock()
+        physicalPathSatisfiedHandler = handler
         lock.unlock()
     }
 
@@ -550,12 +580,15 @@ final class RustV4Tunnel: @unchecked Sendable {
         lastPathMonitorRebindRxPackets = 0
         lastSameExpensiveReconnectUptime = 0
         physicalInterfaceChangeHandler = nil
+        physicalPathSatisfiedHandler = nil
         let oldHandle = engineHandle
         engineHandle = nil
         lock.unlock()
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.satisfiedResumeWork?.cancel()
+            self?.satisfiedResumeWork = nil
         }
         oldHandle?.invalidateCallback()
         writeLock.lock()
@@ -610,7 +643,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let prevIdx = currentDispatchedIfIndex()
         let idx = currentInterfaceIndex(isExpensive: isExpensive)
         recordDispatchedIfIndex(idx)
-        if reason == "interfaceSwitch" && !forceRebind && prevIdx == idx && idx > 0 && recentPathRebind {
+        if (reason == "interfaceSwitch" || reason == "pathRecovered") && !forceRebind && prevIdx == idx && idx > 0 && recentPathRebind {
             var stNow = DSVPNV4Stats()
             dsvpn_v4_get_stats(handle.ptr, &stNow)
             let pathRebindHealthy = stNow.udp_io_errors == pmBaselineUdpErr && stNow.rx_packets > pmBaselineRxPkts
@@ -637,6 +670,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
             self?.sameExpensiveHandoverWork = nil
+            self?.satisfiedResumeWork?.cancel()
+            self?.satisfiedResumeWork = nil
         }
         if let handle = currentEngineHandle() {
             dsvpn_v4_set_sleep(handle.ptr, 1)

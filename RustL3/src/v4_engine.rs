@@ -1045,22 +1045,130 @@ async fn connect_and_handshake_tunnel_udp_he(
 
     let mut sent_v4 = false;
     let mut sent_v6 = false;
+    let mut send_err_v4 = String::new();
+    let mut send_err_v6 = String::new();
     if let Some(ref s4) = sock_v4 {
         send_awg_handshake_preamble(s4, cfg.is_awg).await;
-        if s4.send(&hs[..pkt_len]).await.is_ok() {
-            sent_v4 = true;
+        match s4.send(&hs[..pkt_len]).await {
+            Ok(_) => sent_v4 = true,
+            Err(e) => send_err_v4 = e.to_string(),
         }
     }
     if let Some(ref s6) = sock_v6 {
         send_awg_handshake_preamble(s6, cfg.is_awg).await;
-        if s6.send(&hs[..pkt_len]).await.is_ok() {
-            sent_v6 = true;
+        match s6.send(&hs[..pkt_len]).await {
+            Ok(_) => sent_v6 = true,
+            Err(e) => send_err_v6 = e.to_string(),
+        }
+    }
+    if !sent_v4 && !sent_v6 && effective_if > 0 {
+        // First send fallback (loop-free in both global & split modes): switch to another live physical
+        // interface when connect() succeeded just before the old interface tore down (EADDRNOTAVAIL).
+        if let Some(alt_if) = detect_live_physical_if_index(effective_if) {
+            let (alt_v4, alt_v6) = tokio::join!(
+                connect_udp_raw(target, alt_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
+                connect_udp_raw(v6_target, alt_if, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
+            );
+            let mut alt_se = String::new();
+            let alt_s4 = match alt_v4 {
+                Ok(s4) => {
+                    send_awg_handshake_preamble(&s4, cfg.is_awg).await;
+                    match s4.send(&hs[..pkt_len]).await {
+                        Ok(_) => {
+                            sent_v4 = true;
+                            Some(s4)
+                        }
+                        Err(e) => {
+                            alt_se = e.to_string();
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    alt_se = e.to_string();
+                    None
+                }
+            };
+            let alt_s6 = match alt_v6 {
+                Ok(s6) => {
+                    send_awg_handshake_preamble(&s6, cfg.is_awg).await;
+                    match s6.send(&hs[..pkt_len]).await {
+                        Ok(_) => {
+                            sent_v6 = true;
+                            Some(s6)
+                        }
+                        Err(e) => {
+                            if alt_se.is_empty() {
+                                alt_se = e.to_string();
+                            }
+                            None
+                        }
+                    }
+                }
+                Err(e) => {
+                    if alt_se.is_empty() {
+                        alt_se = e.to_string();
+                    }
+                    None
+                }
+            };
+            if sent_v4 || sent_v6 {
+                sock_v4 = alt_s4;
+                sock_v6 = alt_s6;
+                ACTIVE_PHYSICAL_IF_INDEX.store(alt_if, Ordering::Relaxed);
+                invalidate_nat64_cache();
+            } else {
+                alt_diag = format!(" alt_if={alt_if}({alt_se})");
+            }
+        }
+        // Second send fallback: split mode tries unbound v4+v6; global mode tries unbound exact IPv4
+        // endpoint only (safe via excludedRoutes, never unbound NAT64 IPv6).
+        if !sent_v4 && !sent_v6 {
+            if !is_global_mode {
+                let (fb_v4, fb_v6) = tokio::join!(
+                    connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)),
+                    connect_udp_raw(v6_target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
+                );
+                let fb_s4 = if let Ok(s4) = fb_v4 {
+                    send_awg_handshake_preamble(&s4, cfg.is_awg).await;
+                    if s4.send(&hs[..pkt_len]).await.is_ok() {
+                        sent_v4 = true;
+                        Some(s4)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let fb_s6 = if let Ok(s6) = fb_v6 {
+                    send_awg_handshake_preamble(&s6, cfg.is_awg).await;
+                    if s6.send(&hs[..pkt_len]).await.is_ok() {
+                        sent_v6 = true;
+                        Some(s6)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if sent_v4 || sent_v6 {
+                    sock_v4 = fb_s4;
+                    sock_v6 = fb_s6;
+                }
+            } else if let Ok(fb_s4) = connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await {
+                send_awg_handshake_preamble(&fb_s4, cfg.is_awg).await;
+                if fb_s4.send(&hs[..pkt_len]).await.is_ok() {
+                    sent_v4 = true;
+                    sock_v4 = Some(fb_s4);
+                    sock_v6 = None;
+                }
+            }
         }
     }
     if !sent_v4 && !sent_v6 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
-            "both ipv4 and nat64 ipv6 handshake send failed",
+            format!("both ipv4 and nat64 ipv6 handshake send failed (if={effective_if} v4={send_err_v4} v6={send_err_v6}{alt_diag})"),
         ));
     }
 
@@ -4171,6 +4279,7 @@ async fn run_engine_loop(
             _ = wg_tick.tick(), if !is_sleeping && tunn.is_some() => {
                 if !is_sleeping {
                     let mut trigger_auto_rebind = false;
+                    let mut drop_dead_udp = false;
                     if let Some(deadline) = post_rebind_verify_deadline {
                         if warp_udp.is_some() && stats.rx_packets.load(Ordering::Relaxed) > post_rebind_rx_baseline {
                             post_rebind_verify_deadline = None;
@@ -4208,9 +4317,12 @@ async fn run_engine_loop(
                                         if is_interface_send_error(e) {
                                             let step: u32 = if matches!(e.raw_os_error(), Some(libc::EADDRNOTAVAIL) | Some(libc::EPIPE) | Some(libc::ENETDOWN) | Some(libc::ENETUNREACH)) { 2 } else { 1 };
                                             udp_send_err_streak = udp_send_err_streak.saturating_add(step);
-                                            if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                            if udp_send_err_streak >= 2 {
+                                                drop_dead_udp = true;
                                                 invalidate_nat64_cache();
-                                                trigger_auto_rebind = true;
+                                                if last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                                    trigger_auto_rebind = true;
+                                                }
                                             }
                                         }
                                     }
@@ -4253,6 +4365,9 @@ async fn run_engine_loop(
                             }
                             _ => {}
                         }
+                    }
+                    if drop_dead_udp {
+                        warp_udp = None;
                     }
                     if trigger_auto_rebind && !rebind_in_flight {
                         udp_send_err_streak = 0;
@@ -5417,6 +5532,7 @@ async fn run_engine_loop(
                         continue;
                     }
                     let mut trigger_auto_rebind = false;
+                    let mut drop_dead_udp = false;
                     if !is_primary_anytls && warp_udp.is_none() {
                         stats.proxy_tx_packets.fetch_add(1, Ordering::Relaxed);
                         stats.proxy_tx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
@@ -5444,9 +5560,12 @@ async fn run_engine_loop(
                                     if is_interface_send_error(e) {
                                         let step: u32 = if matches!(e.raw_os_error(), Some(libc::EADDRNOTAVAIL) | Some(libc::EPIPE) | Some(libc::ENETDOWN) | Some(libc::ENETUNREACH)) { 2 } else { 1 };
                                         udp_send_err_streak = udp_send_err_streak.saturating_add(step);
-                                        if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                        if udp_send_err_streak >= 2 {
+                                            drop_dead_udp = true;
                                             invalidate_nat64_cache();
-                                            trigger_auto_rebind = true;
+                                            if last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                                trigger_auto_rebind = true;
+                                            }
                                         }
                                     }
                                 } else {
@@ -5495,6 +5614,9 @@ async fn run_engine_loop(
                             }
                             _ => {}
                         }
+                    }
+                    if drop_dead_udp {
+                        warp_udp = None;
                     }
                     if trigger_auto_rebind && !rebind_in_flight {
                         udp_send_err_streak = 0;
@@ -6150,6 +6272,7 @@ async fn run_engine_loop(
                     }
 
                     let mut trigger_auto_rebind = false;
+                    let mut drop_dead_udp = false;
                     if !is_primary_anytls && warp_udp.is_none() {
                         stats.proxy_tx_packets.fetch_add(1, Ordering::Relaxed);
                         stats.proxy_tx_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
@@ -6177,9 +6300,12 @@ async fn run_engine_loop(
                                     if is_interface_send_error(e) {
                                         let step: u32 = if matches!(e.raw_os_error(), Some(libc::EADDRNOTAVAIL) | Some(libc::EPIPE) | Some(libc::ENETDOWN) | Some(libc::ENETUNREACH)) { 2 } else { 1 };
                                         udp_send_err_streak = udp_send_err_streak.saturating_add(step);
-                                        if udp_send_err_streak >= 2 && last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                        if udp_send_err_streak >= 2 {
+                                            drop_dead_udp = true;
                                             invalidate_nat64_cache();
-                                            trigger_auto_rebind = true;
+                                            if last_auto_rebind.elapsed() >= Duration::from_secs(2) {
+                                                trigger_auto_rebind = true;
+                                            }
                                         }
                                     }
                                 } else {
@@ -6228,6 +6354,9 @@ async fn run_engine_loop(
                             }
                             _ => {}
                         }
+                    }
+                    if drop_dead_udp {
+                        warp_udp = None;
                     }
                     if trigger_auto_rebind && !rebind_in_flight {
                         udp_send_err_streak = 0;

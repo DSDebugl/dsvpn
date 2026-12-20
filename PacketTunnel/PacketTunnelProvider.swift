@@ -694,19 +694,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let engine = RustV4Tunnel(provider: self)
             let anytlsHandlerGen = self.lifecycleGeneration
             engine.setPhysicalInterfaceChangeHandler { [weak self] isExpensive in
-                self?.queue.async {
-                    guard let self, self.lifecycleGeneration == anytlsHandlerGen, !self.isSleeping else { return }
-                    let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: isExpensive)
-                    if self.lastPathExpensive != isExpensive || self.appliedMTU != desiredMTU {
-                        self.lastPathExpensive = isExpensive
-                        self.pendingNERouteRefresh = true
-                        if !self.isNetworkSuspended {
-                            self.drainNextPendingWorkIfIdle()
-                        }
-                    }
-                    self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
-                    self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
-                }
+                self?.handlePhysicalTierChange(isExpensive: isExpensive, generation: anytlsHandlerGen)
+            }
+            engine.setPhysicalPathSatisfiedHandler { [weak self] _ in
+                self?.handlePhysicalPathSatisfiedWhileSuspended(generation: anytlsHandlerGen)
             }
             engine.configureMTU(mtu)
             engine.configurePrivacy(preferences: preferences)
@@ -952,19 +943,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 let engine = RustV4Tunnel(provider: self)
                 let warpHandlerGen = self.lifecycleGeneration
                 engine.setPhysicalInterfaceChangeHandler { [weak self] isExpensive in
-                    self?.queue.async {
-                        guard let self, self.lifecycleGeneration == warpHandlerGen, !self.isSleeping else { return }
-                        let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: isExpensive)
-                        if self.lastPathExpensive != isExpensive || self.appliedMTU != desiredMTU {
-                            self.lastPathExpensive = isExpensive
-                            self.pendingNERouteRefresh = true
-                            if !self.isNetworkSuspended {
-                                self.drainNextPendingWorkIfIdle()
-                            }
-                        }
-                        self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
-                        self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
-                    }
+                    self?.handlePhysicalTierChange(isExpensive: isExpensive, generation: warpHandlerGen)
+                }
+                engine.setPhysicalPathSatisfiedHandler { [weak self] _ in
+                    self?.handlePhysicalPathSatisfiedWhileSuspended(generation: warpHandlerGen)
                 }
                 engine.configureMTU(mtu)
                 engine.configurePrivacy(preferences: preferences)
@@ -1210,6 +1192,62 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     @discardableResult
+    private func handlePhysicalTierChange(isExpensive: Bool, generation: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.lifecycleGeneration == generation, !self.isSleeping else { return }
+            let desiredMTU = self.effectiveTunnelMTU(for: self.preferences, isCellular: isExpensive)
+            let tierChanged = self.lastPathExpensive != isExpensive
+            let mtuChanged = self.appliedMTU != desiredMTU
+            self.watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+            self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
+            guard tierChanged || mtuChanged else { return }
+
+            self.lastPathExpensive = isExpensive
+            self.pathDebounceItem?.cancel()
+            self.pathDebounceItem = nil
+            TunnelNetworkSettings.invalidateDNSCache()
+            self.pendingNERouteRefresh = true
+
+            guard !self.isNetworkSuspended else { return }
+            let isAnyTLS = self.activeGLaDOSNode != nil
+            let needsSettingsRefresh = self.installedSettings == nil || mtuChanged || (self.preferences.doNotSetDNS && self.activeRouteMode == .global)
+
+            if needsSettingsRefresh, !self.isSettingsOutcomeBlocked(), !self.isApplyingSettingsOrSwitching {
+                self.pendingNERouteRefresh = false
+                let gen = self.lifecycleGeneration
+                self.refreshInstalledNERoutesIfIdle { [weak self] in
+                    guard let self, self.lifecycleGeneration == gen, !self.isSleeping, !self.isNetworkSuspended else { return }
+                    let modeTag = isAnyTLS ? "AnyTLS" : "WARP"
+                    Diagnostics.record("\(modeTag) network settings refresh completed on pathMonitor (mtu=\(self.appliedMTU ?? desiredMTU), pending=\(self.pendingNERouteRefresh)) exp=\(isExpensive)", process: "tunnel")
+                    if isAnyTLS {
+                        self.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+                            guard let self, self.lifecycleGeneration == gen, !self.isSleeping, !self.isNetworkSuspended else { return }
+                            self.nativeL3?.reconnectForWake(reason: "interfaceSwitch", isExpensive: isExpensive)
+                            self.nativeL3?.configurePrivacy(preferences: self.preferences)
+                        }
+                    }
+                }
+            } else {
+                if isAnyTLS {
+                    Diagnostics.record("AnyTLS path switched (pathMonitor) exp=\(isExpensive)", process: "tunnel")
+                    self.nativeL3?.reconnectForWake(reason: "interfaceSwitch", isExpensive: isExpensive)
+                    self.nativeL3?.configurePrivacy(preferences: self.preferences)
+                }
+                self.drainNextPendingWorkIfIdle()
+            }
+        }
+    }
+
+    private func handlePhysicalPathSatisfiedWhileSuspended(generation: UInt64) {
+        queue.async { [weak self] in
+            guard let self, self.lifecycleGeneration == generation, !self.isSleeping, !self.isApplyingSettingsOrSwitching else { return }
+            guard self.isNetworkSuspended || self.isEngineSleeping else { return }
+            if self.resumeIfSuspendedWithLivePhysicalNetwork(reason: "pathMonitor-resume") {
+                self.drainNextPendingWorkIfIdle()
+            }
+        }
+    }
+
     private func resumeIfSuspendedWithLivePhysicalNetwork(reason: String) -> Bool {
         guard !isSleeping, (isNetworkSuspended || isEngineSleeping), let nativeL3 else { return false }
         let phys = livePhysicalNetworkState()
