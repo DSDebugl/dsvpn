@@ -526,23 +526,29 @@ extension VPNModel {
         silentVerifyTask = nil
     }
 
-    private func cacheVerifiedLocation(_ location: String?, for runtime: ActiveTunnelState?) {
-        guard let location, !location.isEmpty, let runtime else { return }
-        let payload: [String: String] = [
+    private func cacheVerifiedLocation(_ location: ConnectionLocation?, for runtime: ActiveTunnelState?) {
+        guard let location, let runtime else { return }
+        var payload: [String: String] = [
             "sessionID": runtime.sessionID.uuidString,
             "endpointID": runtime.effectiveEndpointID,
-            "location": location
+            "country": location.country,
+            "colo": location.colo
         ]
+        if let ip = location.ip {
+            payload["ip"] = ip
+        }
         UserDefaults.standard.set(payload, forKey: "dsvpn.lastVerifiedLocation")
     }
 
-    private func cachedVerifiedLocation(for runtime: ActiveTunnelState) -> String? {
+    private func cachedVerifiedLocation(for runtime: ActiveTunnelState) -> ConnectionLocation? {
         guard let payload = UserDefaults.standard.dictionary(forKey: "dsvpn.lastVerifiedLocation") as? [String: String],
               payload["sessionID"] == runtime.sessionID.uuidString,
-              payload["endpointID"] == runtime.effectiveEndpointID else {
+              payload["endpointID"] == runtime.effectiveEndpointID,
+              let country = payload["country"],
+              let colo = payload["colo"] else {
             return nil
         }
-        return payload["location"]
+        return ConnectionLocation(country: country, colo: colo, ip: payload["ip"])
     }
 
     func clearConnectionVerification() {

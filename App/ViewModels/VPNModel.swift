@@ -303,7 +303,7 @@ final class VPNModel {
         onDemandSaveTask?.cancel()
         restoredVerifyRetryTask?.cancel()
         connectionTask?.cancel()
-        cancelSilentRestoredVerification()
+        silentVerifyTask?.cancel()
         stopTask?.cancel()
         diagnosticsReportTask?.cancel()
         routingSyncTask?.cancel()
