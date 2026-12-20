@@ -458,28 +458,28 @@ extension VPNModel {
         try await queryRuntimeAndHealth(session).runtime
     }
 
-    private struct StatusHealthPayload: Decodable {
-        let proxyRxPackets: UInt64
-        let lastRxAgeMs: UInt64
-        let txStalled: Bool
-        let isNetworkSuspended: Bool
-        let isEngineSleeping: Bool
-    }
-
     func queryRuntimeAndHealth(_ session: NETunnelProviderSession) async throws -> (runtime: ActiveTunnelState, health: RestoredTunnelHealth?) {
         let data = try await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
         let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard let runtimeObj = object?["runtime"] else { throw WARPError.message("无法读取运行中的隧道状态。") }
         let runtime = try JSONDecoder().decode(ActiveTunnelState.self, from: JSONSerialization.data(withJSONObject: runtimeObj))
-        let parsedHealth: RestoredTunnelHealth? = (try? JSONDecoder().decode(StatusHealthPayload.self, from: data)).map {
-            RestoredTunnelHealth(
-                proxyRxPackets: $0.proxyRxPackets,
-                lastRxAgeMs: $0.lastRxAgeMs,
-                txStalled: $0.txStalled,
-                isNetworkSuspended: $0.isNetworkSuspended,
-                isEngineSleeping: $0.isEngineSleeping
+        let parsedHealth: RestoredTunnelHealth? = {
+            guard let object,
+                  let proxyRx = (object["proxyRxPackets"] as? NSNumber)?.uint64Value,
+                  let rxAge = (object["lastRxAgeMs"] as? NSNumber)?.uint64Value,
+                  let txStalled = (object["txStalled"] as? NSNumber)?.boolValue,
+                  let suspended = (object["isNetworkSuspended"] as? NSNumber)?.boolValue,
+                  let sleeping = (object["isEngineSleeping"] as? NSNumber)?.boolValue else {
+                return nil
+            }
+            return RestoredTunnelHealth(
+                proxyRxPackets: proxyRx,
+                lastRxAgeMs: rxAge,
+                txStalled: txStalled,
+                isNetworkSuspended: suspended,
+                isEngineSleeping: sleeping
             )
-        }
+        }()
         return (runtime, parsedHealth)
     }
     func waitUntilDisconnected() async throws {
@@ -919,6 +919,9 @@ extension VPNModel {
         }
         restoredVerifyRetryTask?.cancel()
         restoredVerifyRetryTask = nil
+        if restoredVerifyFailCount == 0 && !restoredVerificationDegraded && !userInitiatedDisconnect && !authorizingVPN {
+            isCheckingRestoredTunnelHealth = true
+        }
         let connToken = UUID()
         connectionTaskToken = connToken
         connectionTask = Task { [weak self] in
@@ -943,18 +946,29 @@ extension VPNModel {
                     }
                     let expectedSessionID = ((manager?.protocolConfiguration as? NETunnelProviderProtocol)?
                         .providerConfiguration?["sessionID"] as? String).flatMap(UUID.init(uuidString:))
-                    if let queried = try? await queryRuntimeAndHealth(session),
-                       (expectedSessionID == nil || queried.runtime.sessionID == expectedSessionID) {
-                        guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
-                        if runtimeState == nil || runtimeState != queried.runtime {
-                            acceptRuntime(queried.runtime)
+                    var ipcFailureNote: String? = nil
+                    do {
+                        let queried = try await queryRuntimeAndHealth(session)
+                        if expectedSessionID == nil || queried.runtime.sessionID == expectedSessionID {
+                            guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
+                            if runtimeState == nil || runtimeState != queried.runtime {
+                                acceptRuntime(queried.runtime)
+                            }
+                            liveHealth = queried.health
+                        } else {
+                            ipcFailureNote = "sessionMismatch"
                         }
-                        liveHealth = queried.health
-                    } else if runtimeState == nil,
-                              let disk = try? ActiveTunnelStore().load(),
-                              (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
+                    } catch {
+                        ipcFailureNote = "ipcErr(\(error.localizedDescription))"
+                    }
+                    if liveHealth == nil, runtimeState == nil,
+                       let disk = try? ActiveTunnelStore().load(),
+                       (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
                         guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
                         acceptRuntime(disk)
+                    }
+                    if liveHealth == nil, let note = ipcFailureNote {
+                        Diagnostics.record("restored fast-path skipped reason=\(note)", process: "app")
                     }
                 }
                 // Optimistic fast-path: when PacketTunnel confirms recent upstream proxy RX with no stall/suspend,
@@ -976,6 +990,12 @@ extension VPNModel {
                     updateTrafficPolling()
                     startSilentRestoredVerification(for: runtime)
                     return
+                }
+                if let liveHealth {
+                    Diagnostics.record(
+                        "restored fast-path skipped rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets) stall=\(liveHealth.txStalled) susp=\(liveHealth.isNetworkSuspended) sleep=\(liveHealth.isEngineSleeping) fails=\(restoredVerifyFailCount)",
+                        process: "app"
+                    )
                 }
                 isCheckingRestoredTunnelHealth = false
                 let fallbackLabel = statusLabel

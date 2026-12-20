@@ -3,7 +3,7 @@ import XCTest
 
 final class M0SkeletonTests: XCTestCase {
     func testAppIdentityFallbackVersionSyncedToV5() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.56")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.57")
     }
 
     func testInMemorySecretStoreCRUD() throws {

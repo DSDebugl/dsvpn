@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.56")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.57")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -738,7 +738,7 @@ final class HardeningV30Tests: XCTestCase {
         let zeroProxyRx = RestoredTunnelHealth(proxyRxPackets: 0, lastRxAgeMs: 1_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: false)
         XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: zeroProxyRx, restoredVerifyFailCount: 0))
 
-        let staleRx = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 15_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: false)
+        let staleRx = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 45_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: false)
         XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: staleRx, restoredVerifyFailCount: 0))
 
         let stalled = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 2_000, txStalled: true, isNetworkSuspended: false, isEngineSleeping: false)

@@ -457,6 +457,7 @@ final class VPNModel {
                 try? await stale.removeFromPreferences()
                 Diagnostics.record("cleaned stale duplicate profile provider=\(staleProvider)", process: "app")
             }
+            hasLoadedVPNStatus = true
             refreshStatus()
         } catch {
             managersLoadTimedOut = true

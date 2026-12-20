@@ -244,7 +244,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                 && activeIdx > 0 && (activeIdx != prevActive || isTierChange) {
                 self.sameExpensiveHandoverWork?.cancel()
                 let targetIdx = activeIdx
-                let debounceMs = isTierChange ? 400 : 1_500
+                let debounceMs = isTierChange ? (path.isExpensive ? 550 : 350) : 1_500
                 let minCooldown: TimeInterval = isTierChange ? 0.5 : 3.0
                 let work = DispatchWorkItem { [weak self] in
                     guard let self else { return }

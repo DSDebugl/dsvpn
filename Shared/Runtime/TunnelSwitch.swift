@@ -1002,7 +1002,7 @@ struct RestoredTunnelHealth: Equatable, Sendable {
 }
 
 enum RestoredTunnelFastPathPolicy {
-    static let maxFreshRxAgeMs: UInt64 = 15_000
+    static let maxFreshRxAgeMs: UInt64 = 45_000
 
     /// Determines whether a cold-started app can optimistically display "Connected"
     /// while performing silent end-to-end verification in the background.

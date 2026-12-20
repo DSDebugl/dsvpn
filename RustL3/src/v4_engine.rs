@@ -3427,10 +3427,11 @@ async fn run_engine_loop(
                             push_error_log(&error_logs, &error_throttle, start_instant, "udp_rebind", format!("rebind {addr}: {err}"));
                             if post_rebind_retry_count < 6 {
                                 let delay_ms = match post_rebind_retry_count {
-                                    0 => 400,
-                                    1 => 900,
-                                    2 => 1800,
-                                    3 => 3000,
+                                    0 => 200,
+                                    1 => 500,
+                                    2 => 1000,
+                                    3 => 2000,
+                                    4 => 3500,
                                     _ => 5000,
                                 };
                                 post_rebind_rx_baseline = stats.rx_packets.load(Ordering::Relaxed);
