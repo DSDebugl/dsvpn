@@ -1106,7 +1106,7 @@ enum RestoredTunnelFastPathPolicy {
 struct AdaptiveWaveProfile: Equatable, Sendable {
     let tier: Int
     let batchSize: Int
-    let pacingMicroseconds: Int
+    let pacingMicroseconds: UInt32
     let timeoutSeconds: TimeInterval
 }
 
