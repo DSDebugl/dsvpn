@@ -4,20 +4,23 @@ import SwiftUI
 struct ConnectionPowerButton: View {
     let status: NEVPNStatus
     private let diameter: CGFloat
+    private let isDisabled: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var ringWarmth: Double
     @State private var pulse = false
 
-    init(status: NEVPNStatus, diameter: CGFloat = 86) {
+    init(status: NEVPNStatus, diameter: CGFloat = 86, isDisabled: Bool = false) {
         self.status = status
         self.diameter = diameter
+        self.isDisabled = isDisabled
         _ringWarmth = State(initialValue: Self.targetWarmth(for: status))
     }
 
     private var isDark: Bool { colorScheme == .dark }
-    private var isConnecting: Bool { status == .connecting || status == .reasserting }
+    private var isConnecting: Bool { !isDisabled && (status == .connecting || status == .reasserting) }
+    private var isMutedDisabled: Bool { isDisabled && status != .connected && status != .reasserting }
 
     var body: some View {
         ZStack {
@@ -26,8 +29,10 @@ struct ConnectionPowerButton: View {
                 .fill(
                     RadialGradient(
                         colors: [
-                            (ringWarmth > 0.5 ? DSTheme.emerald : DSTheme.sapphire)
-                                .opacity(isDark ? 0.28 : 0.20),
+                            (isMutedDisabled
+                                ? Color(.systemGray3).opacity(isDark ? 0.14 : 0.12)
+                                : (ringWarmth > 0.5 ? DSTheme.emerald : DSTheme.sapphire)
+                                    .opacity(isDark ? 0.28 : 0.20)),
                             .clear
                         ],
                         center: .center,
@@ -65,10 +70,12 @@ struct ConnectionPowerButton: View {
                 )
                 .frame(width: diameter, height: diameter)
                 .shadow(
-                    color: (ringWarmth > 0.5 ? DSTheme.emerald : DSTheme.sapphire)
-                        .opacity(isDark ? 0.32 : 0.20),
-                    radius: 14,
-                    y: 5
+                    color: (isMutedDisabled
+                        ? Color.black.opacity(isDark ? 0.18 : 0.08)
+                        : (ringWarmth > 0.5 ? DSTheme.emerald : DSTheme.sapphire)
+                            .opacity(isDark ? 0.32 : 0.20)),
+                    radius: isMutedDisabled ? 8 : 14,
+                    y: isMutedDisabled ? 3 : 5
                 )
 
             // Delicate inner specular highlight ring
@@ -83,20 +90,26 @@ struct ConnectionPowerButton: View {
                 )
                 .frame(width: diameter - 5, height: diameter - 5)
 
-            // Crisp sapphire / emerald outer ring
+            // Crisp sapphire / emerald / muted outer ring
             Circle()
                 .strokeBorder(
-                    ringWarmth > 0.5
+                    isMutedDisabled
                         ? LinearGradient(
-                            colors: [DSTheme.emerald, DSTheme.cyan],
+                            colors: [Color(.systemGray3), Color(.systemGray4)],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         )
-                        : LinearGradient(
-                            colors: [DSTheme.sapphire, DSTheme.cyan.opacity(0.75)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
+                        : (ringWarmth > 0.5
+                            ? LinearGradient(
+                                colors: [DSTheme.emerald, DSTheme.cyan],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            : LinearGradient(
+                                colors: [DSTheme.sapphire, DSTheme.cyan.opacity(0.75)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )),
                     lineWidth: 3.5
                 )
                 .frame(width: diameter, height: diameter)
@@ -115,7 +128,10 @@ struct ConnectionPowerButton: View {
             withAnimation(.easeInOut(duration: 0.35)) {
                 ringWarmth = Self.targetWarmth(for: newStatus)
             }
-            pulse = (newStatus == .connecting || newStatus == .reasserting) && scenePhase == .active
+            pulse = !isDisabled && (newStatus == .connecting || newStatus == .reasserting) && scenePhase == .active
+        }
+        .onChange(of: isDisabled) { _, disabled in
+            pulse = !disabled && (status == .connecting || status == .reasserting) && scenePhase == .active
         }
         .onChange(of: scenePhase) { _, phase in
             pulse = isConnecting && phase == .active
@@ -123,6 +139,9 @@ struct ConnectionPowerButton: View {
     }
 
     private var iconColor: Color {
+        if isMutedDisabled {
+            return Color(.tertiaryLabel)
+        }
         if ringWarmth > 0.5 {
             return DSTheme.emerald
         }

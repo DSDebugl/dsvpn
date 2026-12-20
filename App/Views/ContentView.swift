@@ -21,7 +21,7 @@ struct ContentView: View {
     @State private var copiedIP = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var deferredAlertTask: Task<Void, Never>?
-    enum Destination: Hashable { case settings }
+    enum Destination: Hashable { case settings, anytlsManage }
     private var showSettings: Bool { !path.isEmpty }
 
     private var homeAlertTitle: String {
@@ -29,7 +29,8 @@ struct ContentView: View {
         case .resetIdentity: return t("重置设备身份？")
         case .reselectNodes: return t("重新优选节点？")
         case .refreshPersonalAccount: return t("同步并刷新个人账号？")
-        case .refreshAnyTLSSubscription: return t("重新获取订阅节点？")
+        case .refreshAnyTLSSubscription:
+            return t(model.anytlsReadiness.canRefreshRemote ? "重新获取订阅节点？" : "重新测速优选节点？")
         case .privacyHelp: return t("隐私保护说明")
         case .error: return t("连接提示")
         case nil: return ""
@@ -51,6 +52,9 @@ struct ContentView: View {
             }
             return t("将向 Cloudflare 同步当前个人账号的最新配置与下发端点，并重新测速优选可用线路（不会注销账号）。")
         case .refreshAnyTLSSubscription:
+            if !model.anytlsReadiness.canRefreshRemote {
+                return t("当前为本地或手动添加的 AnyTLS 节点，将直接并发测速并优选最快线路。")
+            }
             let subName = t(LocalizedText(model.activeGLaDOSSubscriptionTitle))
             if model.active {
                 return t("将重新拉取「\(subName)」订阅的最新节点，并自动并发测速优选最快线路。更新期间将短暂断开当前连接，完成后自动重连。")
@@ -70,7 +74,14 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            home.navigationDestination(for: Destination.self) { _ in SettingsView(model: model) }
+            home.navigationDestination(for: Destination.self) { dest in
+                switch dest {
+                case .settings:
+                    SettingsView(model: model)
+                case .anytlsManage:
+                    AnyTLSSubscriptionsManageView(model: model)
+                }
+            }
         }
     }
 
@@ -182,18 +193,25 @@ struct ContentView: View {
 
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if model.settings.protocolPreference == .glados {
+                    let canRefreshAnyTLS = model.anytlsReadiness.canTriggerHomeRefresh
+                    let isAnyTLSRefreshDisabled = !canRefreshAnyTLS || model.isAnyTLSWorking || model.switching || model.authorizingVPN
                     Button {
+                        guard canRefreshAnyTLS else { return }
                         DSHaptics.tap()
                         activeHomeAlert = .refreshAnyTLSSubscription
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(model.isAnyTLSWorking ? DSTheme.sapphire : .primary)
+                            .foregroundStyle(
+                                model.isAnyTLSWorking
+                                    ? DSTheme.sapphire
+                                    : (canRefreshAnyTLS ? Color.primary : Color(.tertiaryLabel))
+                            )
                             .symbolEffect(.rotate, isActive: model.isAnyTLSWorking)
                     }
-                    .tint(model.isAnyTLSWorking ? DSTheme.sapphire : .primary)
-                    .disabled(model.isAnyTLSWorking || model.switching || model.authorizingVPN)
-                    .accessibilityLabel(t("重新获取订阅节点"))
+                    .tint(model.isAnyTLSWorking ? DSTheme.sapphire : (canRefreshAnyTLS ? Color.primary : Color(.tertiaryLabel)))
+                    .disabled(isAnyTLSRefreshDisabled)
+                    .accessibilityLabel(t(model.anytlsReadiness.canRefreshRemote ? "重新获取订阅节点" : "重新测速优选"))
                     .accessibilityIdentifier("refreshAnyTLSButton")
                 } else if model.settings.accountMode == .personal {
                     let isSyncSpinning = model.syncingPersonalAccount || model.scanning
@@ -298,7 +316,7 @@ struct ContentView: View {
                 }
             case .refreshAnyTLSSubscription:
                 Button(t("取消"), role: .cancel) {}
-                Button(t("重新获取")) {
+                Button(t(model.anytlsReadiness.canRefreshRemote ? "重新获取" : "开始测速")) {
                     model.startAnyTLSSubscriptionRefreshFromHome()
                 }
             case .privacyHelp:
@@ -389,18 +407,26 @@ struct ContentView: View {
         return VStack(spacing: 14) {
             HStack(alignment: .center, spacing: 16) {
                 // Left: Refined Porcelain / Emerald Glass Power Button + clear caption underneath
+                let isPowerBlocked = model.isAnyTLSConnectBlocked
                 Button {
+                    guard !isPowerBlocked else { return }
                     DSHaptics.action()
                     if model.active || model.authorizingVPN || model.connectionTask != nil { model.disconnect() } else { Task { await model.connect() } }
                 } label: {
                     VStack(spacing: 6) {
-                        ConnectionPowerButton(status: model.isAnyTLSWorking ? .connecting : model.displayedVPNStatus, diameter: 86)
+                        ConnectionPowerButton(
+                            status: model.isAnyTLSWorking ? .connecting : model.displayedVPNStatus,
+                            diameter: 86,
+                            isDisabled: isPowerBlocked
+                        )
                             .background(
                                 Circle()
                                     .fill(
                                         RadialGradient(
                                             colors: [
-                                                (model.connected ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.24 : 0.12),
+                                                (isPowerBlocked
+                                                    ? Color(.systemGray3).opacity(isDark ? 0.10 : 0.08)
+                                                    : (model.connected ? DSTheme.emerald : DSTheme.sapphire).opacity(isDark ? 0.24 : 0.12)),
                                                 .clear
                                             ],
                                             center: .center,
@@ -416,7 +442,11 @@ struct ContentView: View {
 
                         Text(powerActionCaption)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(model.connected ? DSTheme.emerald : (model.active || model.scanning || model.isAnyTLSWorking ? DSTheme.sapphire : Color(.secondaryLabel)))
+                            .foregroundStyle(
+                                isPowerBlocked
+                                    ? Color(.tertiaryLabel)
+                                    : (model.connected ? DSTheme.emerald : (model.active || model.scanning || model.isAnyTLSWorking ? DSTheme.sapphire : Color(.secondaryLabel)))
+                            )
                     }
                 }
                 .buttonStyle(.plain)
@@ -425,7 +455,7 @@ struct ContentView: View {
                 .accessibilityLabel(t(model.active ? "断开连接" : (model.settings.protocolPreference == .glados ? "连接 AnyTLS" : "连接 WARP")))
                 .accessibilityValue(t(LocalizedText(model.statusLabel)))
                 .accessibilityIdentifier("connectButton")
-                .disabled(model.preparingApp || model.authorizingVPN || model.switching || model.disconnectingForOptimization || model.isAnyTLSWorking || model.status == .disconnecting || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
+                .disabled(isPowerBlocked || model.preparingApp || model.authorizingVPN || model.switching || model.disconnectingForOptimization || model.isAnyTLSWorking || model.status == .disconnecting || (!model.active && (model.measuring || (model.scanning && !model.cacheIsFresh))))
 
                 // Right: Status & Exit Info Stack
                 VStack(alignment: .leading, spacing: 8) {
@@ -664,6 +694,9 @@ struct ContentView: View {
             return model.gladosRefreshProgress.stage == .measuring ? t("测速中…") : t("更新中…")
         }
         if model.scanning { return t("优选中…") }
+        if model.isAnyTLSConnectBlocked {
+            return t(model.anytlsReadiness == .empty ? "需先导入节点" : "暂无可用节点")
+        }
         return t("点击连接")
     }
 

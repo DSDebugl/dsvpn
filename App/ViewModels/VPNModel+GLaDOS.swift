@@ -102,6 +102,25 @@ extension VPNModel {
         return subNodes + gladosManualNodes
     }
 
+    var hasRefreshableGLaDOSSubscription: Bool {
+        guard let activeSub = activeGLaDOSSubscription else { return false }
+        return gladosStore.subscriptionURL(for: activeSub.id) != nil
+    }
+
+    var anytlsReadiness: AnyTLSReadinessState {
+        AnyTLSReadinessState.evaluate(
+            usableNodeCount: allGLaDOSNodes.count,
+            subscriptionCount: gladosSubscriptions.count,
+            manualNodeCount: gladosManualNodes.count,
+            hasRemoteSubscriptionURL: hasRefreshableGLaDOSSubscription
+        )
+    }
+
+    /// True when AnyTLS is selected, tunnel is not active, and there are no usable nodes to connect.
+    var isAnyTLSConnectBlocked: Bool {
+        settings.protocolPreference == .glados && !active && !anytlsReadiness.canConnect
+    }
+
     var activeGLaDOSNode: AnyTLSNode? {
         switch gladosSelectionMode {
         case .groupAutoFastest(let groupID):
@@ -355,6 +374,12 @@ extension VPNModel {
 
     func startAnyTLSSubscriptionRefreshFromHome() {
         guard !isAnyTLSBusy, !switching, !authorizingVPN, connectionTask == nil, !measuring, !disconnectingForOptimization else { return }
+        let readiness = anytlsReadiness
+        guard readiness.canTriggerHomeRefresh else { return }
+        if !readiness.canRefreshRemote {
+            startAnyTLSMeasureFromHome()
+            return
+        }
         gladosWorkTask?.cancel()
         let workToken = UUID()
         gladosWorkTaskToken = workToken
@@ -403,13 +428,10 @@ extension VPNModel {
                 return
             }
 
-            let refreshableSubs = self.gladosSubscriptions.filter { self.gladosStore.subscriptionURL(for: $0.id) != nil }
             let targetSubs: [GLaDOSSubscriptionBundle]
             if let activeSub = self.activeGLaDOSSubscription,
                self.gladosStore.subscriptionURL(for: activeSub.id) != nil {
                 targetSubs = [activeSub]
-            } else if let firstRefreshable = refreshableSubs.first {
-                targetSubs = [firstRefreshable]
             } else {
                 targetSubs = []
             }

@@ -418,3 +418,69 @@ enum AnyTLSRuleTarget: Codable, Equatable, Hashable, Sendable, Identifiable {
         }
     }
 }
+
+/// Unified readiness state for AnyTLS mode across home, sheets, and ViewModel guards.
+enum AnyTLSReadinessState: Equatable, Sendable {
+    /// No subscriptions and no manual nodes have been imported.
+    case empty
+    /// At least one remote subscription URL exists, but 0 visible/usable nodes are currently available.
+    case remoteEmpty
+    /// Only local/text subscriptions exist with 0 visible/usable nodes (cannot remote-refresh).
+    case localEmpty
+    /// At least one usable node exists, but no remote subscription URL is available (manual / local text only).
+    case localOnlyReady(nodeCount: Int)
+    /// At least one usable node and at least one remote subscription URL exist.
+    case remoteReady(nodeCount: Int)
+
+    static func evaluate(
+        usableNodeCount: Int,
+        subscriptionCount: Int,
+        manualNodeCount: Int,
+        hasRemoteSubscriptionURL: Bool
+    ) -> AnyTLSReadinessState {
+        if usableNodeCount > 0 {
+            return hasRemoteSubscriptionURL
+                ? .remoteReady(nodeCount: usableNodeCount)
+                : .localOnlyReady(nodeCount: usableNodeCount)
+        }
+        if hasRemoteSubscriptionURL {
+            return .remoteEmpty
+        }
+        if subscriptionCount > 0 || manualNodeCount > 0 {
+            return .localEmpty
+        }
+        return .empty
+    }
+
+    var hasUsableNodes: Bool {
+        switch self {
+        case .localOnlyReady, .remoteReady: return true
+        case .empty, .remoteEmpty, .localEmpty: return false
+        }
+    }
+
+    var canConnect: Bool { hasUsableNodes }
+
+    var canRefreshRemote: Bool {
+        switch self {
+        case .remoteEmpty, .remoteReady: return true
+        case .empty, .localEmpty, .localOnlyReady: return false
+        }
+    }
+
+    var canTriggerHomeRefresh: Bool {
+        switch self {
+        case .remoteEmpty, .remoteReady, .localOnlyReady: return true
+        case .empty, .localEmpty: return false
+        }
+    }
+
+    var canMeasure: Bool { hasUsableNodes }
+
+    var usableNodeCount: Int {
+        switch self {
+        case .localOnlyReady(let n), .remoteReady(let n): return n
+        case .empty, .remoteEmpty, .localEmpty: return 0
+        }
+    }
+}

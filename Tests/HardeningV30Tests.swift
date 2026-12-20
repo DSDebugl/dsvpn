@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.53")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.56")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -749,5 +749,52 @@ final class HardeningV30Tests: XCTestCase {
 
         let sleeping = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 2_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: true)
         XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: sleeping, restoredVerifyFailCount: 0))
+    }
+
+    func testAnyTLSReadinessStateTransitions() {
+        let empty = AnyTLSReadinessState.evaluate(
+            usableNodeCount: 0, subscriptionCount: 0, manualNodeCount: 0, hasRemoteSubscriptionURL: false
+        )
+        XCTAssertEqual(empty, .empty)
+        XCTAssertFalse(empty.canConnect)
+        XCTAssertFalse(empty.canRefreshRemote)
+        XCTAssertFalse(empty.canTriggerHomeRefresh)
+        XCTAssertFalse(empty.canMeasure)
+
+        let remoteEmpty = AnyTLSReadinessState.evaluate(
+            usableNodeCount: 0, subscriptionCount: 1, manualNodeCount: 0, hasRemoteSubscriptionURL: true
+        )
+        XCTAssertEqual(remoteEmpty, .remoteEmpty)
+        XCTAssertFalse(remoteEmpty.canConnect)
+        XCTAssertTrue(remoteEmpty.canRefreshRemote)
+        XCTAssertTrue(remoteEmpty.canTriggerHomeRefresh)
+        XCTAssertFalse(remoteEmpty.canMeasure)
+
+        let localEmpty = AnyTLSReadinessState.evaluate(
+            usableNodeCount: 0, subscriptionCount: 1, manualNodeCount: 0, hasRemoteSubscriptionURL: false
+        )
+        XCTAssertEqual(localEmpty, .localEmpty)
+        XCTAssertFalse(localEmpty.canConnect)
+        XCTAssertFalse(localEmpty.canRefreshRemote)
+        XCTAssertFalse(localEmpty.canTriggerHomeRefresh)
+        XCTAssertFalse(localEmpty.canMeasure)
+
+        let localReady = AnyTLSReadinessState.evaluate(
+            usableNodeCount: 2, subscriptionCount: 0, manualNodeCount: 2, hasRemoteSubscriptionURL: false
+        )
+        XCTAssertEqual(localReady, .localOnlyReady(nodeCount: 2))
+        XCTAssertTrue(localReady.canConnect)
+        XCTAssertFalse(localReady.canRefreshRemote)
+        XCTAssertTrue(localReady.canTriggerHomeRefresh)
+        XCTAssertTrue(localReady.canMeasure)
+
+        let remoteReady = AnyTLSReadinessState.evaluate(
+            usableNodeCount: 5, subscriptionCount: 1, manualNodeCount: 0, hasRemoteSubscriptionURL: true
+        )
+        XCTAssertEqual(remoteReady, .remoteReady(nodeCount: 5))
+        XCTAssertTrue(remoteReady.canConnect)
+        XCTAssertTrue(remoteReady.canRefreshRemote)
+        XCTAssertTrue(remoteReady.canTriggerHomeRefresh)
+        XCTAssertTrue(remoteReady.canMeasure)
     }
 }

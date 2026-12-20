@@ -37,8 +37,15 @@ extension ContentView {
         let knownLoc = isGLaDOS ? nil : model.location(for: activeEndpoint)
         let badge: (label: String, tint: Color) = isGLaDOS ? (model.activeGLaDOSSubscriptionRemark, DSTheme.emerald) : accountBadgeMeta
 
+        let anytlsReadiness = model.anytlsReadiness
+        let anytlsNeedsImport = isGLaDOS && !anytlsReadiness.hasUsableNodes
+
         return Button {
-            showingNodePicker = true
+            if anytlsNeedsImport {
+                path.append(.anytlsManage)
+            } else {
+                showingNodePicker = true
+            }
         } label: {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
@@ -100,7 +107,8 @@ extension ContentView {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
                             if isGLaDOS {
-                                Text(gladosNode?.localizedDisplayName ?? t("暂未选择 AnyTLS 节点"))
+                                let emptyTitle: LocalizedText = anytlsReadiness == .empty ? "未导入 AnyTLS 订阅" : "当前订阅暂无可用节点"
+                                Text(gladosNode?.localizedDisplayName ?? t(emptyTitle))
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
@@ -139,7 +147,15 @@ extension ContentView {
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             } else {
-                                Text(t("点击导入 AnyTLS 订阅或选择节点"))
+                                let emptySubtitle: LocalizedText = {
+                                    switch anytlsReadiness {
+                                    case .empty: return "点击导入订阅链接或单条节点"
+                                    case .remoteEmpty: return "点击管理订阅或点右上角重新拉取"
+                                    case .localEmpty: return "请检查订阅内容或取消隐藏节点"
+                                    case .localOnlyReady, .remoteReady: return "点击导入 AnyTLS 订阅或选择节点"
+                                    }
+                                }()
+                                Text(t(emptySubtitle))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -165,7 +181,7 @@ extension ContentView {
                     Spacer(minLength: 6)
 
                     HStack(spacing: 4) {
-                        Text(t("切换线路"))
+                        Text(t(anytlsNeedsImport ? (anytlsReadiness == .empty ? "导入订阅" : "管理订阅") : "切换线路"))
                             .font(.caption.weight(.medium))
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
@@ -440,9 +456,12 @@ extension ContentView {
                     .accessibilityIdentifier("autoFailoverSwitch")
             }
 
-            Text(t(model.settings.autoFailover ? "断线自动切换节点" : "固定当前所选线路"))
+            let anytlsInsufficientForFailover = model.settings.protocolPreference == .glados
+                && model.settings.autoFailover
+                && model.allGLaDOSNodes.count < 2
+            Text(t(anytlsInsufficientForFailover ? "导入 ≥2 个节点后生效" : (model.settings.autoFailover ? "断线自动切换节点" : "固定当前所选线路")))
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(anytlsInsufficientForFailover ? Color(.tertiaryLabel) : .secondary)
                 .lineLimit(1)
         }
         .padding(14)
@@ -632,13 +651,20 @@ extension ContentView {
             if stage == .measuring || model.gladosMeasuring { return "测速中" }
             return "测速"
         }()
-        let textColor: Color = working ? DSTheme.sapphire : (isDark ? Color.white.opacity(0.82) : DSTheme.sapphire)
-        let fillColor: Color = working
-            ? DSTheme.sapphire.opacity(isDark ? 0.22 : 0.14)
-            : (isDark ? Color.white.opacity(0.07) : DSTheme.sapphire.opacity(0.10))
-        let strokeColor: Color = working
-            ? DSTheme.sapphire.opacity(0.45)
-            : (isDark ? Color.white.opacity(0.12) : DSTheme.sapphire.opacity(0.20))
+        let isDisabledEmpty = totalCount == 0 && !working
+        let textColor: Color = isDisabledEmpty
+            ? Color(.tertiaryLabel)
+            : (working ? DSTheme.sapphire : (isDark ? Color.white.opacity(0.82) : DSTheme.sapphire))
+        let fillColor: Color = isDisabledEmpty
+            ? (isDark ? Color.white.opacity(0.04) : Color(.tertiarySystemFill))
+            : (working
+                ? DSTheme.sapphire.opacity(isDark ? 0.22 : 0.14)
+                : (isDark ? Color.white.opacity(0.07) : DSTheme.sapphire.opacity(0.10)))
+        let strokeColor: Color = isDisabledEmpty
+            ? (isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.05))
+            : (working
+                ? DSTheme.sapphire.opacity(0.45)
+                : (isDark ? Color.white.opacity(0.12) : DSTheme.sapphire.opacity(0.20)))
 
         return Button {
             model.startAnyTLSMeasureFromHome()
@@ -758,7 +784,7 @@ extension ContentView {
         .onTapGesture {
             if totalCount == 0 {
                 DSHaptics.tap()
-                showingNodePicker = true
+                path.append(.anytlsManage)
             }
         }
     }
@@ -952,8 +978,15 @@ struct HeroLatencyTelemetryTile: View {
     var body: some View {
         let validLatency = displayLatency.flatMap { $0 > 0 ? $0 : nil }
         let activeProbing = isProbing || model.scanning || model.isAnyTLSWorking
-        let tint = validLatency.map { DSTheme.latencyColor($0) } ?? Color(.secondaryLabel)
-        let qualityText = activeProbing ? t("测速中") : t(DSTheme.latencyQualityLabel(validLatency))
+        let anytlsEmptyDisabled = !model.connected && model.settings.protocolPreference == .glados && !model.anytlsReadiness.canMeasure
+        let tint = anytlsEmptyDisabled ? Color(.tertiaryLabel) : (validLatency.map { DSTheme.latencyColor($0) } ?? Color(.secondaryLabel))
+        let qualityText: String = {
+            if activeProbing { return t("测速中") }
+            if anytlsEmptyDisabled {
+                return t(model.anytlsReadiness == .empty ? "待导入" : "未就绪")
+            }
+            return t(DSTheme.latencyQualityLabel(validLatency))
+        }()
         let pillTint = activeProbing ? DSTheme.sapphire : tint
         let tileFill = isDark ? Color.white.opacity(0.06) : Color(red: 0.961, green: 0.969, blue: 0.984)
         let tileStroke = activeProbing
@@ -1006,9 +1039,8 @@ struct HeroLatencyTelemetryTile: View {
                     }
                 }
             } else if model.settings.protocolPreference == .glados {
-                if model.allGLaDOSNodes.isEmpty {
-                    onOpenNodePicker?()
-                } else if !model.isAnyTLSWorking {
+                guard model.anytlsReadiness.canMeasure else { return }
+                if !model.isAnyTLSWorking {
                     model.startAnyTLSMeasureFromHome()
                 }
             } else if model.canOptimize && !model.scanning {
@@ -1071,6 +1103,7 @@ struct HeroLatencyTelemetryTile: View {
             )
         }
         .buttonStyle(HeroTelemetryPressStyle())
+        .disabled(anytlsEmptyDisabled)
         .accessibilityIdentifier("connectionLatency")
         .onDisappear {
             probeToken = UUID()

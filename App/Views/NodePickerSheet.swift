@@ -172,7 +172,11 @@ struct NodePickerSheet: View {
                                     Text(t(model.gladosMeasuring ? "测速中" : "测速"))
                                         .font(.subheadline.weight(.semibold))
                                 }
-                                .foregroundStyle(model.gladosMeasuring ? DSTheme.sapphire : .primary)
+                                .foregroundStyle(
+                                    model.gladosMeasuring
+                                        ? DSTheme.sapphire
+                                        : (model.allGLaDOSNodes.isEmpty ? Color(.tertiaryLabel) : .primary)
+                                )
                             }
                             .disabled(model.allGLaDOSNodes.isEmpty || model.isAnyTLSWorking)
 
