@@ -981,16 +981,6 @@ struct ResolverSettingsView: View {
         }
         .navigationTitle(t("解析服务器"))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    editorTarget = .create
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .accessibilityLabel(t("添加自定义地址"))
-            }
-        }
         .alert(
             t("删除自定义解析服务？"),
             isPresented: Binding(
