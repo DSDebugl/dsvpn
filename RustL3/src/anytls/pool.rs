@@ -339,7 +339,7 @@ impl AnyTlsSessionPool {
 
         let mut init_bytes = build_auth_header(&self.config.password, 30);
         AnyTlsFrame::Settings(
-            "v=2\nclient=DSVPN/7.9.37\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
+            "v=2\nclient=DSVPN/7.9.39\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
         )
         .encode(&mut init_bytes)?;
         let auth_res: Result<(), String> = tokio::select! {

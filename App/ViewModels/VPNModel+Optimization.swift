@@ -96,6 +96,7 @@ extension VPNModel {
         prevMeasurementTask?.cancel()
         prevSwitchingTask?.cancel()
         prevConnectionTask?.cancel()
+        cancelSilentRestoredVerification()
         switchingTaskToken = UUID()
         generation = UUID()
         scanning = false

@@ -27,6 +27,7 @@ extension VPNModel {
     }
 
     func beginNodeSwitch(to endpoint: WARPEndpoint, automatic: Bool) {
+        cancelSilentRestoredVerification()
         guard let cache else {
             let msg: LocalizedText = "暂无可用节点缓存，请先刷新节点。"
             nodeSwitchError = msg.localized(in: settings.language)
@@ -454,10 +455,32 @@ extension VPNModel {
     }
 
     func queryRuntime(_ session: NETunnelProviderSession) async throws -> ActiveTunnelState {
+        try await queryRuntimeAndHealth(session).runtime
+    }
+
+    private struct StatusHealthPayload: Decodable {
+        let proxyRxPackets: UInt64
+        let lastRxAgeMs: UInt64
+        let txStalled: Bool
+        let isNetworkSuspended: Bool
+        let isEngineSleeping: Bool
+    }
+
+    func queryRuntimeAndHealth(_ session: NETunnelProviderSession) async throws -> (runtime: ActiveTunnelState, health: RestoredTunnelHealth?) {
         let data = try await ProviderMessageClient.send(Data("status".utf8), timeout: 5) { try session.sendProviderMessage($0, responseHandler: $1) }
         let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard let runtime = object?["runtime"] else { throw WARPError.message("无法读取运行中的隧道状态。") }
-        return try JSONDecoder().decode(ActiveTunnelState.self, from: JSONSerialization.data(withJSONObject: runtime))
+        guard let runtimeObj = object?["runtime"] else { throw WARPError.message("无法读取运行中的隧道状态。") }
+        let runtime = try JSONDecoder().decode(ActiveTunnelState.self, from: JSONSerialization.data(withJSONObject: runtimeObj))
+        let parsedHealth: RestoredTunnelHealth? = (try? JSONDecoder().decode(StatusHealthPayload.self, from: data)).map {
+            RestoredTunnelHealth(
+                proxyRxPackets: $0.proxyRxPackets,
+                lastRxAgeMs: $0.lastRxAgeMs,
+                txStalled: $0.txStalled,
+                isNetworkSuspended: $0.isNetworkSuspended,
+                isEngineSleeping: $0.isEngineSleeping
+            )
+        }
+        return (runtime, parsedHealth)
     }
     func waitUntilDisconnected() async throws {
         let deadline = ProcessInfo.processInfo.systemUptime + 20
@@ -497,7 +520,33 @@ extension VPNModel {
     }
     func invalidateVerification() { verificationID = UUID(); verifying = false; trace = "" }
 
+    func cancelSilentRestoredVerification() {
+        silentVerifyTaskToken = UUID()
+        silentVerifyTask?.cancel()
+        silentVerifyTask = nil
+    }
+
+    private func cacheVerifiedLocation(_ location: String?, for runtime: ActiveTunnelState?) {
+        guard let location, !location.isEmpty, let runtime else { return }
+        let payload: [String: String] = [
+            "sessionID": runtime.sessionID.uuidString,
+            "endpointID": runtime.effectiveEndpointID,
+            "location": location
+        ]
+        UserDefaults.standard.set(payload, forKey: "dsvpn.lastVerifiedLocation")
+    }
+
+    private func cachedVerifiedLocation(for runtime: ActiveTunnelState) -> String? {
+        guard let payload = UserDefaults.standard.dictionary(forKey: "dsvpn.lastVerifiedLocation") as? [String: String],
+              payload["sessionID"] == runtime.sessionID.uuidString,
+              payload["endpointID"] == runtime.effectiveEndpointID else {
+            return nil
+        }
+        return payload["location"]
+    }
+
     func clearConnectionVerification() {
+        cancelSilentRestoredVerification()
         verifiedRuntime = nil; connectionLocation = nil; connectionLatency = nil; connectedAt = nil
         stopTrafficPolling()
     }
@@ -529,6 +578,7 @@ extension VPNModel {
         splitLogsIPCRetryAfterUptime = 0
         verifiedRuntime = runtimeState
         connectionLocation = trace.location
+        cacheVerifiedLocation(trace.location, for: runtimeState)
         if let loc = trace.location, !isRunningGLaDOS { nodeLocations[selected.id] = loc }
         connectionLatency = trace.milliseconds
         connectedAt = manager?.connection.connectedDate ?? runtimeState?.startedAt ?? Date()
@@ -829,7 +879,7 @@ extension VPNModel {
     }
 
     func verifyRestoredTunnel() {
-        guard foreground, hasLoadedVPNStatus, isPhysicalNetworkSatisfied, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil,
+        guard foreground, hasLoadedVPNStatus, isPhysicalNetworkSatisfied, systemConnected, !connected, !switching, !measuring, !stoppingConnection, connectionTask == nil, silentVerifyTask == nil,
               (runtimeState != nil || (manager?.connection as? NETunnelProviderSession) != nil) else { return }
         if restoredVerifyFailCount > 0 {
             let cooldown = restoredVerifyFailCount == 1
@@ -867,6 +917,7 @@ extension VPNModel {
                 self.endBackgroundExecution()
             }
             do {
+                var liveHealth: RestoredTunnelHealth? = nil
                 // Only nudge PacketTunnel to rebuild sockets when recovering from a prior verification failure;
                 // avoid tearing down healthy active sockets on normal foreground resume.
                 if let session = manager?.connection as? NETunnelProviderSession {
@@ -876,82 +927,159 @@ extension VPNModel {
                         }
                         try? await Task.sleep(for: .milliseconds(450))
                     }
-                    if runtimeState == nil {
-                        let expectedSessionID = ((manager?.protocolConfiguration as? NETunnelProviderProtocol)?
-                            .providerConfiguration?["sessionID"] as? String).flatMap(UUID.init(uuidString:))
-                        if let queried = try? await queryRuntime(session),
-                           (expectedSessionID == nil || queried.sessionID == expectedSessionID) {
-                            guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
-                            acceptRuntime(queried)
-                        } else if let disk = try? ActiveTunnelStore().load(),
-                                  (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
-                            guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
-                            acceptRuntime(disk)
+                    let expectedSessionID = ((manager?.protocolConfiguration as? NETunnelProviderProtocol)?
+                        .providerConfiguration?["sessionID"] as? String).flatMap(UUID.init(uuidString:))
+                    if let queried = try? await queryRuntimeAndHealth(session),
+                       (expectedSessionID == nil || queried.runtime.sessionID == expectedSessionID) {
+                        guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
+                        if runtimeState == nil || runtimeState != queried.runtime {
+                            acceptRuntime(queried.runtime)
                         }
+                        liveHealth = queried.health
+                    } else if runtimeState == nil,
+                              let disk = try? ActiveTunnelStore().load(),
+                              (expectedSessionID == nil || disk.sessionID == expectedSessionID) {
+                        guard !Task.isCancelled, !userInitiatedDisconnect, !stoppingConnection else { return }
+                        acceptRuntime(disk)
                     }
                 }
-                guard let runtime = runtimeState else {
-                    let verified = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
-                    restoredVerifyFailCount = 0
-                    lastRestoredVerifyFailureUptime = 0
-                    markConnected(verified)
+                // Optimistic fast-path: when PacketTunnel confirms recent upstream proxy RX with no stall/suspend,
+                // display Connected immediately and run silent end-to-end verification in an independent cancellable task.
+                if let runtime = runtimeState,
+                   let liveHealth,
+                   RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: liveHealth, restoredVerifyFailCount: restoredVerifyFailCount) {
+                    verifiedRuntime = runtime
+                    connectedAt = manager?.connection.connectedDate ?? runtime.startedAt
+                    if connectionLocation == nil {
+                        connectionLocation = cachedVerifiedLocation(for: runtime)
+                    }
+                    errorMessage = nil
+                    message = "隧道已建立"
+                    scheduleRoutingSync()
+                    updateWatchdog()
+                    updateTrafficPolling()
+                    startSilentRestoredVerification(for: runtime)
                     return
                 }
-                if runtime.settings.protocolPreference == .glados {
-                    let verified = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
-                    restoredVerifyFailCount = 0
-                    lastRestoredVerifyFailureUptime = 0
-                    markConnected(verified)
-                    return
-                }
-                let cached = try CachedTunnelTarget.load(kind: runtime.endpoint.kind, running: runtime.settings, latest: settings,
-                                                         accounts: accounts, caches: caches)
-                // Try current endpoint once; on timeout with an active physical path, fail over immediately to healthy backups.
-                var candidates = [runtime.endpoint]
-                if (runtime.automatic || settings.autoFailover), let cached {
-                    candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
-                        .filter { $0 != runtime.endpoint }
-                }
-                try await verifyCandidates(candidates, automatic: runtime.automatic)
-                restoredVerifyFailCount = 0
-                lastRestoredVerifyFailureUptime = 0
-                storeChoice(endpoint: selected, automatic: runtime.automatic)
+                try await performRestoredVerificationProbe(runtime: runtimeState)
             } catch {
-                if !Task.isCancelled && !(error is CancellationError) {
-                    if !isPhysicalNetworkSatisfied || !isCurrentPhysicalPathSatisfiedNow() || Self.isOfflineNetworkError(error) {
-                        // Device entered Airplane Mode or lost cellular/Wi-Fi signal; keep the tunnel alive
-                        // in silent suspend and let NWPathMonitor re-verify automatically when network returns.
-                        restoredVerifyFailCount = 0
-                        lastRestoredVerifyFailureUptime = 0
-                        return
-                    }
-                    restoredVerifyFailCount += 1
-                    lastRestoredVerifyFailureUptime = ProcessInfo.processInfo.systemUptime
-                    if manager?.isOnDemandEnabled != true && restoredVerifyFailCount >= 2 {
-                        stopUnverifiedConnection(disableOnDemand: false)
-                        fail(error)
-                    } else {
-                        let cooldown = restoredVerifyFailCount == 1
-                            ? 3.0
-                            : min(60.0, 8.0 * pow(2.0, Double(min(restoredVerifyFailCount - 1, 3))))
-                        restoredVerifyRetryTask?.cancel()
-                        let retryToken = UUID()
-                        restoredVerifyRetryToken = retryToken
-                        restoredVerifyRetryTask = Task { @MainActor [weak self] in
-                            defer {
-                                if let self, self.restoredVerifyRetryToken == retryToken {
-                                    self.restoredVerifyRetryTask = nil
-                                }
-                            }
-                            try? await Task.sleep(for: .seconds(cooldown + 0.25))
-                            guard let self, !Task.isCancelled, self.foreground, self.restoredVerifyRetryToken == retryToken else { return }
-                            self.verifyRestoredTunnel()
-                        }
-                        if restoredVerifyFailCount >= 2 {
-                            fail(error)
-                        }
+                handleRestoredVerificationFailure(error)
+            }
+        }
+    }
+
+    private func startSilentRestoredVerification(for expectedRuntime: ActiveTunnelState) {
+        cancelSilentRestoredVerification()
+        let token = UUID()
+        silentVerifyTaskToken = token
+        silentVerifyTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.silentVerifyTaskToken == token {
+                    self.silentVerifyTask = nil
+                }
+            }
+            do {
+                try await performRestoredVerificationProbe(runtime: expectedRuntime, expectedSilentToken: token)
+            } catch {
+                guard !Task.isCancelled, !(error is CancellationError),
+                      self.silentVerifyTaskToken == token,
+                      self.systemConnected, !self.stoppingConnection, !self.userInitiatedDisconnect, !self.switching,
+                      self.runtimeState == expectedRuntime else { return }
+                if !isPhysicalNetworkSatisfied || !isCurrentPhysicalPathSatisfiedNow() || Self.isOfflineNetworkError(error) {
+                    restoredVerifyFailCount = 0
+                    lastRestoredVerifyFailureUptime = 0
+                    return
+                }
+                // Demote optimistic connected state so UI reflects recovery/failover honestly.
+                if self.verifiedRuntime == expectedRuntime {
+                    self.verifiedRuntime = nil
+                }
+                handleRestoredVerificationFailure(error)
+            }
+        }
+    }
+
+    private func isSilentRestoredProbeStillValid(token: UUID?, expectedRuntime: ActiveTunnelState?) -> Bool {
+        guard let token else { return true }
+        guard silentVerifyTaskToken == token,
+              systemConnected, !stoppingConnection, !userInitiatedDisconnect, !switching else {
+            return false
+        }
+        if let expectedRuntime, runtimeState != expectedRuntime {
+            return false
+        }
+        return true
+    }
+
+    private func performRestoredVerificationProbe(runtime: ActiveTunnelState?, expectedSilentToken: UUID? = nil) async throws {
+        guard let runtime else {
+            let verified = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+            try Task.checkCancellation()
+            guard isSilentRestoredProbeStillValid(token: expectedSilentToken, expectedRuntime: nil) else { return }
+            restoredVerifyFailCount = 0
+            lastRestoredVerifyFailureUptime = 0
+            markConnected(verified)
+            return
+        }
+        if runtime.settings.protocolPreference == .glados {
+            let verified = try await verifyCurrentTunnel(minimumTimeout: 6, allowFallback: false)
+            try Task.checkCancellation()
+            guard isSilentRestoredProbeStillValid(token: expectedSilentToken, expectedRuntime: runtime) else { return }
+            restoredVerifyFailCount = 0
+            lastRestoredVerifyFailureUptime = 0
+            markConnected(verified)
+            return
+        }
+        let cached = try CachedTunnelTarget.load(kind: runtime.endpoint.kind, running: runtime.settings, latest: settings,
+                                                 accounts: accounts, caches: caches)
+        // Try current endpoint once; on timeout with an active physical path, fail over immediately to healthy backups.
+        var candidates = [runtime.endpoint]
+        if (runtime.automatic || settings.autoFailover), let cached {
+            candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
+                .filter { $0 != runtime.endpoint }
+        }
+        try await verifyCandidates(candidates, automatic: runtime.automatic)
+        try Task.checkCancellation()
+        guard isSilentRestoredProbeStillValid(token: expectedSilentToken, expectedRuntime: nil) else { return }
+        restoredVerifyFailCount = 0
+        lastRestoredVerifyFailureUptime = 0
+        storeChoice(endpoint: selected, automatic: runtime.automatic)
+    }
+
+    private func handleRestoredVerificationFailure(_ error: Error) {
+        guard !Task.isCancelled && !(error is CancellationError) else { return }
+        if !isPhysicalNetworkSatisfied || !isCurrentPhysicalPathSatisfiedNow() || Self.isOfflineNetworkError(error) {
+            // Device entered Airplane Mode or lost cellular/Wi-Fi signal; keep the tunnel alive
+            // in silent suspend and let NWPathMonitor re-verify automatically when network returns.
+            restoredVerifyFailCount = 0
+            lastRestoredVerifyFailureUptime = 0
+            return
+        }
+        restoredVerifyFailCount += 1
+        lastRestoredVerifyFailureUptime = ProcessInfo.processInfo.systemUptime
+        if manager?.isOnDemandEnabled != true && restoredVerifyFailCount >= 2 {
+            stopUnverifiedConnection(disableOnDemand: false)
+            fail(error)
+        } else {
+            let cooldown = restoredVerifyFailCount == 1
+                ? 3.0
+                : min(60.0, 8.0 * pow(2.0, Double(min(restoredVerifyFailCount - 1, 3))))
+            restoredVerifyRetryTask?.cancel()
+            let retryToken = UUID()
+            restoredVerifyRetryToken = retryToken
+            restoredVerifyRetryTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.restoredVerifyRetryToken == retryToken {
+                        self.restoredVerifyRetryTask = nil
                     }
                 }
+                try? await Task.sleep(for: .seconds(cooldown + 0.25))
+                guard let self, !Task.isCancelled, self.foreground, self.restoredVerifyRetryToken == retryToken else { return }
+                self.verifyRestoredTunnel()
+            }
+            if restoredVerifyFailCount >= 2 {
+                fail(error)
             }
         }
     }
@@ -1063,6 +1191,7 @@ extension VPNModel {
 
 
     func connect() async {
+        cancelSilentRestoredVerification()
         guard !preparingApp, !authorizingVPN, connectionTask == nil, !measuring, !switching, !disconnectingForOptimization, !active else { return }
         userInitiatedDisconnect = false
         settingsDebounceTask?.cancel()
@@ -1404,7 +1533,7 @@ extension VPNModel {
         secondaryProtocolTask = nil
         clearOptimizationCompletionBanner()
         switchingTaskToken = UUID(); switchingTask?.cancel(); switchingTask = nil; switching = false; switchingTargetID = nil
-        measurementTask?.cancel(); connectionTaskToken = UUID(); connectionTask?.cancel(); connectionTask = nil
+        cancelSilentRestoredVerification(); measurementTask?.cancel(); connectionTaskToken = UUID(); connectionTask?.cancel(); connectionTask = nil
         invalidateVerification(); stopUnverifiedConnection()
         endBackgroundExecution(force: true)
         message = "正在断开隧道"

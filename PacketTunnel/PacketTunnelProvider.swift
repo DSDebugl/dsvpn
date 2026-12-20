@@ -3162,6 +3162,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
             let s = nativeL3?.snapshot()
             let errStats = nativeL3?.errorStats()
+            let health = nativeL3?.healthSnapshot()
             var reply: [String: Any] = [
                 "core": "Rust-lwIP-V4",
                 "endpoint": activeGLaDOSNode.map { "glados:\($0.tag)" } ?? selected?.id ?? "",
@@ -3179,6 +3180,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 "memoryBytes": Self.processMemoryFootprint(),
                 "engineErrors": errStats?.summaryString ?? "none",
                 "engineTelemetry": errStats?.telemetryString ?? "",
+                "lastRxAgeMs": errStats?.lastRxAgeMs ?? UInt64(Int64.max),
+                "txStalled": errStats?.txStalled ?? false,
+                "proxyRxPackets": health?.proxyRxPackets ?? 0,
+                "isNetworkSuspended": isNetworkSuspended,
+                "isEngineSleeping": isEngineSleeping,
                 "logs": Diagnostics.read("tunnel")
             ]
             if let runtimeState, let data = try? JSONEncoder().encode(runtimeState), let object = try? JSONSerialization.jsonObject(with: data) {

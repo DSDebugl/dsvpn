@@ -992,3 +992,30 @@ enum StallIdleGapPolicy {
         return (nowSeconds - lastTxActivitySeconds) > thresholdSeconds
     }
 }
+
+struct RestoredTunnelHealth: Equatable, Sendable {
+    let proxyRxPackets: UInt64
+    let lastRxAgeMs: UInt64
+    let txStalled: Bool
+    let isNetworkSuspended: Bool
+    let isEngineSleeping: Bool
+}
+
+enum RestoredTunnelFastPathPolicy {
+    static let maxFreshRxAgeMs: UInt64 = 15_000
+
+    /// Determines whether a cold-started app can optimistically display "Connected"
+    /// while performing silent end-to-end verification in the background.
+    /// Requires recent real upstream proxy RX (never masked by local direct/FakeIP traffic),
+    /// no active stall/sleep/suspend, and zero prior restored-verification failures.
+    static func canOptimisticallyTrust(
+        health: RestoredTunnelHealth,
+        restoredVerifyFailCount: Int
+    ) -> Bool {
+        guard restoredVerifyFailCount == 0 else { return false }
+        guard !health.isNetworkSuspended, !health.isEngineSleeping else { return false }
+        guard !health.txStalled else { return false }
+        guard health.proxyRxPackets > 0 else { return false }
+        return health.lastRxAgeMs < maxFreshRxAgeMs
+    }
+}

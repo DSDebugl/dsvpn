@@ -243,6 +243,7 @@ extension VPNModel {
     /// Attempts sub-300ms in-tunnel AnyTLS primary hot-switch via dynamic Darwin control channel,
     /// falling back gracefully to full tunnel restart only if the extension does not ACK.
     func hotSwitchAnyTLSNode(_ node: AnyTLSNode) {
+        cancelSilentRestoredVerification()
         switchingTask?.cancel()
         let switchToken = UUID()
         switchingTaskToken = switchToken

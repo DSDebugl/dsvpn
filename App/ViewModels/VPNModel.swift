@@ -161,6 +161,8 @@ final class VPNModel {
     @ObservationIgnored var currentPhysicalInterface: String?
     var isPhysicalNetworkSatisfied = true
     @ObservationIgnored var connectionTaskToken = UUID()
+    @ObservationIgnored var silentVerifyTask: Task<Void, Never>?
+    @ObservationIgnored var silentVerifyTaskToken = UUID()
     @ObservationIgnored var resetIdentityTaskToken = UUID()
     @ObservationIgnored var personalAccountHomeSyncTaskToken = UUID()
     @ObservationIgnored var resetIdentityTask: Task<Void, Never>?
@@ -301,6 +303,7 @@ final class VPNModel {
         onDemandSaveTask?.cancel()
         restoredVerifyRetryTask?.cancel()
         connectionTask?.cancel()
+        cancelSilentRestoredVerification()
         stopTask?.cancel()
         diagnosticsReportTask?.cancel()
         routingSyncTask?.cancel()
@@ -805,6 +808,7 @@ final class VPNModel {
         watchdog.stop()
         stopTrafficPolling()
         stopNetworkPathMonitor()
+        cancelSilentRestoredVerification()
         restoredVerifyRetryToken = UUID()
         restoredVerifyRetryTask?.cancel()
         restoredVerifyRetryTask = nil
@@ -845,6 +849,7 @@ final class VPNModel {
         preparationTask?.cancel()
         measurementTask?.cancel()
         connectionTask?.cancel()
+        cancelSilentRestoredVerification()
         switchingTaskToken = UUID()
         switchingTask?.cancel()
         switchingTask = nil

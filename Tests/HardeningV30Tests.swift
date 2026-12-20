@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.37")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.39")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -722,5 +722,32 @@ final class HardeningV30Tests: XCTestCase {
         XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: 293_000, lastTxActivityMs: 10_000))
         XCTAssertFalse(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 120.0, lastTxActivitySeconds: 95.0))
         XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 380.0, lastTxActivitySeconds: 95.0))
+    }
+
+    func testRestoredTunnelFastPathPolicyEnforcesProxyHealthAndGuards() {
+        let healthy = RestoredTunnelHealth(
+            proxyRxPackets: 12,
+            lastRxAgeMs: 4_500,
+            txStalled: false,
+            isNetworkSuspended: false,
+            isEngineSleeping: false
+        )
+        XCTAssertTrue(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: healthy, restoredVerifyFailCount: 0))
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: healthy, restoredVerifyFailCount: 1))
+
+        let zeroProxyRx = RestoredTunnelHealth(proxyRxPackets: 0, lastRxAgeMs: 1_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: false)
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: zeroProxyRx, restoredVerifyFailCount: 0))
+
+        let staleRx = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 15_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: false)
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: staleRx, restoredVerifyFailCount: 0))
+
+        let stalled = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 2_000, txStalled: true, isNetworkSuspended: false, isEngineSleeping: false)
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: stalled, restoredVerifyFailCount: 0))
+
+        let suspended = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 2_000, txStalled: false, isNetworkSuspended: true, isEngineSleeping: false)
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: suspended, restoredVerifyFailCount: 0))
+
+        let sleeping = RestoredTunnelHealth(proxyRxPackets: 50, lastRxAgeMs: 2_000, txStalled: false, isNetworkSuspended: false, isEngineSleeping: true)
+        XCTAssertFalse(RestoredTunnelFastPathPolicy.canOptimisticallyTrust(health: sleeping, restoredVerifyFailCount: 0))
     }
 }
