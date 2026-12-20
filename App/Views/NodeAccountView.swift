@@ -1579,29 +1579,34 @@ private struct DirectDNSEditorSheet: View {
                                     .foregroundStyle(Color(.secondaryLabel))
                                     .padding(.horizontal, 4)
 
-                                HStack(spacing: 8) {
-                                    ForEach(Self.quickPresets, id: \.ip) { item in
-                                        Button {
-                                            appendQuickIP(item.ip)
-                                        } label: {
-                                            Text(item.label)
-                                                .font(.caption.monospaced().weight(.medium))
-                                                .foregroundStyle(DSTheme.sapphire)
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(
-                                                    Capsule()
-                                                        .fill(DSTheme.sapphire.opacity(isDark ? 0.16 : 0.10))
-                                                        .overlay(
-                                                            Capsule()
-                                                                .strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.30 : 0.18), lineWidth: 0.6)
-                                                        )
-                                                )
+                                ScrollView(.horizontal) {
+                                    HStack(spacing: 8) {
+                                        ForEach(Self.quickPresets, id: \.ip) { item in
+                                            Button {
+                                                appendQuickIP(item.ip)
+                                            } label: {
+                                                Text(item.label)
+                                                    .font(.caption.monospaced().weight(.medium))
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .foregroundStyle(DSTheme.sapphire)
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(DSTheme.sapphire.opacity(isDark ? 0.16 : 0.10))
+                                                            .overlay(
+                                                                Capsule()
+                                                                    .strokeBorder(DSTheme.sapphire.opacity(isDark ? 0.30 : 0.18), lineWidth: 0.6)
+                                                            )
+                                                    )
+                                            }
+                                            .buttonStyle(DSTactileButtonStyle())
                                         }
-                                        .buttonStyle(DSTactileButtonStyle())
                                     }
-                                    Spacer(minLength: 0)
+                                    .padding(.vertical, 1)
                                 }
+                                .scrollIndicators(.hidden)
                             }
                             .transition(.opacity.combined(with: .move(edge: .top)))
                         }

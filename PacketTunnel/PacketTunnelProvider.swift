@@ -78,6 +78,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var watchdogTxAtStallStart: UInt64 = 0
     private var watchdogTxBytesAtStallStart: UInt64 = 0
     private var watchdogStallSinceUptime: TimeInterval?
+    private var watchdogLastTxActivityUptime: TimeInterval = 0
     private var watchdogPostWakeGraceUptime: TimeInterval?
     /// Monotonic clock including iOS deep sleep (immune to NTP jumps and sleep pause).
     private static func monotonicBootSeconds() -> TimeInterval {
@@ -678,6 +679,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastWgHandshakeFailures = 0
             watchdogLastProxyErrors = 0
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogPostWakeGraceUptime = nil
             watchdogLastFailoverUptime = 0
             watchdogStage1RebuiltForStall = false
@@ -734,6 +736,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.pathDebounceItem?.cancel()
                         self.pathDebounceItem = nil
                         self.watchdogStallSinceUptime = nil
+                        self.watchdogLastTxActivityUptime = 0
                         guard !self.isNetworkSuspended else { return }
                         self.unsatisfiedDebounceItem?.cancel()
                         let delayMs = self.isApplyingSettingsOrSwitching ? 1_500 : 600
@@ -804,6 +807,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
                                         self.watchdogLastProxyErrors = h.proxyErrors
                                         self.watchdogStallSinceUptime = nil
+                                        self.watchdogLastTxActivityUptime = 0
                                         self.watchdogStage1RebuiltForStall = false
                                     } else if let existingStall = self.watchdogStallSinceUptime {
                                         // Preserve ongoing stall across rapid NWPath handovers with a 4s post-switch grace window
@@ -927,6 +931,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastWgHandshakeFailures = 0
             watchdogLastProxyErrors = 0
                 watchdogStallSinceUptime = nil
+                watchdogLastTxActivityUptime = 0
                 watchdogPostWakeGraceUptime = nil
                 watchdogLastFailoverUptime = 0
                 watchdogStage1RebuiltForStall = false
@@ -985,6 +990,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             self.pathDebounceItem?.cancel()
                             self.pathDebounceItem = nil
                             self.watchdogStallSinceUptime = nil
+                            self.watchdogLastTxActivityUptime = 0
                             guard !self.isNetworkSuspended else { return }
                             self.unsatisfiedDebounceItem?.cancel()
                             let delayMs = self.isApplyingSettingsOrSwitching ? 1_500 : 600
@@ -1053,6 +1059,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
                                         self.watchdogLastProxyErrors = h.proxyErrors
                                             self.watchdogStallSinceUptime = nil
+                                            self.watchdogLastTxActivityUptime = 0
                                             self.watchdogStage1RebuiltForStall = false
                                         } else if let existingStall = self.watchdogStallSinceUptime {
                                             self.watchdogStallSinceUptime = max(existingStall, now - 2.0)
@@ -1205,6 +1212,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         pathDebounceItem?.cancel()
         pathDebounceItem = nil
         watchdogStallSinceUptime = nil
+        watchdogLastTxActivityUptime = 0
         watchdogStage1RebuiltForStall = false
         watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
         lastPathStatus = defaultPath?.status ?? .satisfied
@@ -1878,6 +1886,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
                                         self.watchdogLastProxyErrors = h.proxyErrors
                                 self.watchdogStallSinceUptime = nil
+                                self.watchdogLastTxActivityUptime = 0
                                 self.watchdogStage1RebuiltForStall = false
                                 self.watchdogFailedEndpoints.clear(targetNode.id); self.watchdogConsecutiveZeroRxFailovers = 0; self.watchdogLastZeroRxFailoverBootTime = 0
                                 self.finishApplyingSettingsOrSwitching()
@@ -1980,12 +1989,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
             watchdogLastProxyErrors = health.proxyErrors
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
             return
         }
         guard !isApplyingSettingsOrSwitching, !isSettingsOutcomeBlocked() else {
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             return
         }
@@ -2005,6 +2016,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
             watchdogLastProxyErrors = health.proxyErrors
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogPostWakeGraceUptime = nil
             watchdogStage1RebuiltForStall = false
             watchdogConsecutiveZeroRxFailovers = 0
@@ -2022,6 +2034,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if watchdogStallSinceUptime == nil {
             guard txIncreased || udpErrorsIncreased || wgHandshakeFailuresIncreased || proxyErrorsIncreased else { return }
             watchdogStallSinceUptime = now
+            watchdogLastTxActivityUptime = txIncreased ? now : 0
             watchdogTxAtStallStart = watchdogLastTxPackets
             watchdogTxBytesAtStallStart = watchdogLastTxBytes
             watchdogUdpErrorsAtStallStart = prevUdpErrors
@@ -2035,7 +2048,34 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStage1RebuiltForStall = false
             return
         }
+        let hadPriorTransportError = (health.udpIOErrors > watchdogUdpErrorsAtStallStart)
+            || (health.wgHandshakeFailures > watchdogWgHandshakeFailuresAtStallStart)
+            || (activeGLaDOSNode != nil && health.proxyErrors >= watchdogProxyErrorsAtStallStart + 3)
+        if !watchdogStage1RebuiltForStall && !hadPriorTransportError
+            && StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: now, lastTxActivitySeconds: watchdogLastTxActivityUptime) {
+            if txIncreased {
+                watchdogStallSinceUptime = now
+                watchdogLastTxActivityUptime = now
+                watchdogTxAtStallStart = watchdogLastTxPackets
+                watchdogTxBytesAtStallStart = watchdogLastTxBytes
+                watchdogUdpErrorsAtStallStart = prevUdpErrors
+                watchdogWgHandshakeFailuresAtStallStart = prevWgHandshakeFailures
+                watchdogProxyErrorsAtStallStart = prevProxyErrors
+                watchdogLastTxPackets = health.proxyTxPackets
+                watchdogLastTxBytes = health.proxyTxBytes
+                watchdogLastUdpIOErrors = health.udpIOErrors
+                watchdogLastWgHandshakeFailures = health.wgHandshakeFailures
+                watchdogLastProxyErrors = health.proxyErrors
+            } else {
+                watchdogStallSinceUptime = nil
+                watchdogLastTxActivityUptime = 0
+            }
+            return
+        }
         if txIncreased || udpErrorsIncreased || wgHandshakeFailuresIncreased || proxyErrorsIncreased {
+            if txIncreased {
+                watchdogLastTxActivityUptime = now
+            }
             watchdogLastTxPackets = health.proxyTxPackets
             watchdogLastTxBytes = health.proxyTxBytes
             watchdogLastUdpIOErrors = health.udpIOErrors
@@ -2086,6 +2126,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStage1RebuiltForStall = true
             watchdogStage1RebuildUptimes.append(bootNow)
             watchdogStallSinceUptime = now
+            watchdogLastTxActivityUptime = now
             watchdogTxAtStallStart = health.proxyTxPackets
             watchdogTxBytesAtStallStart = health.proxyTxBytes
             watchdogUdpErrorsAtStallStart = health.udpIOErrors
@@ -2112,6 +2153,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 performAnyTLSInExtensionFailover(now: bootNow, currentNode: gladosNode, currentState: current)
             } else {
                 watchdogStallSinceUptime = nil
+                watchdogLastTxActivityUptime = 0
                 watchdogLastFailoverUptime = bootNow
                 recordZeroRxFailover(now: bootNow)
                 nativeL3?.reconnectForWake(reason: "manual-anytls-blackhole", isExpensive: livePhysicalNetworkState().isExpensive)
@@ -2123,6 +2165,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             performInExtensionFailover(now: bootNow, current: current)
         } else {
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogLastFailoverUptime = bootNow
             recordZeroRxFailover(now: bootNow)
             nativeL3?.reconnectForWake(reason: "manual-blackhole", isExpensive: livePhysicalNetworkState().isExpensive)
@@ -2147,6 +2190,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             now: now
         ) else {
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogLastFailoverUptime = now
             recordZeroRxFailover(now: now)
             postTunnelAlert(
@@ -2159,6 +2203,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         watchdogStallSinceUptime = nil
+        watchdogLastTxActivityUptime = 0
         let expectedCurrentID = currentNode.id
         let gen = self.lifecycleGeneration
         let scheduleCascadeRetry: () -> Void = { [weak self] in
@@ -2250,6 +2295,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
                                         self.watchdogLastProxyErrors = h.proxyErrors
                             self.watchdogStallSinceUptime = nil
+                            self.watchdogLastTxActivityUptime = 0
                             self.watchdogStage1RebuiltForStall = false
                             let baseState = self.runtimeState ?? currentState
                             let nextState = baseState.selectingGLaDOS(nextNode, requestID: UUID(), settings: self.preferences)
@@ -2310,6 +2356,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                   now: now
               ) else {
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogLastFailoverUptime = now
             recordZeroRxFailover(now: now)
             Diagnostics.record("in-extension blackhole: no alternate WARP candidate; forcing socket reconnect", process: "tunnel")
@@ -2323,6 +2370,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         watchdogStallSinceUptime = nil
+        watchdogLastTxActivityUptime = 0
         let nextState = current.selecting(nextEndpoint, automatic: current.automatic, requestID: UUID(), settings: preferences)
         let gen = self.lifecycleGeneration
         commit(nextState, policy: livePolicy, targetAccount: account) { [weak self] result in
@@ -2985,6 +3033,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastWgHandshakeFailures = 0
             watchdogLastProxyErrors = 0
         watchdogStallSinceUptime = nil
+        watchdogLastTxActivityUptime = 0
         watchdogPostWakeGraceUptime = nil
         watchdogFailedEndpoints.reset(); watchdogConsecutiveZeroRxFailovers = 0; watchdogLastZeroRxFailoverBootTime = 0
         lastProcessedControlSeq = 0
@@ -3351,6 +3400,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastWgHandshakeFailures = h.wgHandshakeFailures
                                         self.watchdogLastProxyErrors = h.proxyErrors
                             self.watchdogStallSinceUptime = nil
+                            self.watchdogLastTxActivityUptime = 0
                             self.watchdogStage1RebuiltForStall = false
                         }
                         self.activeAccount = account
@@ -3419,6 +3469,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             unsatisfiedDebounceItem?.cancel()
             unsatisfiedDebounceItem = nil
             watchdogStallSinceUptime = nil
+            watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
             guard let engine = nativeL3 else {

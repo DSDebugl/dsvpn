@@ -914,3 +914,81 @@ struct TunnelTelemetryStore: Sendable {
         return try? JSONDecoder().decode(TunnelRuntimeTelemetry.self, from: data)
     }
 }
+
+enum WakeRebindDecision: Equatable, Sendable {
+    case rebind(staleRxSeconds: Int?)
+    case skipShortSleep
+}
+
+enum WakeRebindPolicy {
+    static let shortSleepThresholdSeconds: TimeInterval = 45.0
+    static let staleRxThresholdSeconds: TimeInterval = 75.0
+    static let wakeRebindCooldownSeconds: TimeInterval = 30.0
+
+    /// Decides whether a same-interface wake can safely skip UDP/transport rebind.
+    /// Even when each individual sleep is short (< 45s), repeated short wakes can accumulate
+    /// beyond router/carrier UDP NAT timeouts (> 75s without RX); in that case we proactively
+    /// rebind unless another wake/watchdog rebind already occurred within the 30s cooldown.
+    static func decide(
+        reason: String,
+        forceRebind: Bool,
+        prevIfIndex: UInt32,
+        currentIfIndex: UInt32,
+        sleepSeconds: TimeInterval,
+        nowBootSeconds: TimeInterval,
+        lastObservedRxBootSeconds: TimeInterval?,
+        lastWakeRebindBootSeconds: TimeInterval
+    ) -> WakeRebindDecision {
+        let isShortSameIfWake = reason == "wake"
+            && !forceRebind
+            && prevIfIndex == currentIfIndex
+            && currentIfIndex != 0
+            && sleepSeconds >= 0
+            && sleepSeconds < shortSleepThresholdSeconds
+        guard isShortSameIfWake else {
+            return .rebind(staleRxSeconds: nil)
+        }
+        let withinRebindCooldown = lastWakeRebindBootSeconds > 0
+            && nowBootSeconds >= lastWakeRebindBootSeconds
+            && (nowBootSeconds - lastWakeRebindBootSeconds) < wakeRebindCooldownSeconds
+        if withinRebindCooldown {
+            return .skipShortSleep
+        }
+        if let lastRxBoot = lastObservedRxBootSeconds, lastRxBoot > 0, nowBootSeconds >= lastRxBoot {
+            let rxIdleSeconds = nowBootSeconds - lastRxBoot
+            if rxIdleSeconds >= staleRxThresholdSeconds {
+                let staleSec: Int
+                if !rxIdleSeconds.isFinite || rxIdleSeconds >= Double(Int.max) {
+                    staleSec = Int.max
+                } else {
+                    staleSec = max(0, Int(rxIdleSeconds.rounded(.down)))
+                }
+                return .rebind(staleRxSeconds: staleSec)
+            }
+        }
+        return .skipShortSleep
+    }
+}
+
+enum StallIdleGapPolicy {
+    static let maxIdleGapSeconds: TimeInterval = 30.0
+    static let maxIdleGapMs: UInt64 = 30_000
+
+    static func shouldResetStaleAnchor(
+        nowMs: UInt64,
+        lastTxActivityMs: UInt64,
+        thresholdMs: UInt64 = maxIdleGapMs
+    ) -> Bool {
+        guard lastTxActivityMs > 0, nowMs >= lastTxActivityMs else { return false }
+        return (nowMs - lastTxActivityMs) > thresholdMs
+    }
+
+    static func shouldResetStaleAnchor(
+        nowSeconds: TimeInterval,
+        lastTxActivitySeconds: TimeInterval,
+        thresholdSeconds: TimeInterval = maxIdleGapSeconds
+    ) -> Bool {
+        guard lastTxActivitySeconds > 0, nowSeconds >= lastTxActivitySeconds else { return false }
+        return (nowSeconds - lastTxActivitySeconds) > thresholdSeconds
+    }
+}

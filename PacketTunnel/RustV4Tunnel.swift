@@ -160,6 +160,10 @@ final class RustV4Tunnel: @unchecked Sendable {
     private var lastSleepBootSeconds: TimeInterval?
     private var lastSameIfWakeLogBootSeconds: TimeInterval = 0
     private var suppressedSameIfWakeCount: Int = 0
+    private var lastObservedRxBootSeconds: TimeInterval?
+    private var lastObservedRxPacketsForBoot: UInt64 = 0
+    private var lastWakeRebindBootSeconds: TimeInterval = 0
+    private var errorStatsLastTxActivityMs: UInt64 = 0
     private var cachedWifiIfIndex: UInt32 = 0
     private var cachedCellularIfIndex: UInt32 = 0
     private var cachedOtherIfIndex: UInt32 = 0
@@ -260,8 +264,10 @@ final class RustV4Tunnel: @unchecked Sendable {
                            (now - self.lastSameExpensiveReconnectUptime) >= minCooldown {
                             self.lastSameExpensiveReconnectUptime = now
                             self.lastPathMonitorRebindUptime = now
+                            self.lastWakeRebindBootSeconds = now
                             self.lastDispatchedIfIndex = latestIdx
                             self.errorStatsStallSinceMs = nil
+                            self.errorStatsLastTxActivityMs = 0
                             self.errorStatsNeedsBaselineResync = true
                             shouldReconnect = true
                             reconnectHandle = handle
@@ -470,11 +476,15 @@ final class RustV4Tunnel: @unchecked Sendable {
         lastErrorStatsProxyTx = 0
         lastErrorStatsProxyRx = 0
         errorStatsStallSinceMs = nil
+        errorStatsLastTxActivityMs = 0
         errorStatsTxAtStallStart = 0
         errorStatsNeedsBaselineResync = false
         lastSleepBootSeconds = nil
         lastSameIfWakeLogBootSeconds = 0
         suppressedSameIfWakeCount = 0
+        lastObservedRxBootSeconds = nil
+        lastObservedRxPacketsForBoot = 0
+        lastWakeRebindBootSeconds = 0
         lock.unlock()
 
         oldHandle?.invalidateCallback()
@@ -538,7 +548,11 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
         lock.lock()
         errorStatsStallSinceMs = nil
+        errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
+        lastObservedRxBootSeconds = nil
+        lastObservedRxPacketsForBoot = 0
+        lastWakeRebindBootSeconds = 0
         lock.unlock()
     }
 
@@ -547,6 +561,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let now = Self.monotonicBootSeconds()
         lock.lock()
         errorStatsStallSinceMs = nil
+        errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
         let recentPathRebind = (now - lastPathMonitorRebindUptime) < 3.0
         lock.unlock()
@@ -561,6 +576,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             Diagnostics.record("tunnel reconnect reason=\(reason) if=\(prevIdx)->\(idx) exp=\(isExpensive.map(String.init) ?? "auto") rebind=deduped", process: "tunnel")
             return
         }
+        lock.lock()
+        lastWakeRebindBootSeconds = now
+        lock.unlock()
         Diagnostics.record("tunnel reconnect reason=\(reason) if=\(prevIdx)->\(idx) exp=\(isExpensive.map(String.init) ?? "auto")", process: "tunnel")
         _ = dsvpn_v4_reconnect_udp(handle.ptr, idx)
     }
@@ -570,6 +588,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         sleeping = true
         lastSleepBootSeconds = Self.monotonicBootSeconds()
         errorStatsStallSinceMs = nil
+        errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
         lock.unlock()
         pathMonitorQueue.async { [weak self] in
@@ -588,7 +607,10 @@ final class RustV4Tunnel: @unchecked Sendable {
         let sleptSinceBoot = lastSleepBootSeconds
         lastSleepBootSeconds = nil
         errorStatsStallSinceMs = nil
+        errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
+        let observedRxBoot = lastObservedRxBootSeconds
+        let lastRebindBoot = lastWakeRebindBootSeconds
         lock.unlock()
         pathMonitorQueue.async { [weak self] in
             self?.sameExpensiveHandoverWork?.cancel()
@@ -600,11 +622,33 @@ final class RustV4Tunnel: @unchecked Sendable {
             let idx = currentInterfaceIndex(isExpensive: isExpensive)
             recordDispatchedIfIndex(idx)
             let sleepSeconds = sleptSinceBoot.map { nowBoot - $0 } ?? .infinity
-            let skipShortSameIfRebind = reason == "wake" && !forceRebind && prevIdx == idx && idx != 0 && sleepSeconds >= 0 && sleepSeconds < 45.0
-            let isRoutineSameIfWake = (reason == "wake" && !forceRebind && prevIdx == idx && idx != 0)
+            let decision = WakeRebindPolicy.decide(
+                reason: reason,
+                forceRebind: forceRebind,
+                prevIfIndex: prevIdx,
+                currentIfIndex: idx,
+                sleepSeconds: sleepSeconds,
+                nowBootSeconds: nowBoot,
+                lastObservedRxBootSeconds: observedRxBoot,
+                lastWakeRebindBootSeconds: lastRebindBoot
+            )
+            let skipShortSameIfRebind: Bool
+            let staleRxSeconds: Int?
+            switch decision {
+            case .skipShortSleep:
+                skipShortSameIfRebind = true
+                staleRxSeconds = nil
+            case .rebind(let staleSec):
+                skipShortSameIfRebind = false
+                staleRxSeconds = staleSec
+            }
+            let isRoutineSameIfWake = (reason == "wake" && !forceRebind && prevIdx == idx && idx != 0 && staleRxSeconds == nil)
             var shouldLog = true
             var suppressedBeforeLog = 0
             lock.lock()
+            if !skipShortSameIfRebind {
+                lastWakeRebindBootSeconds = nowBoot
+            }
             if isRoutineSameIfWake && lastSameIfWakeLogBootSeconds > 0 && (nowBoot - lastSameIfWakeLogBootSeconds) < 600.0 {
                 suppressedSameIfWakeCount += 1
                 shouldLog = false
@@ -617,7 +661,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             }
             lock.unlock()
             if shouldLog {
-                let rebindTag = skipShortSameIfRebind ? " rebind=skipped" : ""
+                let rebindTag = skipShortSameIfRebind ? " rebind=skipped" : (staleRxSeconds.map { " staleRx=\($0)s" } ?? "")
                 let suppressedTag = suppressedBeforeLog > 0 ? " suppressed=\(suppressedBeforeLog)" : ""
                 Diagnostics.record("tunnel wake reason=\(reason) if=\(prevIdx)->\(idx) exp=\(isExpensive.map(String.init) ?? "auto")\(rebindTag)\(suppressedTag)", process: "tunnel")
             }
@@ -692,7 +736,11 @@ final class RustV4Tunnel: @unchecked Sendable {
         if rc == 0 {
             lock.lock()
             errorStatsStallSinceMs = nil
+            errorStatsLastTxActivityMs = 0
             errorStatsNeedsBaselineResync = true
+            lastObservedRxBootSeconds = nil
+            lastObservedRxPacketsForBoot = 0
+            lastWakeRebindBootSeconds = 0
             lock.unlock()
         }
         return rc
@@ -772,11 +820,17 @@ final class RustV4Tunnel: @unchecked Sendable {
         let rxAge = (st.rx_packets > 0 && st.uptime_ms >= st.last_rx_uptime_ms)
             ? (st.uptime_ms - st.last_rx_uptime_ms)
             : st.uptime_ms
+        let nowBoot = Self.monotonicBootSeconds()
         lock.lock()
+        if st.rx_packets > lastObservedRxPacketsForBoot {
+            lastObservedRxPacketsForBoot = st.rx_packets
+            lastObservedRxBootSeconds = nowBoot
+        }
         if sleeping {
             lastErrorStatsProxyRx = pRxPkts
             lastErrorStatsProxyTx = pTxPkts
             errorStatsStallSinceMs = nil
+            errorStatsLastTxActivityMs = 0
             errorStatsTxAtStallStart = pTxPkts
             errorStatsNeedsBaselineResync = true
         } else if errorStatsNeedsBaselineResync || st.uptime_ms < lastErrorStatsUptimeMs || pRxPkts > lastErrorStatsProxyRx {
@@ -784,13 +838,23 @@ final class RustV4Tunnel: @unchecked Sendable {
             lastErrorStatsProxyRx = pRxPkts
             lastErrorStatsProxyTx = pTxPkts
             errorStatsStallSinceMs = nil
+            errorStatsLastTxActivityMs = 0
             errorStatsTxAtStallStart = pTxPkts
         } else if pTxPkts > lastErrorStatsProxyTx {
-            if errorStatsStallSinceMs == nil {
+            let priorDelta: UInt64 = lastErrorStatsProxyTx >= errorStatsTxAtStallStart ? (lastErrorStatsProxyTx - errorStatsTxAtStallStart) : 0
+            if errorStatsStallSinceMs == nil
+                || (priorDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs)) {
                 errorStatsStallSinceMs = st.uptime_ms
                 errorStatsTxAtStallStart = lastErrorStatsProxyTx
             }
             lastErrorStatsProxyTx = pTxPkts
+            errorStatsLastTxActivityMs = st.uptime_ms
+        } else if errorStatsStallSinceMs != nil {
+            let currentDelta: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
+            if currentDelta < 8 && StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: st.uptime_ms, lastTxActivityMs: errorStatsLastTxActivityMs) {
+                errorStatsStallSinceMs = nil
+                errorStatsLastTxActivityMs = 0
+            }
         }
         lastErrorStatsUptimeMs = st.uptime_ms
         let txDeltaDuringStall: UInt64 = pTxPkts >= errorStatsTxAtStallStart ? (pTxPkts - errorStatsTxAtStallStart) : 0
@@ -849,7 +913,12 @@ final class RustV4Tunnel: @unchecked Sendable {
         var pRxBytes: UInt64 = 0
         dsvpn_v4_get_proxy_stats(handle.ptr, &pTxPkts, &pRxPkts, &pTxBytes, &pRxBytes)
         let now = ProcessInfo.processInfo.systemUptime
+        let nowBoot = Self.monotonicBootSeconds()
         lock.lock()
+        if st.rx_packets > lastObservedRxPacketsForBoot {
+            lastObservedRxPacketsForBoot = st.rx_packets
+            lastObservedRxBootSeconds = nowBoot
+        }
         if st.rx_packets > lastRxPacketsObserved || st.tx_packets > lastTxPacketsObserved {
             lastRxPacketsObserved = max(lastRxPacketsObserved, st.rx_packets)
             lastTxPacketsObserved = max(lastTxPacketsObserved, st.tx_packets)

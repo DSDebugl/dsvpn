@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.32")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "7.9.36")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -635,5 +635,92 @@ final class HardeningV30Tests: XCTestCase {
         let decoded = try JSONDecoder().decode(UserSettings.self, from: legacyJSON)
         XCTAssertEqual(decoded.customDirectDNS, "")
         XCTAssertTrue(decoded.directDNSPort53Escape)
+    }
+
+    func testWakeRebindPolicyRefreshesStaleNatAcrossShortSleepsWithCooldown() {
+        // Fresh RX (< 75s) during short sleep (< 45s) on same interface -> skip rebind
+        let fresh = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 18,
+            nowBootSeconds: 1000,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 0
+        )
+        XCTAssertEqual(fresh, .skipShortSleep)
+
+        // Cumulative short wakes caused RX idle >= 75s -> proactively rebind
+        let stale = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 18,
+            nowBootSeconds: 1050,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 800
+        )
+        XCTAssertEqual(stale, .rebind(staleRxSeconds: 90))
+
+        // Within 30s wake rebind cooldown -> skip to avoid wake-storm thrashing
+        let cooled = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 12,
+            nowBootSeconds: 1065,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 1050
+        )
+        XCTAssertEqual(cooled, .skipShortSleep)
+
+        // Interface switch always rebinds
+        let switched = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 24,
+            sleepSeconds: 5,
+            nowBootSeconds: 1065,
+            lastObservedRxBootSeconds: 1060,
+            lastWakeRebindBootSeconds: 1060
+        )
+        XCTAssertEqual(switched, .rebind(staleRxSeconds: nil))
+
+        // Clock skew (now < lastWakeRebind) must fail open rather than suppressing stale-RX rebind
+        let skewed = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 10,
+            nowBootSeconds: 1050,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 1200
+        )
+        XCTAssertEqual(skewed, .rebind(staleRxSeconds: 90))
+
+        // Non-finite rxIdleSeconds must clamp safely to Int.max without IEEE-754 Int(Double(Int.max)) trap
+        let nonFinite = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 10,
+            nowBootSeconds: .infinity,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 0
+        )
+        XCTAssertEqual(nonFinite, .rebind(staleRxSeconds: Int.max))
+    }
+
+    func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {
+        XCTAssertFalse(StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: 25_000, lastTxActivityMs: 10_000))
+        XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowMs: 293_000, lastTxActivityMs: 10_000))
+        XCTAssertFalse(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 120.0, lastTxActivitySeconds: 95.0))
+        XCTAssertTrue(StallIdleGapPolicy.shouldResetStaleAnchor(nowSeconds: 380.0, lastTxActivitySeconds: 95.0))
     }
 }
