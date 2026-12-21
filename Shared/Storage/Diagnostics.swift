@@ -95,9 +95,19 @@ enum Diagnostics {
                     try? FileManager.default.removeItem(at: url)
                     return
                 }
-                let tail = lines.suffix(maxLines).joined(separator: "\n")
                 let ts = formatISO(Date())
-                let header = "\(ts) --- previous \(safe) tail (\(min(lines.count, maxLines)) lines) ---\n\(tail)\n\(ts) --- new \(safe) session ---\n"
+                let budget = max(1024, maxBytes - 256)
+                var kept: [Substring] = []
+                var keptBytes = 0
+                for line in lines.suffix(maxLines).reversed() {
+                    let lineBytes = line.utf8.count + (kept.isEmpty ? 0 : 1)
+                    if !kept.isEmpty && keptBytes + lineBytes > budget { break }
+                    kept.append(line)
+                    keptBytes += lineBytes
+                }
+                kept.reverse()
+                let tail = kept.joined(separator: "\n")
+                let header = "\(ts) --- previous \(safe) tail (\(kept.count) lines) ---\n\(tail)\n\(ts) --- new \(safe) session ---\n"
                 if let data = header.data(using: .utf8) {
                     try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
@@ -110,8 +120,18 @@ enum Diagnostics {
             guard let root = try? WARPConfiguration.container() else { return }
             _ = tryWithFileLock(root: root, process: "snapshot") {
                 let url = root.appendingPathComponent("last-tunnel-snapshot.txt")
-                let payload = "\(formatISO(Date())) \(text.prefix(60_000))"
-                if let data = payload.data(using: .utf8), data.count <= 64 * 1024 {
+                let header = "\(formatISO(Date())) "
+                var payload = header + text
+                let maxBytes = 64 * 1024
+                if payload.utf8.count > maxBytes {
+                    let utf8 = payload.utf8
+                    var endIdx = utf8.index(utf8.startIndex, offsetBy: maxBytes)
+                    while endIdx > utf8.startIndex, String.Index(endIdx, within: payload) == nil {
+                        endIdx = utf8.index(before: endIdx)
+                    }
+                    payload = String(payload[..<endIdx])
+                }
+                if let data = payload.data(using: .utf8), data.count <= maxBytes {
                     try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
                 }
             }

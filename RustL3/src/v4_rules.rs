@@ -288,7 +288,7 @@ impl RuleEngine {
                     if prefix > 32 {
                         return Err("invalid ipv4 prefix".to_string());
                     }
-                    if let Ok(net) = Ipv4Network::new(Ipv4Addr::from(ip_u32), prefix) {
+                    if let Ok(net) = Ipv4Network::new_truncate(Ipv4Addr::from(ip_u32), prefix) {
                         let _ = ip_table.insert(IpNetwork::V4(net), (slot as u16, decision));
                     }
                 }
@@ -440,6 +440,7 @@ impl RuleEngine {
         }
         // Stack buffer for lowercase normalization (avoid heap alloc for normal hostnames <= 255 bytes)
         let mut buf = [0u8; 256];
+        let owned_lower: String;
         let lower: &str = if norm.len() <= buf.len() {
             for (i, b) in norm.bytes().enumerate() {
                 buf[i] = b.to_ascii_lowercase();
@@ -447,7 +448,8 @@ impl RuleEngine {
             // SAFETY: input was valid UTF-8 and only ASCII uppercase bytes were lowercased.
             unsafe { std::str::from_utf8_unchecked(&buf[..norm.len()]) }
         } else {
-            return default_decision;
+            owned_lower = norm.to_ascii_lowercase();
+            &owned_lower
         };
 
         let bytes = lower.as_bytes();

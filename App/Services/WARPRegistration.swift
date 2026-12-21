@@ -65,7 +65,10 @@ struct WARPRegistration: WARPRegistering {
     func registerZeroTrust(teamName: String, jwtToken: String, kind: WARPProtocol = .awg) async throws -> WARPAccount {
         let cleanTeam = teamName.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanJWT = jwtToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTeam.isEmpty, cleanJWT.split(separator: ".").count == 3 else {
+        let jwtHasIllegalChars = cleanJWT.unicodeScalars.contains { scalar in
+            scalar.value < 0x21 || scalar.value > 0x7E
+        }
+        guard !cleanTeam.isEmpty, !jwtHasIllegalChars, cleanJWT.split(separator: ".").count == 3 else {
             throw WARPError.message("Zero Trust 登录令牌无效，请重新登录。")
         }
         var account = WARPAccount.make(kind: kind, origin: .zeroTrust)
@@ -524,6 +527,11 @@ struct WARPRegistration: WARPRegistering {
         for (k, v) in request.allHTTPHeaderFields ?? [:] {
             if k.lowercased() == "host" || k.lowercased() == "connection" || k.lowercased() == "content-length" {
                 continue
+            }
+            let invalidKey = k.unicodeScalars.contains { $0.value < 0x21 || $0.value > 0x7E || $0 == ":" }
+            let invalidVal = v.unicodeScalars.contains { $0 == "\r" || $0 == "\n" || $0.value == 0 }
+            if invalidKey || invalidVal {
+                throw WARPError.message("请求头包含非法字符。")
             }
             head += "\(k): \(v)\r\n"
         }

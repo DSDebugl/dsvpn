@@ -178,7 +178,7 @@ struct NodePickerSheet: View {
                                         : (model.allGLaDOSNodes.isEmpty ? Color(.tertiaryLabel) : .primary)
                                 )
                             }
-                            .disabled(model.allGLaDOSNodes.isEmpty || model.isAnyTLSWorking)
+                            .disabled(model.allGLaDOSNodes.isEmpty || model.isAnyTLSBusy)
 
                             NavigationLink {
                                 GLaDOSSubscriptionsView(model: model)
@@ -268,7 +268,7 @@ struct NodePickerSheet: View {
                     Spacer()
                     Button {
                         DSHaptics.success()
-                        UIPasteboard.general.string = ip
+                        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: ip]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
                         copiedIP = true
                         copyResetTask?.cancel()
                         copyResetTask = Task { @MainActor in
@@ -756,12 +756,12 @@ struct NodePickerSheet: View {
                 }
             }
         }
-        .onAppear {
+        .task {
             model.gladosError = nil
             model.nodeSwitchError = nil
             model.reloadGLaDOSState()
-            if model.gladosLatenciesMs.isEmpty && !model.isAnyTLSWorking && model.isPhysicalNetworkSatisfied {
-                Task { await model.measureGLaDOSNodes() }
+            if model.gladosLatenciesMs.isEmpty && !model.isAnyTLSBusy && model.isPhysicalNetworkSatisfied {
+                await model.measureGLaDOSNodes()
             }
         }
     }

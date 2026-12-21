@@ -198,7 +198,7 @@ struct SplitRuleLogView: View {
                 language: model.settings.language,
                 onCopy: { text, label in
                     DSHaptics.success()
-                    UIPasteboard.general.string = text
+                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
                     showToast(label)
                 },
                 onFilterHost: { host in
@@ -475,7 +475,7 @@ struct SplitRuleLogView: View {
             if !entry.host.isEmpty {
                 Button {
                     DSHaptics.success()
-                    UIPasteboard.general.string = entry.host
+                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: entry.host]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
                     showToast(t("已复制域名"))
                 } label: {
                     Label(t("复制域名"), systemImage: "doc.on.doc")
@@ -484,7 +484,7 @@ struct SplitRuleLogView: View {
             if !entry.resolvedIP.isEmpty {
                 Button {
                     DSHaptics.success()
-                    UIPasteboard.general.string = entry.resolvedIP
+                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: entry.resolvedIP]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
                     showToast(t("已复制 IP"))
                 } label: {
                     Label(t("复制 IP"), systemImage: "network")

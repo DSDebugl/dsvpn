@@ -27,6 +27,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         var nextSeqID: UInt64 = 1
         var logEntries: [SplitRuleLogEntry] = []
         var activeFlows: [FlowKey: UInt64] = [:]
+        var flowKeyByEntryID: [UInt64: FlowKey] = [:]
         var flowBytes: [UInt64: (rx: UInt64, tx: UInt64)] = [:]
         // Stable set of domestic IPs learned from in-tunnel traffic. Kernel excludedRoutes
         // consumes this bounded list; the full rule index stays in the data plane.
@@ -178,6 +179,7 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             if st.activeFlows.count > 64 {
                 freed += st.activeFlows.count
                 st.activeFlows.removeAll(keepingCapacity: false)
+                st.flowKeyByEntryID.removeAll(keepingCapacity: false)
                 st.flowBytes.removeAll(keepingCapacity: false)
             }
             if !st.fakeIPv4DecisionCache.isEmpty {
@@ -644,8 +646,11 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
             }
             let ip = Self.ipString(dstIP), host = hostOverride ?? ip
             let id = appendEntry(state: &st, proto: protoNum == 6 ? "TCP" : protoNum == 17 ? "UDP" : "IP", host: host, port: dstPort, ip: ip, action: action, detail: ruleDetail, bytes: bytes, note: note)
-            if st.activeFlows.count >= 256 { st.activeFlows.removeAll(keepingCapacity: true) }
-            st.activeFlows[key] = id; st.flowBytes[id] = (0, bytes)
+            if st.activeFlows.count >= 256 {
+                st.activeFlows.removeAll(keepingCapacity: true)
+                st.flowKeyByEntryID.removeAll(keepingCapacity: true)
+            }
+            st.activeFlows[key] = id; st.flowKeyByEntryID[id] = key; st.flowBytes[id] = (0, bytes)
         }
     }
     private func recordLog(proto: String, host: String, port: UInt16, resolvedIP: String, action: RuleAction, ruleDetail: String, txDelta: UInt64, note: String) {
@@ -657,7 +662,9 @@ final class L3PacketFilterRuntime: @unchecked Sendable {
         if st.logEntries.count > maxLogEntries {
             let old = st.logEntries.removeFirst()
             st.flowBytes.removeValue(forKey: old.id)
-            st.activeFlows = st.activeFlows.filter { $0.value != old.id }
+            if let key = st.flowKeyByEntryID.removeValue(forKey: old.id), st.activeFlows[key] == old.id {
+                st.activeFlows.removeValue(forKey: key)
+            }
         }
         return id
     }

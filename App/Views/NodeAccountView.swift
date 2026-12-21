@@ -28,6 +28,7 @@ struct NodeAccountView: View {
     @State private var accountPendingLogout: WARPAccount?
     @State private var showManualImport = false
     @State private var authHelper = CloudflareAccessAuth()
+    @State private var accountActionTask: Task<Void, Never>?
     @Environment(\.colorScheme) private var colorScheme
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -388,6 +389,10 @@ struct NodeAccountView: View {
             model.refreshPersonalAccount()
             if teamName.isEmpty, let savedTeam = model.personalAccount?.teamName { teamName = savedTeam }
         }
+        .onDisappear {
+            accountActionTask?.cancel()
+            accountActionTask = nil
+        }
         .sheet(isPresented: $showManualImport) {
             ManualCredentialSheet(model: model)
         }
@@ -441,8 +446,12 @@ struct NodeAccountView: View {
     private func runAccountAction(_ operation: @escaping @MainActor () async -> Void) {
         guard !busy, !model.active else { return }
         busy = true
-        Task { @MainActor in
-            defer { busy = false }
+        accountActionTask?.cancel()
+        accountActionTask = Task { @MainActor in
+            defer {
+                busy = false
+                accountActionTask = nil
+            }
             await operation()
         }
     }
@@ -453,6 +462,7 @@ struct NodeAccountView: View {
             try await model.loginZeroTrust(teamName: team, jwtToken: jwt)
             statusAlert = t("登录成功，已切换为您的 Zero Trust 专属账号。")
         } catch {
+            if error is CancellationError { return }
             if (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return }
             statusAlert = error.localizedDescription
         }
@@ -933,7 +943,7 @@ struct ResolverSettingsView: View {
                                 }
                                 Spacer(minLength: 10)
                                 Toggle(
-                                    "",
+                                    t("53 端口受限自动逃生"),
                                     isOn: Binding(
                                         get: { model.settings.directDNSPort53Escape },
                                         set: { enabled in

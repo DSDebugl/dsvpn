@@ -248,8 +248,9 @@ pub fn reassemble_quic_initial_sni(
         return Err(());
     };
     if !extract_crypto_frames_into(&plaintext, crypto_buf, crypto_max) {
-        return Err(());
+        return Ok(None);
     }
+    *crypto_max = (*crypto_max).min(crypto_buf.len());
     if *crypto_max < 40 {
         return Ok(None);
     }

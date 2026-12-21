@@ -684,6 +684,7 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
 
     func saveLatencies(_ latencies: [String: Int]) {
         let validIDs: Set<String> = lock.withLock { state in
+            syncFromDiskIfChangedLocked(&state)
             var ids = Set(state.subscriptions.flatMap(\.nodes).map(\.id))
             ids.formUnion(state.manualNodes.map(\.id))
             return ids

@@ -264,6 +264,7 @@ struct KeychainAccountStore: AccountStoring {
         let mirrored = try? loadFromFallback(kind)
         var firstFatalStatus: OSStatus?
         var lastDecodeData: Data?
+        var newestKeychainAccount: WARPAccount?
         for baseRequest in keychainQueries(kind) {
             var request = baseRequest
             request[kSecReturnData as String] = true
@@ -272,22 +273,34 @@ struct KeychainAccountStore: AccountStoring {
             let status = SecItemCopyMatching(request as CFDictionary, &item)
             if status == errSecSuccess, let data = item as? Data {
                 if let account = try? JSONDecoder().decode(WARPAccount.self, from: data), account.kind == kind {
-                    if let mirrored {
-                        let kcStamp = account.updatedAt ?? account.createdAt
-                        let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
-                        if mirrorStamp > kcStamp {
-                            healKeychainIfNeeded(mirrored)
-                            return mirrored
+                    if let current = newestKeychainAccount {
+                        let curStamp = current.updatedAt ?? current.createdAt
+                        let nextStamp = account.updatedAt ?? account.createdAt
+                        if nextStamp > curStamp {
+                            newestKeychainAccount = account
                         }
+                    } else {
+                        newestKeychainAccount = account
                     }
-                    return account
+                } else {
+                    lastDecodeData = data
                 }
-                lastDecodeData = data
             } else if status != errSecItemNotFound && status != errSecMissingEntitlement && status != errSecInteractionNotAllowed {
                 if firstFatalStatus == nil {
                     firstFatalStatus = status
                 }
             }
+        }
+        if let account = newestKeychainAccount {
+            if let mirrored {
+                let kcStamp = account.updatedAt ?? account.createdAt
+                let mirrorStamp = mirrored.updatedAt ?? mirrored.createdAt
+                if mirrorStamp > kcStamp {
+                    healKeychainIfNeeded(mirrored)
+                    return mirrored
+                }
+            }
+            return account
         }
         if let mirrored {
             healKeychainIfNeeded(mirrored)

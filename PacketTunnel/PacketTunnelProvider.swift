@@ -1231,9 +1231,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             self.pathDebounceItem?.cancel()
             self.pathDebounceItem = nil
             TunnelNetworkSettings.invalidateDNSCache()
-            self.pendingNERouteRefresh = true
 
-            guard !self.isNetworkSuspended else { return }
+            guard !self.isNetworkSuspended else {
+                self.pendingNERouteRefresh = true
+                return
+            }
             let isAnyTLS = self.activeGLaDOSNode != nil
             let needsSettingsRefresh = self.installedSettings == nil || mtuChanged || (self.preferences.doNotSetDNS && self.activeRouteMode == .global)
 
@@ -1253,6 +1255,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     }
                 }
             } else {
+                if needsSettingsRefresh {
+                    self.pendingNERouteRefresh = true
+                }
                 if isAnyTLS {
                     Diagnostics.record("AnyTLS path switched (pathMonitor) exp=\(isExpensive)", process: "tunnel")
                     self.nativeL3?.reconnectForWake(reason: "interfaceSwitch", isExpensive: isExpensive)
@@ -1819,6 +1824,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.writeControlAckIfCurrent(seq: seq, success: false, error: "rc=\(rc)")
                         return
                     }
+                    let settingsGenBeforeRouting = self.settingsGeneration
                     self.checkAndApplyExternalRoutingChanges(forceHeaderCheck: true) { [weak self] routingResult in
                         guard let self else {
                             TunnelControlChannel.shared.writeAck(
@@ -1831,12 +1837,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             return
                         }
                         if case .failure(let err) = routingResult {
-                            Diagnostics.record("control reload_outbounds routing err seq=\(seq) err=\(err.localizedDescription)", process: "tunnel")
-                            self.writeControlAckIfCurrent(seq: seq, success: false, error: err.localizedDescription)
+                            let desc = err.localizedDescription
+                            if desc == "busy_or_suspended" || desc.contains("backoff") || desc.contains("busy") {
+                                self.pendingNERouteRefresh = true
+                                Diagnostics.record("control reload_outbounds seq=\(seq) rc=\(rc) neRefreshDeferred=true reason=\(desc)", process: "tunnel")
+                                self.writeControlAckIfCurrent(seq: seq, success: true, error: nil)
+                                return
+                            }
+                            Diagnostics.record("control reload_outbounds routing err seq=\(seq) err=\(desc)", process: "tunnel")
+                            self.writeControlAckIfCurrent(seq: seq, success: false, error: desc)
                             return
                         }
                         let routeRefreshDeferred: Bool
-                        if !self.isApplyingSettingsOrSwitching && !self.isResolvingExternalRouting {
+                        if self.settingsGeneration != settingsGenBeforeRouting {
+                            routeRefreshDeferred = false
+                        } else if !self.isApplyingSettingsOrSwitching && !self.isResolvingExternalRouting {
                             routeRefreshDeferred = false
                             self.refreshInstalledNERoutesIfIdle()
                         } else {
@@ -2319,7 +2334,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 return decoded
             }()
-            let primary = outbounds.first(where: { $0.label == gladosNode.tag }) ?? outbounds.first
+            let primary = outbounds.first(where: { $0.outboundID == 0 }) ?? outbounds.first(where: { $0.label == gladosNode.tag }) ?? outbounds.first
             if let primary {
                 anytlsBreakerOpen = primary.breakerState.lowercased() == "open"
                 anytlsHandshakeFailures = primary.handshakeFailures ?? 0
@@ -2686,7 +2701,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 desired.anytlsQUICPolicy = latest.anytlsQUICPolicy
                 desired.language = latest.language
                 desired.notificationSettings = latest.notificationSettings
-                if !headerChanged, compiledMod == lastCompiledModDate,
+                let compiledRelevant = desired.routing.mode != .global || preferences.routing.mode != .global
+                if !headerChanged, (!compiledRelevant || compiledMod == lastCompiledModDate),
                    desired.routing == preferences.routing,
                    desired.mtu == preferences.mtu,
                    desired.privacyMode == preferences.privacyMode,
@@ -2696,6 +2712,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                    desired.directDNSPort53Escape == preferences.directDNSPort53Escape,
                    desired.selectedDNSID == preferences.selectedDNSID,
                    desired.doNotSetDNS == preferences.doNotSetDNS {
+                    if !compiledRelevant {
+                        self.lastCompiledModDate = compiledMod
+                    }
                     if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
                         nativeL3.updateAnyTLSQUICPolicy(desired.anytlsQUICPolicy)
                     }
@@ -3118,14 +3137,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             return
         }
         let gen = lifecycleGeneration
-        applyNetworkSettings(nil, timeoutSeconds: 3) { [weak self] _ in
+        applyNetworkSettings(nil, timeoutSeconds: 3) { [weak self] resetResult in
             guard let self, self.lifecycleGeneration == gen else {
                 completion(.failure(WARPError.message("隧道已停止。")))
+                return
+            }
+            if case .failure(let resetErr) = resetResult {
+                completion(.failure(resetErr))
                 return
             }
             self.queue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
                 guard let self, self.lifecycleGeneration == gen else {
                     completion(.failure(WARPError.message("隧道已停止。")))
+                    return
+                }
+                if self.isSleeping {
+                    self.pendingNERouteRefresh = true
+                    completion(.failure(WARPError.message("设备已休眠，延迟恢复网络设置。")))
                     return
                 }
                 self.applyNetworkSettings(settings, timeoutSeconds: timeoutSeconds, completion: completion)

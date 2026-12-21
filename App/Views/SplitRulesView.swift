@@ -1310,7 +1310,7 @@ private struct CustomSplitRuleEditorSheet: View {
             return
         }
         guard !validated.isEmpty else {
-            errorMessage = t("请至少填写 1 条有效规则。")
+            errorMessage = "请至少填写 1 条有效规则。"
             return
         }
 

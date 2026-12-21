@@ -49,7 +49,7 @@ final class FakeIPPool: @unchecked Sendable {
     }
 
     func allocate(domain raw: String) -> UInt32 {
-        let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return lock.withLock { st in
             if let existing = st.domainToIP[host] {
                 return existing
@@ -155,7 +155,7 @@ final class FakeIPv6Pool: @unchecked Sendable {
     }
 
     func allocate(domain raw: String) -> Data {
-        let host = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         return lock.withLock { st in
             if let existing = st.domainToIP[host] { return existing }
             let slot = st.cursor

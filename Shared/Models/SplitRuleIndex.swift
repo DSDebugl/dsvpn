@@ -443,9 +443,17 @@ final class SplitRuleIndex: @unchecked Sendable {
                 let size = Int(Self.word(data, offsets + 4 * rows)), blob = try take(size)
                 guard Self.word(data, offsets) == 0 else { throw Failure.invalid }
                 var prev = 0
+                var prevStart = 0
                 for j in 0..<rows {
                     let end = Int(Self.word(data, offsets + (j + 1) * 4))
-                    guard end > prev, end <= size, end - prev <= 253 else { throw Failure.invalid }; prev = end
+                    guard end > prev, end <= size, end - prev <= 253 else { throw Failure.invalid }
+                    if verifyDigest && (kind == 0 || kind == 1) && j > 0 {
+                        let prevSlice = data[(blob + prevStart)..<(blob + prev)]
+                        let curSlice = data[(blob + prev)..<(blob + end)]
+                        guard !curSlice.lexicographicallyPrecedes(prevSlice) else { throw Failure.invalid }
+                    }
+                    prevStart = prev
+                    prev = end
                 }
                 tables.append(Table(count: rows, offsets: offsets, blob: blob))
             }
@@ -471,11 +479,16 @@ final class SplitRuleIndex: @unchecked Sendable {
             let s = (name ?? "").utf8; guard s.count <= 1024 else { throw Failure.budget }; put32(UInt32(s.count)); d.append(contentsOf: s)
         }
 
+        var totalRecords = 0
+        var totalKeywords = 0
         let effectiveIPs = policy.effectiveIPGroups
         guard effectiveIPs.count <= maxGroups else { throw Failure.budget }
         try room(4)
         put32(UInt32(effectiveIPs.count))
         for g in effectiveIPs {
+            let groupIPCount = g.ipv4.count + g.ipv6.count
+            guard groupIPCount <= maxRules * 2 - totalRecords else { throw Failure.budget }
+            totalRecords += groupIPCount
             try room(4 + 4 + g.ipv4.count * 5 + 4 + g.ipv6.count * 17)
             d.append(UInt8(slot(g.action)))
             put16(g.action == .proxy ? g.outboundID : 0)
@@ -500,7 +513,12 @@ final class SplitRuleIndex: @unchecked Sendable {
         guard groups.count <= maxGroups else { throw Failure.budget }
         try room(4); put32(UInt32(groups.count))
         for g in groups {
-            guard g.exact.count + g.suffix.count + g.keyword.count <= maxRules else { throw Failure.budget }
+            let groupDomainCount = g.exact.count + g.suffix.count + g.keyword.count
+            guard groupDomainCount <= maxRules,
+                  groupDomainCount <= maxRules * 2 - totalRecords,
+                  g.keyword.count <= maxKeywords - totalKeywords else { throw Failure.budget }
+            totalRecords += groupDomainCount
+            totalKeywords += g.keyword.count
             try room(4)
             d.append(UInt8(slot(g.action)))
             put16(g.action == .proxy ? g.outboundID : 0)
@@ -557,7 +575,8 @@ final class SplitRuleIndex: @unchecked Sendable {
         guard limit > 0, !hasProtectedDomainRules, finalAction != .reject else { return [] }
         let directList = ipv4ByAction[0]
         var result: [IPv4CIDR] = []
-        for i in 0..<min(directList.count, limit * 4) {
+        let scanLimit = limit > Int.max / 4 ? directList.count : min(directList.count, limit * 4)
+        for i in 0..<scanLimit {
             let c = directList[i]
             guard c.prefix > 0, !overlaps(c, .reject), !overlaps(c, .proxy) else { continue }
             result.append(c)

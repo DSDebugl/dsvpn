@@ -602,15 +602,15 @@ impl UotManager {
                                             received_any_reply = true;
                                             tel_task.uot_rx_packets.fetch_add(1, Ordering::Relaxed);
                                             let (rep_ip, rep_port) = match reply_target {
-                                                TargetAddr::V4(ip, port) if last_dst.0.is_ipv4() => {
-                                                    // Preserve FakeIP if client sent to a FakeIP address.
+                                                TargetAddr::V4(ip, port) => {
+                                                    // Preserve FakeIP if client sent to a FakeIPv4 address.
                                                     if is_fake_v4_addr(last_dst.0) {
                                                         (last_dst.0, port)
                                                     } else {
                                                         (IpAddr::V4(ip), port)
                                                     }
                                                 }
-                                                TargetAddr::V6(ip, port) if last_dst.0.is_ipv6() => {
+                                                TargetAddr::V6(ip, port) => {
                                                     if is_fake_v6_addr(last_dst.0) {
                                                         (last_dst.0, port)
                                                     } else {
@@ -618,7 +618,6 @@ impl UotManager {
                                                     }
                                                 }
                                                 TargetAddr::Domain(_, port) => (last_dst.0, port),
-                                                _ => last_dst,
                                             };
                                             on_reply(rep_ip, rep_port, src_ip, src_port, &payload);
                                         }

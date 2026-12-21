@@ -179,7 +179,7 @@ final class AppGroupPreferences: @unchecked Sendable {
     func double(forKey key: String) -> Double {
         lock.lock(); defer { lock.unlock() }
         let map = loadUnlocked()
-        if let raw = map[key], let v = Double(raw) { return v }
+        if let raw = map[key] { return Double(raw) ?? 0 }
         if map[Self.deletedTombstonePrefix + key] != nil { return 0 }
         if UserDefaults.standard.object(forKey: key) != nil {
             let legacy = UserDefaults.standard.double(forKey: key)

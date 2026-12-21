@@ -572,6 +572,7 @@ final class VPNModel {
             normalizedOld.trafficDisplayPeriod = value.trafficDisplayPeriod
             normalizedOld.trafficBillingDay = value.trafficBillingDay
             normalizedOld.trafficSplitNetworkType = value.trafficSplitNetworkType
+            normalizedOld.notificationSettings = value.notificationSettings
             return normalizedOld == value
         }()
         if isUIPreferenceOnlyChange {

@@ -91,6 +91,7 @@ enum TunnelNetworkSettings {
     }
 
     private static let dnsCache = OSAllocatedUnfairLock<[String: (ips: [String], updatedAt: TimeInterval)]>(initialState: [:])
+    private static let inFlightDNSWaiters = OSAllocatedUnfairLock<[String: [@Sendable ([String]) -> Void]]>(initialState: [:])
     private static let dnsCacheTTL: TimeInterval = 600
 
     /// Monotonic clock including iOS deep sleep so DNS cache TTL advances during overnight standby.
@@ -284,13 +285,25 @@ enum TunnelNetworkSettings {
                 callbackQueue.async { completion(ips) }
             }
         }
-        dnsResolveQueue.async {
-            let ips = resolveServerIPsBlocking(trimmed)
-            if !ips.isEmpty {
-                storeDNSCache(host: trimmed, ips: ips)
-                finishOnce(ips)
-            } else {
-                finishOnce(fallbackIPs)
+        let shouldStart = inFlightDNSWaiters.withLock { map -> Bool in
+            if map[trimmed] != nil {
+                map[trimmed]?.append(finishOnce)
+                return false
+            }
+            map[trimmed] = [finishOnce]
+            return true
+        }
+        if shouldStart {
+            dnsResolveQueue.async {
+                let ips = resolveServerIPsBlocking(trimmed)
+                if !ips.isEmpty {
+                    storeDNSCache(host: trimmed, ips: ips)
+                }
+                let waiters = inFlightDNSWaiters.withLock { $0.removeValue(forKey: trimmed) } ?? []
+                let resolved = ips.isEmpty ? fallbackIPs : ips
+                for waiter in waiters {
+                    waiter(resolved)
+                }
             }
         }
         dnsResolveQueue.asyncAfter(deadline: .now() + max(0.2, timeout)) {
@@ -460,12 +473,38 @@ enum TunnelNetworkSettings {
             // handover reachability probes intact while routing user IPv4/IPv6 traffic through utun.
             v4.includedRoutes = [NEIPv4Route.default()]
             v6Includes = [NEIPv6Route.default()]
-            var exclusions = preferences.privacyMode == .strict ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")] : CNExcludedRoutes.lanRoutes()
-            let hosts = endpointHosts
-                + (effectiveDoNotSetDNS ? systemDNS : [])
-            for host in Set(hosts) {
-                if let cidr = IPv4CIDR(cidrString: host) { exclusions.append(cidr.neIPv4Route) }
-                else if IPAddressFamily.ipv6.contains(host) { v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128)) }
+            var seenV4 = Set<String>()
+            var seenV6 = Set<String>()
+            var exclusions: [NEIPv4Route] = []
+            // Always add endpoint hosts first so they are never trimmed by excludedRouteBudget.
+            for host in Set(endpointHosts) {
+                if let cidr = IPv4CIDR(cidrString: host) {
+                    let route = cidr.neIPv4Route
+                    let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
+                    if seenV4.insert(key).inserted { exclusions.append(route) }
+                } else if IPAddressFamily.ipv6.contains(host), seenV6.insert(host).inserted {
+                    v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128))
+                }
+            }
+            let optionalRoutes = preferences.privacyMode == .strict
+                ? [NEIPv4Route(destinationAddress: "127.0.0.0", subnetMask: "255.0.0.0")]
+                : CNExcludedRoutes.lanRoutes()
+            for route in optionalRoutes {
+                guard exclusions.count + v6Excludes.count < excludedRouteBudget else { break }
+                let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
+                if seenV4.insert(key).inserted { exclusions.append(route) }
+            }
+            if effectiveDoNotSetDNS {
+                for host in Set(systemDNS) {
+                    guard exclusions.count + v6Excludes.count < excludedRouteBudget else { break }
+                    if let cidr = IPv4CIDR(cidrString: host) {
+                        let route = cidr.neIPv4Route
+                        let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
+                        if seenV4.insert(key).inserted { exclusions.append(route) }
+                    } else if IPAddressFamily.ipv6.contains(host), seenV6.insert(host).inserted {
+                        v6Excludes.append(NEIPv6Route(destinationAddress: host, networkPrefixLength: 128))
+                    }
+                }
             }
             v4.excludedRoutes = exclusions
         case .split(let index):
@@ -483,12 +522,20 @@ enum TunnelNetworkSettings {
                     let fakeIPv4PoolCIDR = IPv4CIDR(network: 0xC612_0000, prefix: 15) // 198.18.0.0/15
                     var p0CIDRs = Set<IPv4CIDR>([fakeIPv4PoolCIDR])
                     p0CIDRs.formUnion(dnsV4)
-                    var v6BypassIncludes = dnsHosts.filter { IPAddressFamily.ipv6.contains($0) }.map {
-                        NEIPv6Route(destinationAddress: $0, networkPrefixLength: 128)
+                    var v6BypassSeen = Set<String>()
+                    var v6BypassIncludes: [NEIPv6Route] = []
+                    func appendV6Bypass(_ dest: String, prefix: Int) {
+                        let key = "\(dest.lowercased())/\(prefix)"
+                        if v6BypassSeen.insert(key).inserted {
+                            v6BypassIncludes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: prefix)))
+                        }
+                    }
+                    for host in dnsHosts where IPAddressFamily.ipv6.contains(host) {
+                        appendV6Bypass(host, prefix: 128)
                     }
                     var v6ProxyOverflow = false
                     if preferences.addressFamily == .ipv6 {
-                        v6BypassIncludes.append(NEIPv6Route(destinationAddress: "fd00:198:18::", networkPrefixLength: 48))
+                        appendV6Bypass("fd00:198:18::", prefix: 48)
                     }
                     // In FINAL=.direct non-strict kernelBypass mode, narrow IPv6 capture to DNS + .proxy/.reject
                     // CIDRs even when addressFamily == .ipv4 so domestic dual-stack IPv6 bypasses utun natively
@@ -500,7 +547,7 @@ enum TunnelNetworkSettings {
                     } else {
                         for cidr6 in v6ProxyList {
                             if let dest = cidr6.destinationAddressString {
-                                v6BypassIncludes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: cidr6.prefix)))
+                                appendV6Bypass(dest, prefix: Int(cidr6.prefix))
                             }
                         }
                     }
@@ -519,7 +566,7 @@ enum TunnelNetworkSettings {
                         let remainingForV6Reject = max(0, includedRouteBudget - includeCIDRs.count - v6BypassIncludes.count)
                         for cidr6 in index.ipv6Cidrs(for: .reject, maxCount: remainingForV6Reject) {
                             if let dest = cidr6.destinationAddressString {
-                                v6BypassIncludes.append(NEIPv6Route(destinationAddress: dest, networkPrefixLength: NSNumber(value: cidr6.prefix)))
+                                appendV6Bypass(dest, prefix: Int(cidr6.prefix))
                             }
                         }
                         v4.includedRoutes = includeCIDRs.sorted { ($0.network, $0.prefix) < ($1.network, $1.prefix) }.map(\.neIPv4Route)
@@ -570,7 +617,7 @@ enum TunnelNetworkSettings {
                         }
                         exclusions.append(contentsOf: directDNSExclusions)
                         if preferences.addressFamily == .ipv6, preferences.routing.region == .cn {
-                            for v6DNS in ["2400:3200::1", "2402:4e00::"] where !dnsHosts.contains(v6DNS) {
+                            for v6DNS in ["2400:3200::1", "2402:4e00::"] where !dnsHosts.contains(v6DNS) && !endpointHosts.contains(v6DNS) {
                                 v6Excludes.append(NEIPv6Route(destinationAddress: v6DNS, networkPrefixLength: 128))
                             }
                         }
@@ -641,7 +688,7 @@ enum TunnelNetworkSettings {
                         && !index.overlaps(cidr, action: .proxy)
                         && !index.overlaps(cidr, action: .reject)
                 }
-                let optionalBudget = max(0, routeBudget - endpointExclusions.count)
+                let optionalBudget = max(0, routeBudget - endpointExclusions.count - v6Excludes.count)
                 if optionalCandidates.count > optionalBudget {
                     optionalCandidates = Array(optionalCandidates.prefix(optionalBudget))
                 }

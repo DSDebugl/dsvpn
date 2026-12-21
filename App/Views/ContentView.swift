@@ -489,7 +489,7 @@ struct ContentView: View {
                             if let ip = location.ip {
                                 Button {
                                     DSHaptics.success()
-                                    UIPasteboard.general.string = ip
+                                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: ip]], options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(300)])
                                     copiedIP = true
                                     copyResetTask?.cancel()
                                     copyResetTask = Task { @MainActor in

@@ -617,7 +617,12 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
         lock.lock()
         status = code
         lock.unlock()
-        if (200..<300).contains(code), response.expectedContentLength > Int64(limit) {
+        guard (200..<300).contains(code) else {
+            completionHandler(.cancel)
+            settle(.failure(WARPError.message("规则下载失败（HTTP \(code)）。")))
+            return
+        }
+        if response.expectedContentLength > Int64(limit) {
             completionHandler(.cancel)
             settle(.failure(tooLarge))
             return

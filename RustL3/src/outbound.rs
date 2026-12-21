@@ -389,6 +389,7 @@ impl OutboundPool {
                 if entry.candidates.len() == 1 {
                     if let (Some(primary_slot), Some(pinned_slot)) = (self.get(0), self.get(requested_id)) {
                         if primary_slot.id == pinned_slot.id
+                            && primary_slot.breaker.is_available()
                             && matches!(primary_slot.backend, OutboundBackend::AnyTls { .. })
                             && matches!(pinned_slot.backend, OutboundBackend::AnyTls { .. })
                         {

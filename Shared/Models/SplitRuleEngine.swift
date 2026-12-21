@@ -1189,11 +1189,15 @@ final class SplitRuleStore: @unchecked Sendable {
             let compactedIPs = IPv4CIDR.compactIntervals(effective, maxCount: .max)
             if !compactedIPs.isEmpty || !ips6.isEmpty {
                 ipGroups.append(SplitIPGroup(action: sub.action, outboundID: sub.action == .proxy ? sub.outboundID : 0, fallbackPolicy: sub.fallbackPolicy, ipv4: compactedIPs, ipv6: ips6))
+                guard ipGroups.count <= SplitRuleIndex.maxGroups else { throw SplitRuleIndex.Failure.budget }
             }
             if names[slot] == nil { names[slot] = sub.name }
             var suffixList = (parsed?.domainSuffixes ?? []).filter { !$0.isEmpty && $0.utf8.count <= 253 }
             if sub.id == RuleSubscription.presetAppleID && sub.effectiveIncludeApplePushDirect {
                 if !suffixList.contains("push.apple.com") {
+                    records += 1
+                    sourceBytes += "push.apple.com".utf8.count + 4
+                    guard records <= SplitRuleIndex.maxRules, sourceBytes <= SplitRuleIndex.maxBytes else { throw SplitRuleIndex.Failure.budget }
                     suffixList.append("push.apple.com")
                 }
             }

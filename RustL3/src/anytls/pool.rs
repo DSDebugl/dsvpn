@@ -346,15 +346,19 @@ impl AnyTlsSessionPool {
                     "anytls tls handshake timeout".to_string()
                 })?
                 .map_err(|e| {
-                    self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
-                    format!("anytls tls handshake failed: {e}")
+                    if is_local_interface_down_error(&e) {
+                        format!("anytls tls handshake deferred by network handoff: {e}")
+                    } else {
+                        self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                        format!("anytls tls handshake failed: {e}")
+                    }
                 })?
             }
         };
 
         let mut init_bytes = build_auth_header(&self.config.password, 30);
         AnyTlsFrame::Settings(
-            "v=2\nclient=DSVPN/7.9.85\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
+            "v=2\nclient=DSVPN/7.9.96\npadding-md5=75cff2ad89aadf5e257059ee571ebe11".to_string(),
         )
         .encode(&mut init_bytes)?;
         let auth_res: Result<(), String> = tokio::select! {
@@ -366,14 +370,22 @@ impl AnyTlsSessionPool {
             }
             r = async {
                 tls.write_all(&init_bytes).await.map_err(|e| {
-                    self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
                     self.handle_io_error(&e);
-                    format!("anytls auth write failed: {e}")
+                    if is_local_interface_down_error(&e) {
+                        format!("anytls auth write deferred by network handoff: {e}")
+                    } else {
+                        self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                        format!("anytls auth write failed: {e}")
+                    }
                 })?;
                 tls.flush().await.map_err(|e| {
-                    self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
                     self.handle_io_error(&e);
-                    format!("anytls auth flush failed: {e}")
+                    if is_local_interface_down_error(&e) {
+                        format!("anytls auth flush deferred by network handoff: {e}")
+                    } else {
+                        self.metrics.handshake_failures.fetch_add(1, Ordering::Relaxed);
+                        format!("anytls auth flush failed: {e}")
+                    }
                 })?;
                 Ok::<(), String>(())
             } => r,
@@ -448,8 +460,8 @@ impl AnyTlsSessionPool {
         }
         let in_flight = self.pending_dials.load(Ordering::Acquire);
         let global_in_flight = GLOBAL_PENDING_DIALS.load(Ordering::Acquire);
-        if live_count + in_flight >= MAX_MUX_SESSIONS_PER_POOL
-            || global_active_mux_sessions() + global_in_flight >= MAX_GLOBAL_MUX_SESSIONS
+        if live_count.saturating_add(in_flight) >= MAX_MUX_SESSIONS_PER_POOL
+            || global_active_mux_sessions().saturating_add(global_in_flight) >= MAX_GLOBAL_MUX_SESSIONS
             || in_flight >= 2
         {
             return;
@@ -469,7 +481,11 @@ impl AnyTlsSessionPool {
         }
         let guard = PendingDialGuard(Arc::clone(self));
         tokio::spawn(async move {
-            let _ = guard.0.dial_authenticated_mux_session().await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                guard.0.dial_authenticated_mux_session(),
+            )
+            .await;
         });
     }
 
@@ -640,15 +656,27 @@ impl<'a> AnyTlsStreamHandle<'a> {
         let mut gen_rx_down = self.pool.gen_tx.subscribe();
         let expected_gen = self.session.generation();
 
-        const ANYTLS_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+        const ANYTLS_STREAM_IDLE_TIMEOUT_MS: u64 = 300_000;
+        const ANYTLS_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(30);
         let activity_notify = Notify::new();
 
         let res: Result<(), String> = {
             let idle_fut = async {
+                let mut last_activity_boot_ms = crate::anytls::monotonic_boot_ms();
+                let idle_sleep = tokio::time::sleep(ANYTLS_IDLE_POLL_INTERVAL);
+                tokio::pin!(idle_sleep);
                 loop {
                     tokio::select! {
-                        _ = tokio::time::sleep(ANYTLS_STREAM_IDLE_TIMEOUT) => return,
-                        _ = activity_notify.notified() => {}
+                        _ = &mut idle_sleep => {
+                            if crate::anytls::monotonic_boot_ms().saturating_sub(last_activity_boot_ms) >= ANYTLS_STREAM_IDLE_TIMEOUT_MS {
+                                return;
+                            }
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + ANYTLS_IDLE_POLL_INTERVAL);
+                        }
+                        _ = activity_notify.notified() => {
+                            last_activity_boot_ms = crate::anytls::monotonic_boot_ms();
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + ANYTLS_IDLE_POLL_INTERVAL);
+                        }
                     }
                 }
             };
@@ -884,11 +912,11 @@ async fn connect_single_tcp_addr(
             .with_time(Duration::from_secs(60))
             .with_interval(Duration::from_secs(15));
         let _ = sock.set_tcp_keepalive(&ka);
-        if sock.set_recv_buffer_size(1024 * 1024).is_err() {
-            let _ = sock.set_recv_buffer_size(512 * 1024);
+        if sock.set_recv_buffer_size(256 * 1024).is_err() {
+            let _ = sock.set_recv_buffer_size(128 * 1024);
         }
-        if sock.set_send_buffer_size(1024 * 1024).is_err() {
-            let _ = sock.set_send_buffer_size(512 * 1024);
+        if sock.set_send_buffer_size(256 * 1024).is_err() {
+            let _ = sock.set_send_buffer_size(128 * 1024);
         }
         bind_anytls_socket_if(&sock, is_v6, bind_if)?;
         match sock.connect(&addr.into()) {
@@ -916,66 +944,18 @@ async fn connect_single_tcp_addr(
     };
 
     // Pin to the active physical interface in both global and split modes so Wi-Fi <-> 5G / Airplane Mode
-    // transitions do not latch onto a stale default route; split mode falls back to 0 below if binding fails.
-    let effective_if = if_index;
-    if is_global_mode && effective_if == 0 {
+    // transitions and cold-start transients never send unbound (if_index == 0) sockets into utun.
+    let _ = is_global_mode;
+    let effective_if = if if_index > 0 {
+        if_index
+    } else if let Some(live_if) = crate::v4_engine::detect_live_physical_if_index(0) {
+        live_if
+    } else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NetworkUnreachable,
-            "anytls global mode requires bound interface",
+            "anytls requires bound physical interface (network handoff)",
         ));
-    }
-    if effective_if > 0 && !is_global_mode {
-        let bound_fut = try_once(effective_if, false);
-        tokio::pin!(bound_fut);
-        match tokio::select! {
-            r = &mut bound_fut => Some(r),
-            _ = tokio::time::sleep(Duration::from_millis(400)) => None,
-        } {
-            Some(Ok(s)) => return Ok(s),
-            Some(Err(e)) => {
-                if is_if_bind_retryable(&e) && addr.is_ipv4() {
-                    if let Ok(s) = try_once(effective_if, true).await {
-                        return Ok(s);
-                    }
-                }
-                if let Ok(s) = try_once(0, false).await {
-                    return Ok(s);
-                }
-                if addr.is_ipv4() {
-                    return try_once(0, true).await;
-                }
-                return Err(e);
-            }
-            None => {
-                let unbound_fut = try_once(0, false);
-                tokio::pin!(unbound_fut);
-                let winner = tokio::select! {
-                    r0 = &mut bound_fut => Ok(r0),
-                    r1 = &mut unbound_fut => Err(r1),
-                };
-                let last_err = match winner {
-                    Ok(Ok(s)) | Err(Ok(s)) => return Ok(s),
-                    Ok(Err(_)) => match unbound_fut.await {
-                        Ok(s) => return Ok(s),
-                        Err(e) => e,
-                    },
-                    Err(Err(e_unbound)) => match bound_fut.await {
-                        Ok(s) => return Ok(s),
-                        Err(_) => e_unbound,
-                    },
-                };
-                if addr.is_ipv4() {
-                    if let Ok(s) = try_once(effective_if, true).await {
-                        return Ok(s);
-                    }
-                    if let Ok(s) = try_once(0, true).await {
-                        return Ok(s);
-                    }
-                }
-                return Err(last_err);
-            }
-        }
-    }
+    };
     match try_once(effective_if, false).await {
         Ok(s) => Ok(s),
         Err(e) if is_if_bind_retryable(&e) => {
@@ -1013,6 +993,7 @@ async fn race_tcp_candidates(
     }
     let addr0 = SocketAddr::new(candidates[0], port);
     let addr1 = SocketAddr::new(candidates[1], port);
+    let total_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let fut0 = connect_single_tcp_addr(addr0, if_index, is_global_mode);
     tokio::pin!(fut0);
     let mut last_err: Option<std::io::Error>;
@@ -1026,9 +1007,13 @@ async fn race_tcp_candidates(
             Err(e) => last_err = Some(e),
         }
         for &ip in &candidates[1..] {
-            match connect_single_tcp_addr(SocketAddr::new(ip, port), if_index, is_global_mode).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = Some(e),
+            let Some(rem) = total_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
+            match tokio::time::timeout(rem, connect_single_tcp_addr(SocketAddr::new(ip, port), if_index, is_global_mode)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => break,
             }
         }
     } else {
@@ -1039,28 +1024,45 @@ async fn race_tcp_candidates(
             Second(std::io::Result<TcpStream>),
         }
         let winner = tokio::select! {
-            r0 = &mut fut0 => RaceWinner::First(r0),
-            r1 = &mut fut1 => RaceWinner::Second(r1),
+            r0 = &mut fut0 => Some(RaceWinner::First(r0)),
+            r1 = &mut fut1 => Some(RaceWinner::Second(r1)),
+            _ = tokio::time::sleep_until(total_deadline) => None,
         };
         match winner {
-            RaceWinner::First(Ok(s)) | RaceWinner::Second(Ok(s)) => return Ok(s),
-            RaceWinner::First(Err(_)) => {
-                match fut1.await {
-                    Ok(s) => return Ok(s),
-                    Err(e2) => last_err = Some(e2),
+            Some(RaceWinner::First(Ok(s))) | Some(RaceWinner::Second(Ok(s))) => return Ok(s),
+            Some(RaceWinner::First(Err(e1))) => {
+                last_err = Some(e1);
+                if let Ok(r) = tokio::time::timeout_at(total_deadline, fut1).await {
+                    match r {
+                        Ok(s) => return Ok(s),
+                        Err(e2) => last_err = Some(e2),
+                    }
                 }
             }
-            RaceWinner::Second(Err(_)) => {
-                match fut0.await {
-                    Ok(s) => return Ok(s),
-                    Err(e2) => last_err = Some(e2),
+            Some(RaceWinner::Second(Err(e1))) => {
+                last_err = Some(e1);
+                if let Ok(r) = tokio::time::timeout_at(total_deadline, fut0).await {
+                    match r {
+                        Ok(s) => return Ok(s),
+                        Err(e2) => last_err = Some(e2),
+                    }
                 }
+            }
+            None => {
+                last_err = Some(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "anytls tcp race deadline exceeded",
+                ));
             }
         }
         for &ip in &candidates[2..] {
-            match connect_single_tcp_addr(SocketAddr::new(ip, port), if_index, is_global_mode).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last_err = Some(e),
+            let Some(rem) = total_deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
+            match tokio::time::timeout(rem, connect_single_tcp_addr(SocketAddr::new(ip, port), if_index, is_global_mode)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => break,
             }
         }
     }
@@ -1076,15 +1078,16 @@ async fn race_tcp_candidates(
 /// handovers, explicitly excluding remote TCP resets (`ECONNRESET`) and transient buffer pressure (`ENOBUFS`)
 /// so dead/blocked remote nodes still trigger IP-drift DNS self-healing and circuit-breaker failover.
 fn is_local_interface_down_error(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENETDOWN)
-            | Some(libc::ENETUNREACH)
-            | Some(libc::EHOSTUNREACH)
-            | Some(libc::EADDRNOTAVAIL)
-            | Some(libc::EPIPE)
-            | Some(libc::ENXIO)
-    )
+    err.kind() == std::io::ErrorKind::NetworkUnreachable
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::ENETDOWN)
+                | Some(libc::ENETUNREACH)
+                | Some(libc::EHOSTUNREACH)
+                | Some(libc::EADDRNOTAVAIL)
+                | Some(libc::EPIPE)
+                | Some(libc::ENXIO)
+        )
 }
 
 async fn connect_bound_tcp_host_zero_loop(
@@ -1114,20 +1117,32 @@ async fn connect_bound_tcp_host_zero_loop(
         .is_some_and(is_local_interface_down_error);
 
     // IP drift self-healing or missing `resolved_ips`: resolve via direct physical UDP DNS.
-    // Anti-loop gate: in global mode with `if_index == 0`, NEVER send unbound UDP/53 probes into utun.
-    if server.trim().parse::<IpAddr>().is_err() && !(is_global_mode && if_index == 0) && !is_local_if_err {
-        if let Ok(fresh_ips) = resolve_host_via_bound_udp_dns(server, if_index).await {
-            let unseen: Vec<IpAddr> = fresh_ips
-                .iter()
-                .copied()
-                .filter(|ip| !candidates.contains(ip))
-                .collect();
-            if !unseen.is_empty() {
-                match race_tcp_candidates(&unseen, port, if_index, is_global_mode).await {
-                    Ok(stream) => return Ok((stream, Some(fresh_ips), if_index)),
-                    Err(e) => last_err = Some(e),
+    // Anti-loop gate: in both global and split modes, NEVER send unbound (if_index == 0) UDP/53 probes into utun.
+    if server.trim().parse::<IpAddr>().is_err() && !is_local_if_err {
+        let dns_if = if if_index > 0 {
+            Some(if_index)
+        } else {
+            crate::v4_engine::detect_live_physical_if_index(0)
+        };
+        if let Some(bound_dns_if) = dns_if {
+            if let Ok(fresh_ips) = resolve_host_via_bound_udp_dns(server, bound_dns_if).await {
+                let unseen: Vec<IpAddr> = fresh_ips
+                    .iter()
+                    .copied()
+                    .filter(|ip| !candidates.contains(ip))
+                    .collect();
+                if !unseen.is_empty() {
+                    match race_tcp_candidates(&unseen, port, bound_dns_if, is_global_mode).await {
+                        Ok(stream) => return Ok((stream, Some(fresh_ips), bound_dns_if)),
+                        Err(e) => last_err = Some(e),
+                    }
                 }
             }
+        } else if last_err.is_none() {
+            last_err = Some(std::io::Error::new(
+                std::io::ErrorKind::NetworkUnreachable,
+                "anytls requires bound physical interface (network handoff)",
+            ));
         }
     }
 

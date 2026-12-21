@@ -137,7 +137,7 @@ struct AnyTLSNode: Codable, Equatable, Identifiable, Sendable {
         if upper.contains("-X5") || upper.contains(" X5") || upper.hasSuffix("X5") || upper.contains("X5-") {
             return 5.0
         }
-        if upper.contains("-X2") || upper.contains(" X2") || upper.hasSuffix("X2") {
+        if upper.contains("-X2") || upper.contains(" X2") || upper.hasSuffix("X2") || upper.contains("X2-") {
             return 2.0
         }
         return 1.0

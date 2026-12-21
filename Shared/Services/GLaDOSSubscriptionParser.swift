@@ -250,7 +250,7 @@ enum GLaDOSSubscriptionParser {
         userinfo: GLaDOSSubscriptionUserinfo?
     ) throws -> GLaDOSSubscriptionBundle {
         let decoded: String
-        if text.range(of: "anytls://", options: .caseInsensitive) != nil || text.range(of: "REMARKS=", options: [.caseInsensitive, .anchored]) != nil {
+        if hasNonCommentLinePrefix(text, prefixes: ["anytls://", "REMARKS="]) {
             decoded = text
         } else if let b64 = decodeBase64Flexible(text) {
             decoded = b64
@@ -343,9 +343,9 @@ enum GLaDOSSubscriptionParser {
                 udp = parseBoolString(val)
             case "keepalive":
                 let nums = val.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-                if nums.count >= 1 { checkSecs = nums[0] }
-                if nums.count >= 2 { timeoutSecs = nums[1] }
-                if nums.count >= 3 { minIdle = nums[2] }
+                if nums.count >= 1 { checkSecs = max(1, min(86_400, nums[0])) }
+                if nums.count >= 2 { timeoutSecs = max(1, min(86_400, nums[1])) }
+                if nums.count >= 3 { minIdle = max(0, min(64, nums[2])) }
             default:
                 break
             }
@@ -471,6 +471,7 @@ enum GLaDOSSubscriptionParser {
         var items: [[String: Any]] = []
         var currentItem: [String: Any]?
         var itemIndent: Int?
+        var itemFieldIndent: Int?
         var activeListKey: String?
 
         func flushCurrent() {
@@ -478,6 +479,8 @@ enum GLaDOSSubscriptionParser {
                 items.append(item)
             }
             currentItem = nil
+            itemIndent = nil
+            itemFieldIndent = nil
             activeListKey = nil
         }
 
@@ -546,13 +549,21 @@ enum GLaDOSSubscriptionParser {
                 continue
             }
 
-            if currentItem != nil, let (k, v) = splitYAMLKeyValue(trimmed) {
-                if v.isEmpty {
-                    currentItem?[k] = [String]()
-                    activeListKey = k
-                } else {
-                    currentItem?[k] = parseYAMLScalarOrInlineArray(v)
-                    activeListKey = nil
+            if currentItem != nil {
+                if itemFieldIndent == nil {
+                    itemFieldIndent = indent
+                }
+                if let expectedIndent = itemFieldIndent, indent > expectedIndent {
+                    continue
+                }
+                if let (k, v) = splitYAMLKeyValue(trimmed) {
+                    if v.isEmpty {
+                        currentItem?[k] = [String]()
+                        activeListKey = k
+                    } else {
+                        currentItem?[k] = parseYAMLScalarOrInlineArray(v)
+                        activeListKey = nil
+                    }
                 }
             }
         }
@@ -820,15 +831,20 @@ enum GLaDOSSubscriptionParser {
     private static func boolValue(_ raw: Any?) -> Bool? {
         if let b = raw as? Bool { return b }
         if let n = raw as? NSNumber { return n.boolValue }
-        if let s = raw as? String { return parseBoolString(s) }
+        if let s = raw as? String { return parseOptionalBoolString(s) }
         return nil
     }
 
-    private static func parseBoolString(_ s: String) -> Bool {
+    private static func parseOptionalBoolString(_ s: String) -> Bool? {
         switch s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "1", "true", "yes", "on": return true
-        default: return false
+        case "0", "false", "no", "off": return false
+        default: return nil
         }
+    }
+
+    private static func parseBoolString(_ s: String) -> Bool {
+        parseOptionalBoolString(s) ?? false
     }
 
     private static func stringArray(_ raw: Any?) -> [String]? {

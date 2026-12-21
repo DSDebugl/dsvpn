@@ -269,6 +269,7 @@ extension VPNModel {
                         ? ranked
                         : (settings.autoFailover ? [choice.endpoint] + ranked.filter { $0 != choice.endpoint } : [choice.endpoint])
                     try await verifyCandidates(candidates, automatic: choice.automatic)
+                    guard !Task.isCancelled, self.switchingTaskToken == switchToken else { return }
                     cache = cached; apply(cached)
                     syncConnectionLatency()
                     storeChoice(endpoint: selected, automatic: choice.automatic)
@@ -411,7 +412,7 @@ extension VPNModel {
             } else {
                 // Fallback to App Group command channel when self-signed IPC returns nil.
                 try TunnelSwitchCommandStore.shared.writeRequest(request)
-                let deadline = ProcessInfo.processInfo.systemUptime + 15
+                let deadline = ProcessInfo.processInfo.systemUptime + 6
                 var fileReply: TunnelSwitchReply?
                 while ProcessInfo.processInfo.systemUptime < deadline {
                     try Task.checkCancellation()
@@ -1423,6 +1424,7 @@ extension VPNModel {
                 try await startTunnel(to: first, automatic: automatic)
                 authorizingVPN = false
                 try await verifyCandidates(candidates, automatic: automatic, startingConnection: true)
+                guard !Task.isCancelled, self.connectionTaskToken == connToken, !self.userInitiatedDisconnect else { return }
                 storeChoice(endpoint: selected, automatic: automatic)
             } catch {
                 if !Task.isCancelled && !(error is CancellationError) && !userInitiatedDisconnect && !stoppingConnection && (active || manager?.isOnDemandEnabled == true) {
@@ -1594,7 +1596,7 @@ extension VPNModel {
     }
 
     private func recoverStaleManager() async -> NETunnelProviderManager {
-        if let all = try? await NETunnelProviderManager.loadAllFromPreferences() {
+        if let all = try? await Self.loadManagersWithTimeout(seconds: 6.0) {
             let targetBundleID = AppIdentity.effectiveProviderID
             if let existing = all.first(where: {
                 ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == targetBundleID
@@ -1630,7 +1632,9 @@ extension VPNModel {
         switchingTaskToken = UUID(); switchingTask?.cancel(); switchingTask = nil; switching = false; switchingTargetID = nil
         cancelSilentRestoredVerification(); measurementTask?.cancel(); connectionTaskToken = UUID(); connectionTask?.cancel(); connectionTask = nil
         invalidateVerification(); stopUnverifiedConnection()
-        endBackgroundExecution(force: true)
+        if stopTask == nil {
+            endBackgroundExecution(force: true)
+        }
         message = "正在断开隧道"
     }
 

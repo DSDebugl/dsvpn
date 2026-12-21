@@ -252,6 +252,7 @@ struct TrafficStats: Codable, Equatable, Sendable {
     }
 
     mutating func clearCurrentMonth(billingDay: Int, now: Date = Date()) {
+        self = normalized(now: now)
         let startKey = Self.billingCycleStartDayKey(billingDay: billingDay, now: now)
         let currentKey = Self.dayKey(for: now)
         var removedRx: UInt64 = 0

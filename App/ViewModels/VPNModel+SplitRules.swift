@@ -205,7 +205,10 @@ extension VPNModel {
         if fetchNow {
             do {
                 let parsed = try await SplitRuleFetcher.fetchAndParse(urlString: sub.url)
-                try SplitRuleStore.shared.saveParsedChecked(parsed, id: sub.id)
+                let subID = sub.id
+                try await Task.detached(priority: .utility) {
+                    try SplitRuleStore.shared.saveParsedChecked(parsed, id: subID)
+                }.value
                 sub.ipCount = parsed.ipv4CIDRs.count
                 sub.domainCount = parsed.domainCount
                 sub.lastUpdatedAt = Date()
@@ -270,7 +273,10 @@ extension VPNModel {
                 guard var live = splitRuleConfig.subscriptions.first(where: { $0.id == sub.id }) else {
                     continue
                 }
-                try SplitRuleStore.shared.saveParsedChecked(parsed, id: sub.id)
+                let subID = sub.id
+                try await Task.detached(priority: .utility) {
+                    try SplitRuleStore.shared.saveParsedChecked(parsed, id: subID)
+                }.value
                 live.ipCount = parsed.ipv4CIDRs.count
                 live.domainCount = parsed.domainCount
                 live.lastUpdatedAt = Date()

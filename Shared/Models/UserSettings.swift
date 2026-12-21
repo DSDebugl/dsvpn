@@ -294,9 +294,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         accountMode = try c.decodeIfPresent(AccountMode.self, forKey: .accountMode) ?? accountMode
         doNotSetDNS = try c.decodeIfPresent(Bool.self, forKey: .doNotSetDNS) ?? doNotSetDNS
         if let decodedPrivacy = try c.decodeIfPresent(PrivacyProtectionMode.self, forKey: .privacyMode) {
-            privacyMode = decodedPrivacy
+            privacyMode = doNotSetDNS ? .off : decodedPrivacy
         } else if let legacyLeak = try legacy.decodeIfPresent(Bool.self, forKey: .dnsLeakProtection) {
-            privacyMode = legacyLeak ? .standard : .off
+            privacyMode = (legacyLeak && !doNotSetDNS) ? .standard : .off
         } else if doNotSetDNS {
             privacyMode = .off
         }
@@ -459,7 +459,7 @@ struct UserSettings: Codable, Equatable, Sendable {
     }
 
     func dnsServers() throws -> [String] {
-        let entries = customDNS.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" }).map(String.init)
+        let entries = customDNS.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "，" || $0 == ";" || $0 == "；" }).map(String.init)
         guard entries.count <= 8 else { throw WARPError.message("自定义 DNS 最多填写 8 个地址。") }
         var result: [String] = []
         for entry in entries {

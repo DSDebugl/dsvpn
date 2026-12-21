@@ -8,6 +8,7 @@ import UIKit
 @MainActor
 final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationContextProviding {
     private var session: ASWebAuthenticationSession?
+    private var activeSessionToken: UUID?
 
     nonisolated static func normalizedTeamName(_ raw: String) -> String {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -98,6 +99,7 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
             cont?.resume(with: result)
         }
 
+        let sessionToken = UUID()
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -106,7 +108,12 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
                     return
                 }
                 let auth = ASWebAuthenticationSession(url: url, callbackURLScheme: "com.cloudflare.warp") { [weak self] callbackURL, error in
-                    Task { @MainActor in self?.session = nil }
+                    Task { @MainActor in
+                        if self?.activeSessionToken == sessionToken {
+                            self?.session = nil
+                            self?.activeSessionToken = nil
+                        }
+                    }
                     if let error = error as? ASWebAuthenticationSessionError, error.code == .canceledLogin {
                         finish(.failure(error))
                         return
@@ -123,20 +130,31 @@ final class CloudflareAccessAuth: NSObject, ASWebAuthenticationPresentationConte
                 }
                 auth.presentationContextProvider = self
                 auth.prefersEphemeralWebBrowserSession = false
+                self.session?.cancel()
                 self.session = auth
+                self.activeSessionToken = sessionToken
                 if Task.isCancelled {
                     auth.cancel()
-                    self.session = nil
+                    if self.activeSessionToken == sessionToken {
+                        self.session = nil
+                        self.activeSessionToken = nil
+                    }
                     finish(.failure(CancellationError()))
                 } else if !auth.start() {
-                    self.session = nil
+                    if self.activeSessionToken == sessionToken {
+                        self.session = nil
+                        self.activeSessionToken = nil
+                    }
                     finish(.failure(WARPError.message("无法启动系统安全浏览器，请稍后重试。")))
                 }
             }
         }, onCancel: {
             Task { @MainActor [weak self] in
-                self?.session?.cancel()
-                self?.session = nil
+                if self?.activeSessionToken == sessionToken {
+                    self?.session?.cancel()
+                    self?.session = nil
+                    self?.activeSessionToken = nil
+                }
                 finish(.failure(CancellationError()))
             }
         })

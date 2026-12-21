@@ -327,7 +327,7 @@ fn parse_http_doh_response(buf: &[u8]) -> HttpParseResult {
             }
         }
     }
-    if has_transfer_encoding && content_length.is_some() {
+    if has_transfer_encoding && (content_length.is_some() || !is_chunked) {
         return HttpParseResult::Error;
     }
 
@@ -658,6 +658,7 @@ impl WarpDohClient {
                             c.in_flight = Some((sport_key, now_inst));
                             c.last_activity = now_inst;
                         } else {
+                            self.queue.push_front((sport_key, dns_query));
                             drop_conn = true;
                         }
                     }

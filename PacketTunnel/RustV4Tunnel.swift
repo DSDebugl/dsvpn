@@ -297,12 +297,6 @@ final class RustV4Tunnel: @unchecked Sendable {
                         if let handle = self.engineHandle,
                            latestIdx > 0, latestIdx != prevDispatched,
                            (now - self.lastSameExpensiveReconnectUptime) >= minCooldown {
-                            self.lastSameExpensiveReconnectUptime = now
-                            self.lastWakeRebindBootSeconds = now
-                            self.lastDispatchedIfIndex = latestIdx
-                            self.errorStatsStallSinceMs = nil
-                            self.errorStatsLastTxActivityMs = 0
-                            self.errorStatsNeedsBaselineResync = true
                             shouldReconnect = true
                             reconnectHandle = handle
                             reconnectIdx = latestIdx
@@ -321,7 +315,6 @@ final class RustV4Tunnel: @unchecked Sendable {
                             if !liveCell.all.contains(reconnectIdx), let preferred = liveCell.preferred {
                                 reconnectIdx = preferred
                                 self.lock.lock()
-                                self.lastDispatchedIfIndex = preferred
                                 self.cachedCellularIfIndex = preferred
                                 self.lock.unlock()
                                 if reconnectIdx == prevDispatched {
@@ -330,6 +323,14 @@ final class RustV4Tunnel: @unchecked Sendable {
                             }
                         }
                         if shouldReconnect {
+                        self.lock.lock()
+                        self.lastSameExpensiveReconnectUptime = now
+                        self.lastWakeRebindBootSeconds = now
+                        self.lastDispatchedIfIndex = reconnectIdx
+                        self.errorStatsStallSinceMs = nil
+                        self.errorStatsLastTxActivityMs = 0
+                        self.errorStatsNeedsBaselineResync = true
+                        self.lock.unlock()
                         var stBefore = DSVPNV4Stats()
                         dsvpn_v4_get_stats(handle.ptr, &stBefore)
                         self.lock.lock()
@@ -530,6 +531,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             throw WARPError.message("Rust v4.0 引擎启动失败。")
         }
         let newHandle = RustV4EngineHandle(ptr: ptr, callbackBox: cbBox)
+        writeLock.lock()
+        writeStopped = false
+        writeLock.unlock()
         lock.lock()
         let oldHandle = engineHandle
         engineHandle = newHandle
@@ -640,7 +644,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         errorStatsStallSinceMs = nil
         errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
-        let recentPathRebind = (now - lastPathMonitorRebindUptime) < 3.0
+        let recentPathRebind = lastPathMonitorRebindUptime > 0 && (now - lastPathMonitorRebindUptime) < 3.0
         let pmBaselineUdpErr = lastPathMonitorRebindUdpErrors
         let pmBaselineRxPkts = lastPathMonitorRebindRxPackets
         lock.unlock()
@@ -1171,7 +1175,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                     pendingWritePackets.removeAll(keepingCapacity: keepCap)
                     pendingWriteProtos.removeAll(keepingCapacity: keepCap)
                     pendingWriteHead = 0
-                } else if pendingWriteHead >= 256 {
+                } else if pendingWriteHead >= 256 && pendingWriteHead * 2 >= pendingWritePackets.count {
                     pendingWritePackets.removeFirst(pendingWriteHead)
                     pendingWriteProtos.removeFirst(pendingWriteHead)
                     pendingWriteHead = 0

@@ -437,24 +437,30 @@ pub unsafe extern "C" fn dsvpn_l4_rewrite_icmp_v6_pmtud(
         return -1;
     }
     let b = slice::from_raw_parts_mut(pkt, pkt_len);
-    if (b[0] >> 4) != 6 || b[6] != 58 || b[40] != 2 {
+    if (b[0] >> 4) != 6 {
         return -1;
     }
     let payload_len = u16::from_be_bytes([b[4], b[5]]) as usize;
     let ip_total_len = 40usize.saturating_add(payload_len);
-    if payload_len < 56 || ip_total_len > pkt_len {
+    if ip_total_len > pkt_len {
         return -1;
     }
-    let inner = 48usize;
+    let Some((proto, l4_off, is_non_first_frag)) = parse_ipv6_l4(&b[..ip_total_len]) else {
+        return -1;
+    };
+    if is_non_first_frag || proto != 58 || l4_off + 56 > ip_total_len || b[l4_off] != 2 {
+        return -1;
+    }
+    let inner = l4_off + 8;
     if (b[inner] >> 4) != 6 {
         return -1;
     }
     let fake = slice::from_raw_parts(fake_ip_16, 16);
     if &b[inner + 24..inner + 40] != fake {
         b[inner + 24..inner + 40].copy_from_slice(fake);
-        b[42] = 0;
-        b[43] = 0;
-        let icmp_len = payload_len as u32;
+        b[l4_off + 2] = 0;
+        b[l4_off + 3] = 0;
+        let icmp_len = (ip_total_len - l4_off) as u32;
         let mut pseudo: u32 = 0;
         let mut i = 8usize;
         while i < 40 {
@@ -462,8 +468,8 @@ pub unsafe extern "C" fn dsvpn_l4_rewrite_icmp_v6_pmtud(
             i += 2;
         }
         pseudo += icmp_len + 58u32;
-        let csum = internet_checksum(&b[40..ip_total_len], pseudo);
-        b[42..44].copy_from_slice(&csum.to_be_bytes());
+        let csum = internet_checksum(&b[l4_off..ip_total_len], pseudo);
+        b[l4_off + 2..l4_off + 4].copy_from_slice(&csum.to_be_bytes());
     }
     0
 }
