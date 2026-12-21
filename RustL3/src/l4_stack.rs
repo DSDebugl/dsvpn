@@ -403,7 +403,7 @@ pub unsafe extern "C" fn dsvpn_l4_pop_batch(
             }
             continue;
         }
-        if pos + 2 + len > dst_cap {
+        if pos.saturating_add(2).saturating_add(len) > dst_cap {
             if pos == 0 {
                 if let Some(bad) = st.device.tx_queue.pop_front() {
                     st.device.recycle(bad);

@@ -112,6 +112,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var lastTelemetrySaveUptime: TimeInterval = 0
     private var lastTelemetrySavedHadProxyRx = false
     private var lastRSSAlertUptime: TimeInterval = 0
+    private var lastRSSCriticalAlertUptime: TimeInterval = 0
+    private var wakeRouteRefreshInFlight = false
     private static let watchdogFailedTTL: TimeInterval = 600
     private var lastFlushedLogVersion: UInt64 = 0
     private var lastLogFlushUptime: TimeInterval = 0
@@ -808,7 +810,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                         self.watchdogLastTxActivityUptime = 0
                                         self.watchdogStage1RebuiltForStall = false
                                     } else if let existingStall = self.watchdogStallSinceUptime {
-                                        // Preserve ongoing stall across rapid NWPath handovers with a 4s post-switch grace window
+                                        // Preserve ongoing stall across rapid NWPath handovers with a 2s post-switch grace window
                                         // so the blackhole watchdog triggers instead of resetting forever.
                                         self.watchdogStallSinceUptime = max(existingStall, now - 2.0)
                                     }
@@ -1311,7 +1313,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         // Self-heal: if path is satisfied while the tunnel stayed suspended or sleeping
         // (e.g., coalesced KVO after setTunnelNetworkSettings), resume immediately.
-        if (isNetworkSuspended || isEngineSleeping), !isApplyingSettingsOrSwitching {
+        if (isNetworkSuspended || isEngineSleeping), !isApplyingSettingsOrSwitching, !wakeRouteRefreshInFlight {
             _ = resumeIfSuspendedWithLivePhysicalNetwork(reason: "maintenance-sleep-heal")
         }
 
@@ -1652,7 +1654,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             let detailSuffix = details.isEmpty ? "" : " details=\(details)"
             Diagnostics.record("engine anomaly \(errStats.summaryString) rss=\(rssMB)MiB\(detailSuffix)", process: "tunnel")
         }
-        if rssMB >= 40 && (now - lastRSSAlertUptime) >= 30.0 {
+        if rssMB >= 40 && (now - lastRSSCriticalAlertUptime) >= 30.0 {
+            lastRSSCriticalAlertUptime = now
             lastRSSAlertUptime = now
             nativeL3.trimMemory()
             Diagnostics.record("tunnel memory critical rss=\(rssMB)MiB trimmed", process: "tunnel")
@@ -1880,6 +1883,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 guard !self.isSleeping else {
                     self.writeControlAckIfCurrent(seq: seq, success: false, error: "sleeping")
+                    return
+                }
+                guard !self.isNetworkSuspended else {
+                    self.writeControlAckIfCurrent(seq: seq, success: false, error: "network_suspended")
+                    self.drainNextPendingWorkIfIdle()
                     return
                 }
                 guard self.lastSwitchAnyTLSControlSeq == seq else {
@@ -2833,6 +2841,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                     }
                                 } else {
                                     self.finishApplyingSettingsOrSwitching()
+                                    if modeChanged && self.isSettingsOutcomeBlocked() {
+                                        Diagnostics.record("AnyTLS mode-switch left OS routing unknown; recycling tunnel safely", process: "tunnel")
+                                        self.cancelTunnelOnce(WARPError.message("AnyTLS 路由模式切换超时，隧道已安全断开。"))
+                                    }
                                     completion?(.failure(error))
                                 }
                             }
@@ -3262,6 +3274,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lastTelemetrySaveUptime = 0
         lastTelemetrySavedHadProxyRx = false
         lastRSSAlertUptime = 0
+        lastRSSCriticalAlertUptime = 0
         trafficFlushTimer?.cancel()
         trafficFlushTimer = nil
         maintenanceTimer?.cancel()
@@ -3304,6 +3317,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         isEngineSleeping = false
         pendingFileSwitchRetry = false
         pendingNERouteRefresh = false
+        wakeRouteRefreshInFlight = false
         clearPendingControlEnvelopes(reason: "stopped")
         settingsOutcomeUnknown = false
         settingsTimeoutStreak = 0
@@ -3414,7 +3428,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private func switchNode(_ request: TunnelSwitchRequest, completion: @escaping (Result<ActiveTunnelState, Error>) -> Void) {
         do {
-            guard !isSettingsOutcomeBlocked(), !isApplyingSettingsOrSwitching, let previous = runtimeState, nativeL3 != nil else {
+            guard !isSleeping, !isSettingsOutcomeBlocked(), !isApplyingSettingsOrSwitching, let previous = runtimeState, nativeL3 != nil else {
                 throw WARPError.message("隧道尚未就绪。")
             }
             try request.validate(current: previous)
@@ -3643,7 +3657,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         if modeChanged {
                             Diagnostics.record("WARP routing mode changed \(previous.settings.routing.mode.rawValue) -> \(next.settings.routing.mode.rawValue) route=\(targetPlan.mode.summary)", process: "tunnel")
                             let phys = self.livePhysicalNetworkState()
-                            if phys.satisfied {
+                            if !self.isSleeping && !self.isNetworkSuspended && phys.satisfied {
                                 nativeL3.reconnectForWake(reason: "mode_change_post_route", isExpensive: phys.isExpensive)
                             }
                         }
@@ -3714,11 +3728,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 if interfaceChanged {
                     TunnelNetworkSettings.invalidateDNSCache()
                     if !isApplyingSettingsOrSwitching {
+                        wakeRouteRefreshInFlight = true
                         refreshInstalledNERoutesIfIdle { [weak self] in
-                            guard let self, self.lifecycleGeneration == gen,
-                                  !self.isSleeping, !self.isNetworkSuspended else { return }
+                            guard let self else { return }
+                            guard self.lifecycleGeneration == gen,
+                                  !self.isSleeping, !self.isNetworkSuspended else {
+                                self.wakeRouteRefreshInFlight = false
+                                return
+                            }
                             self.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
-                                guard let self, self.lifecycleGeneration == gen,
+                                guard let self else { return }
+                                self.wakeRouteRefreshInFlight = false
+                                guard self.lifecycleGeneration == gen,
                                       !self.isSleeping, !self.isNetworkSuspended else { return }
                                 let livePhys = self.livePhysicalNetworkState()
                                 guard livePhys.satisfied else { return }

@@ -89,14 +89,14 @@ struct UserSettings: Codable, Equatable, Sendable {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
             periodicReportEnabled = try c.decodeIfPresent(Bool.self, forKey: .periodicReportEnabled) ?? true
-            periodicIntervalMinutes = try c.decodeIfPresent(Int.self, forKey: .periodicIntervalMinutes) ?? 30
+            periodicIntervalMinutes = min(max(try c.decodeIfPresent(Int.self, forKey: .periodicIntervalMinutes) ?? 30, 5), 1_440)
             trafficMilestoneEnabled = try c.decodeIfPresent(Bool.self, forKey: .trafficMilestoneEnabled) ?? true
-            trafficMilestoneMB = try c.decodeIfPresent(Int.self, forKey: .trafficMilestoneMB) ?? 500
+            trafficMilestoneMB = min(max(try c.decodeIfPresent(Int.self, forKey: .trafficMilestoneMB) ?? 500, 10), 100_000)
             replacePreviousReport = try c.decodeIfPresent(Bool.self, forKey: .replacePreviousReport) ?? true
             importantAlertsEnabled = try c.decodeIfPresent(Bool.self, forKey: .importantAlertsEnabled) ?? true
             quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? false
-            quietStartHour = try c.decodeIfPresent(Int.self, forKey: .quietStartHour) ?? 23
-            quietEndHour = try c.decodeIfPresent(Int.self, forKey: .quietEndHour) ?? 7
+            quietStartHour = min(max(try c.decodeIfPresent(Int.self, forKey: .quietStartHour) ?? 23, 0), 23)
+            quietEndHour = min(max(try c.decodeIfPresent(Int.self, forKey: .quietEndHour) ?? 7, 0), 23)
             soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
         }
     }

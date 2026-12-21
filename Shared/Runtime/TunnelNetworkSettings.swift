@@ -532,11 +532,11 @@ enum TunnelNetworkSettings {
                             let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
                             return kbSeen.insert(key).inserted
                         }
-                        if kbDeduped.count > excludedRouteBudget {
+                        if kbDeduped.count + v6Excludes.count > excludedRouteBudget {
                             let mandatoryKeys = Set(endpointExclusions.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" })
                             let mandatory = kbDeduped.filter { mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
                             let optional = kbDeduped.filter { !mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
-                            let keepOptional = max(0, excludedRouteBudget - mandatory.count)
+                            let keepOptional = max(0, excludedRouteBudget - mandatory.count - v6Excludes.count)
                             v4.excludedRoutes = Array(optional.prefix(keepOptional)) + mandatory
                         } else {
                             v4.excludedRoutes = kbDeduped
@@ -592,11 +592,11 @@ enum TunnelNetworkSettings {
                         let key = "\(route.destinationAddress)/\(route.destinationSubnetMask)"
                         return seen.insert(key).inserted
                     }
-                    if deduped.count > excludedRouteBudget {
+                    if deduped.count + v6Excludes.count > excludedRouteBudget {
                         let mandatoryKeys = Set(endpointExclusions.map { "\($0.destinationAddress)/\($0.destinationSubnetMask)" })
                         let mandatory = deduped.filter { mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
                         let optional = deduped.filter { !mandatoryKeys.contains("\($0.destinationAddress)/\($0.destinationSubnetMask)") }
-                        let keepOptional = max(0, excludedRouteBudget - mandatory.count)
+                        let keepOptional = max(0, excludedRouteBudget - mandatory.count - v6Excludes.count)
                         v4.excludedRoutes = Array(optional.prefix(keepOptional)) + mandatory
                     } else {
                         v4.excludedRoutes = deduped

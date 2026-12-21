@@ -489,7 +489,7 @@ enum GLaDOSSubscriptionParser {
             let indent = rawLine.prefix(while: { $0 == " " }).count
 
             if !inSection {
-                if trimmed == "\(sectionName):" {
+                if indent == 0 && trimmed == "\(sectionName):" {
                     inSection = true
                     sectionIndent = indent
                 }

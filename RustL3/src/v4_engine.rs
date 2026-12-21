@@ -3880,7 +3880,14 @@ async fn run_engine_loop(
                         }
                         if let Ok(mut g) = fake_real_shared.lock() {
                             g.retain(|k, _| fake_to_real_v4.contains_key(k));
+                            g.shrink_to(MAX_DNAT_ENTRIES / 2);
                         }
+                        udp_nat.shrink_to(32);
+                        dnat_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
+                        dnat_order.shrink_to(MAX_DNAT_ENTRIES / 2);
+                        fake_to_real_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
+                        pending_fake_pkts.shrink_to(32);
+                        pending_proxy_dns.shrink_to(64);
                     }
                     EngineCmd::ReconnectUdp { if_index: new_if } => {
                         let prev_if = if_index;

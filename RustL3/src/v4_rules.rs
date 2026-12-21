@@ -269,7 +269,7 @@ impl RuleEngine {
             for slot in 0..3u8 {
                 let action = RuleAction::from_u8(slot).unwrap_or(RuleAction::Direct);
                 let n = read_u32(&mut p)? as usize;
-                let s = take(&mut p, n.saturating_mul(5))?;
+                let s = take(&mut p, n.checked_mul(5).ok_or("idx v4_r02 overflow")?)?;
                 let decision = RuleDecision {
                     action,
                     outbound_id: 0,

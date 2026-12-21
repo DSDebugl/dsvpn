@@ -393,6 +393,8 @@ impl AnyTlsMuxSession {
                         for s in map.values_mut() {
                             if s.queued_bytes.load(Ordering::Acquire) >= MAX_STREAM_DOWNLINK_BYTES / 2 {
                                 s.slow_since.get_or_insert(now_pressure);
+                            } else {
+                                s.slow_since = None;
                             }
                         }
                         if let Some((&heaviest_sid, _)) = map

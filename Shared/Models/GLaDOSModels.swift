@@ -78,11 +78,52 @@ struct AnyTLSNode: Codable, Equatable, Identifiable, Sendable {
         self.keepaliveCheckIntervalSeconds = min(86_400, max(1, keepaliveCheckIntervalSeconds))
         self.keepaliveTimeoutSeconds = min(86_400, max(1, keepaliveTimeoutSeconds))
         self.minIdleSession = min(64, max(0, minIdleSession))
-        self.trafficMultiplier = trafficMultiplier ?? Self.inferMultiplier(from: tag)
+        let validMultiplier = trafficMultiplier.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.trafficMultiplier = validMultiplier ?? Self.inferMultiplier(from: tag)
         self.regionCode = regionCode ?? Self.inferRegionCode(from: tag)
         self.isFixedIP = isFixedIP ?? Self.inferFixedIP(from: tag)
         self.sourceFormat = sourceFormat
         self.id = id ?? Self.stableID(tag: tag, server: cleanServer, port: port, sni: self.sni)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(String.self, forKey: .id)
+        let tag = try c.decode(String.self, forKey: .tag)
+        let server = try c.decode(String.self, forKey: .server)
+        let port = try c.decode(Int.self, forKey: .port)
+        let password = try c.decode(String.self, forKey: .password)
+        let sni = try c.decodeIfPresent(String.self, forKey: .sni)
+        let alpn = try c.decodeIfPresent([String].self, forKey: .alpn) ?? ["h2", "http/1.1"]
+        let insecure = try c.decodeIfPresent(Bool.self, forKey: .insecure) ?? false
+        let udp = try c.decodeIfPresent(Bool.self, forKey: .udp) ?? true
+        let udpOverTcp = try c.decodeIfPresent(Bool.self, forKey: .udpOverTcp) ?? true
+        let keepaliveCheckIntervalSeconds = try c.decodeIfPresent(Int.self, forKey: .keepaliveCheckIntervalSeconds) ?? 30
+        let keepaliveTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .keepaliveTimeoutSeconds) ?? 30
+        let minIdleSession = try c.decodeIfPresent(Int.self, forKey: .minIdleSession) ?? 0
+        let trafficMultiplier = try c.decodeIfPresent(Double.self, forKey: .trafficMultiplier)
+        let regionCode = try c.decodeIfPresent(String.self, forKey: .regionCode)
+        let isFixedIP = try c.decodeIfPresent(Bool.self, forKey: .isFixedIP)
+        let sourceFormat = try c.decodeIfPresent(GLaDOSSubscriptionFormat.self, forKey: .sourceFormat) ?? .singbox
+        self.init(
+            id: id,
+            tag: tag,
+            server: server,
+            port: port,
+            password: password,
+            sni: sni,
+            alpn: alpn,
+            insecure: insecure,
+            udp: udp,
+            udpOverTcp: udpOverTcp,
+            keepaliveCheckIntervalSeconds: keepaliveCheckIntervalSeconds,
+            keepaliveTimeoutSeconds: keepaliveTimeoutSeconds,
+            minIdleSession: minIdleSession,
+            trafficMultiplier: trafficMultiplier,
+            regionCode: regionCode,
+            isFixedIP: isFixedIP,
+            sourceFormat: sourceFormat
+        )
     }
 
     static func stableID(tag: String, server: String, port: Int, sni: String) -> String {

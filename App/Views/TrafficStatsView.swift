@@ -178,11 +178,15 @@ struct TrafficStatsView: View {
                 runtimeTelemetry = nil
                 return
             }
-            runtimeTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+            let initialTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+            guard !Task.isCancelled, model.connected else { return }
+            runtimeTelemetry = initialTelemetry
             while !Task.isCancelled && model.connected && scenePhase == .active {
                 do { try await Task.sleep(for: .seconds(5)) } catch { break }
-                if Task.isCancelled { break }
-                runtimeTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+                if Task.isCancelled || !model.connected { break }
+                let latestTelemetry = await Task.detached(priority: .utility) { TunnelTelemetryStore.shared.load() }.value
+                guard !Task.isCancelled, model.connected else { break }
+                runtimeTelemetry = latestTelemetry
             }
         }
         .navigationBarTitleDisplayMode(.inline)

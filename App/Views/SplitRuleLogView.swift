@@ -46,6 +46,7 @@ struct SplitRuleLogView: View {
     @State private var clearTask: Task<Void, Never>?
     @State private var actionTask: Task<Void, Never>?
     @State private var confirmClearLogs = false
+    @Namespace private var filterPillNamespace
 
     private var isDark: Bool { colorScheme == .dark }
     private func t(_ text: LocalizedText) -> String { text.localized(in: model.settings.language) }
@@ -76,25 +77,26 @@ struct SplitRuleLogView: View {
     }
 
     var body: some View {
+        let entries = filteredEntries
         VStack(spacing: 0) {
             VStack(spacing: 10) {
-                statsFilterCard
+                actionFilterBar
                 searchAndProtoBar
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, 8)
             .padding(.bottom, 10)
 
-            if filteredEntries.isEmpty {
+            if entries.isEmpty {
                 emptyStateView
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(filteredEntries.enumerated()), id: \.element.id) { index, entry in
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                             logRow(entry)
-                            if index + 1 < filteredEntries.count {
+                            if index + 1 < entries.count {
                                 Divider()
-                                    .padding(.leading, 18)
+                                    .padding(.leading, 25)
                             }
                         }
                     }
@@ -157,8 +159,8 @@ struct SplitRuleLogView: View {
             toastTask?.cancel()
             toastTask = nil
             clearTask?.cancel()
-                clearTask = nil
-                actionTask?.cancel()
+            clearTask = nil
+            actionTask?.cancel()
             actionTask = nil
         }
         .alert(
@@ -243,50 +245,66 @@ struct SplitRuleLogView: View {
         }
     }
 
-    // MARK: - Top Merged Interactive 4-Column Stats & Filter Card
+    // MARK: - Plan A: Minimal Segmented Action Filter Capsule (No Counts)
 
-    private var statsFilterCard: some View {
-        HStack(spacing: 4) {
-            ForEach(ActionFilter.allCases) { item in
+    private var actionFilterBar: some View {
+        let allCases = ActionFilter.allCases
+        return HStack(spacing: 0) {
+            ForEach(Array(allCases.enumerated()), id: \.element.id) { index, item in
                 let selected = actionFilter == item
-                let count = countFor(item)
+                let nextSelected = (index + 1 < allCases.count) && (actionFilter == allCases[index + 1])
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    DSHaptics.tap()
+                    withAnimation(.snappy(duration: 0.22)) {
                         actionFilter = item
                     }
                 } label: {
-                    VStack(spacing: 3) {
+                    HStack(spacing: 5) {
+                        if !selected && item != .all {
+                            Circle()
+                                .fill(filterAccentColor(item))
+                                .frame(width: 6, height: 6)
+                        }
                         Text(t(LocalizedText(item.label)))
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(selected ? .white.opacity(0.92) : .secondary)
-                        Text("\(count)")
-                            .font(.subheadline.weight(.bold))
-                            .monospacedDigit()
-                            .foregroundStyle(selected ? .white : filterAccentColor(item))
+                            .font(.footnote.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? .white : .primary)
+                            .lineLimit(1)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(selected ? filterAccentColor(item) : Color.clear)
-                    )
+                    .padding(.vertical, 7)
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(filterAccentColor(item))
+                                .matchedGeometryEffect(id: "splitLogActiveFilterPill", in: filterPillNamespace)
+                                .shadow(color: filterAccentColor(item).opacity(isDark ? 0.35 : 0.22), radius: 5, y: 2)
+                        }
+                    }
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(DSTactileButtonStyle())
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+
+                if index + 1 < allCases.count {
+                    Rectangle()
+                        .fill(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.08))
+                        .frame(width: 0.5, height: 14)
+                        .opacity((selected || nextSelected) ? 0 : 1)
+                }
             }
         }
-        .padding(4)
+        .padding(3)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(SettingsBentoColors.cardFill(isDark: isDark))
+            Capsule()
+                .fill(isDark ? Color.white.opacity(0.07) : Color.black.opacity(0.055))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(isDark ? Color.white.opacity(0.12) : Color.black.opacity(0.06), lineWidth: 0.75)
+                    Capsule()
+                        .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.05), lineWidth: 0.75)
                 )
-                .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.04), radius: 8, y: 3)
         )
     }
 
-    // MARK: - Compact Search Bar + Inline Protocol Dropdown
+    // MARK: - Frosted Capsule Search Bar + Inline Protocol Dropdown
 
     private var searchAndProtoBar: some View {
         HStack(spacing: 8) {
@@ -332,83 +350,82 @@ struct SplitRuleLogView: View {
                         .font(.system(size: 9, weight: .bold))
                 }
                 .foregroundStyle(protoFilter == .all ? .secondary : DSTheme.sapphire)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    Capsule().fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray6))
+                    Capsule().fill(isDark ? Color.white.opacity(0.09) : Color(.systemGray6))
                 )
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.leading, 13)
+        .padding(.trailing, 7)
+        .padding(.vertical, 7)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            Capsule()
                 .fill(SettingsBentoColors.cardFill(isDark: isDark))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.05), lineWidth: 0.75)
+                    Capsule()
+                        .strokeBorder(isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.06), lineWidth: 0.75)
                 )
                 .shadow(color: Color.black.opacity(isDark ? 0.20 : 0.03), radius: 6, y: 2)
         )
     }
 
-    // MARK: - High-Density Unified Log Row
+    // MARK: - Compact Two-Line Unified Bento Log Row
 
     private func logRow(_ entry: SplitRuleLogEntry) -> some View {
         Button {
             selectedEntry = entry
         } label: {
             HStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(actionColor(entry.action))
                     .frame(width: 3)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, 2)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("\(entry.proto) · \(Self.formatTime(entry.timestamp))")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(entry.displayTarget)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
                         Spacer(minLength: 4)
 
                         Text(t(LocalizedText(entry.action.label)))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(actionColor(entry.action))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
                             .background(
                                 Capsule().fill(actionColor(entry.action).opacity(isDark ? 0.22 : 0.12))
                             )
                     }
 
-                    Text(entry.displayTarget)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(alignment: .center, spacing: 6) {
+                        Text(entry.proto)
+                            .font(.system(size: 10, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray6))
+                            )
 
-                    Text(entry.ruleDetail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    HStack(spacing: 8) {
-                        Text(bottomLeftCaption(entry))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .monospacedDigit()
+                        Text(entry.ruleDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
+                            .truncationMode(.tail)
 
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 6)
 
-                        if entry.action == .proxy && (entry.rxBytes > 0 || entry.txBytes > 0) {
-                            Text("↓ \(Self.formatBytes(entry.rxBytes))  ↑ \(Self.formatBytes(entry.txBytes))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
+                        Text(Self.formatTime(entry.timestamp))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
                 }
             }
@@ -529,20 +546,11 @@ struct SplitRuleLogView: View {
         return "浏览网页或打开应用后，分流命中记录会实时显示在这里。"
     }
 
-    private func countFor(_ filter: ActionFilter) -> Int {
-        switch filter {
-        case .all: return snapshot.totalCount
-        case .proxy: return snapshot.proxyCount
-        case .direct: return snapshot.directCount
-        case .reject: return snapshot.rejectCount
-        }
-    }
-
     private func filterAccentColor(_ filter: ActionFilter) -> Color {
         switch filter {
         case .all: return DSTheme.sapphire
         case .proxy: return DSTheme.sapphire
-        case .direct: return DSTheme.emerald
+        case .direct: return Color(red: 0.04, green: 0.56, blue: 0.39)
         case .reject: return Color(.systemRed)
         }
     }
@@ -555,28 +563,19 @@ struct SplitRuleLogView: View {
         }
     }
 
-    private func bottomLeftCaption(_ entry: SplitRuleLogEntry) -> String {
-        if !entry.resolvedIP.isEmpty && !entry.note.isEmpty {
-            return "\(entry.resolvedIP) · \(entry.note)"
-        }
-        if !entry.note.isEmpty { return entry.note }
-        return entry.resolvedIP
-    }
-
     private func showToast(_ text: String) {
         toastTask?.cancel()
         withAnimation(.easeInOut(duration: 0.2)) { copiedToast = text }
         toastTask = Task {
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    copiedToast = nil
-                }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                copiedToast = nil
             }
         }
     }
 
+    @MainActor
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -584,6 +583,7 @@ struct SplitRuleLogView: View {
         return f
     }()
 
+    @MainActor
     static func formatTime(_ ts: TimeInterval) -> String {
         timeFormatter.string(from: Date(timeIntervalSince1970: ts))
     }
@@ -805,6 +805,7 @@ private struct SplitRuleLogDetailSheet: View {
                             )
                     }
                     .buttonStyle(DSTactileButtonStyle())
+                    .accessibilityAddTraits(useRootDomain ? .isSelected : [])
 
                     Button {
                         withAnimation(.snappy(duration: 0.18)) { useRootDomain = false }
@@ -822,6 +823,7 @@ private struct SplitRuleLogDetailSheet: View {
                             )
                     }
                     .buttonStyle(DSTactileButtonStyle())
+                    .accessibilityAddTraits(!useRootDomain ? .isSelected : [])
                 }
                 .padding(3)
                 .background(Capsule().fill(isDark ? Color.white.opacity(0.08) : Color(.systemGray5)))
@@ -832,7 +834,7 @@ private struct SplitRuleLogDetailSheet: View {
                     quickRuleButton(title: t("设为代理"), color: DSTheme.sapphire) {
                         onQuickAddRule(target.pattern, target.matchType, .proxy)
                     }
-                    quickRuleButton(title: t("设为直连"), color: DSTheme.emerald) {
+                    quickRuleButton(title: t("设为直连"), color: Color(red: 0.04, green: 0.56, blue: 0.39)) {
                         onQuickAddRule(target.pattern, target.matchType, .direct)
                     }
                     quickRuleButton(title: t("设为拒绝"), color: Color(.systemRed)) {
