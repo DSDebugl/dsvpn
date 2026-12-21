@@ -2230,9 +2230,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         let inPostWakeWindow = watchdogPostWakeGraceUptime.map { now - $0 <= 25.0 } ?? false
         let hasTransportError = udpErrorsSinceStall >= 1 || wgHandshakeFailuresSinceStall >= 1 || proxyErrorsSinceStall >= 3
         let fastTransportFail = udpErrorsSinceStall >= 2 || proxyErrorsSinceStall >= 3
-        let requiredStallDuration: TimeInterval = fastTransportFail ? 2.0 : (inPostWakeWindow ? 7.0 : (hasTransportError ? 10.0 : 15.0))
-        let minTxDelta: UInt64 = watchdogStage1RebuiltForStall ? 6 : (inPostWakeWindow ? 6 : 10)
-        let minTxBytesDelta: UInt64 = watchdogStage1RebuiltForStall ? 768 : (inPostWakeWindow ? 768 : 1536)
+        let requiredStallDuration: TimeInterval = fastTransportFail ? 2.0 : (inPostWakeWindow ? (watchdogStage1RebuiltForStall ? 7.0 : 5.0) : (hasTransportError ? 10.0 : 15.0))
+        let minTxDelta: UInt64 = watchdogStage1RebuiltForStall ? 6 : (inPostWakeWindow ? 5 : 10)
+        let minTxBytesDelta: UInt64 = watchdogStage1RebuiltForStall ? 768 : (inPostWakeWindow ? 640 : 1536)
         let txStallSatisfied = (txDeltaSinceStall >= minTxDelta && txBytesDeltaSinceStall >= minTxBytesDelta)
             || txDeltaSinceStall >= (minTxDelta * 2)
         let bootNow = Self.monotonicBootSeconds()
@@ -2256,8 +2256,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogStage1HistoryEndpointID = endpointKey
             watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
         }
-        watchdogStage1RebuildUptimes.removeAll { bootNow - $0 > 180.0 }
-        let flappingEscalation = watchdogStage1RebuildUptimes.count >= 2
+        WatchdogFlappingPolicy.prune(&watchdogStage1RebuildUptimes, now: bootNow)
+        let flappingEscalation = preferences.autoFailover && WatchdogFlappingPolicy.shouldEscalateToStage2(
+            priorRebuildUptimes: watchdogStage1RebuildUptimes,
+            now: bootNow
+        )
 
         // Stage 1: in-place transport rebuild before failing over to another node.
         // If the same endpoint already required >=2 rebuilds in the last 3 minutes (flapping),
@@ -2367,7 +2370,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 watchdogStage1HistoryEndpointID = endpointKey
                 watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
             }
-            watchdogStage1RebuildUptimes.removeAll { bootNow - $0 > 180.0 }
+            WatchdogFlappingPolicy.prune(&watchdogStage1RebuildUptimes, now: bootNow)
+            if bootNow - watchdogLastFailoverUptime >= 20.0 && WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: watchdogStage1RebuildUptimes, now: bootNow) {
+                watchdogStage1RebuiltForStall = false
+                watchdogStage1RebuildUptimes.removeAll(keepingCapacity: true)
+                Diagnostics.record("watchdog degradation stage-2 flapping escalation endpoint=\(endpointKey) reason=\(reason)", process: "tunnel")
+                if let gladosNode = activeGLaDOSNode {
+                    performAnyTLSInExtensionFailover(now: bootNow, currentNode: gladosNode, currentState: current)
+                } else {
+                    performInExtensionFailover(now: bootNow, current: current)
+                }
+                return true
+            }
             watchdogStage1RebuiltForStall = true
             watchdogStage1RebuildUptimes.append(bootNow)
             watchdogStallSinceUptime = now
@@ -3772,6 +3786,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             watchdogLastTxActivityUptime = 0
             watchdogStage1RebuiltForStall = false
             watchdogPostWakeGraceUptime = ProcessInfo.processInfo.systemUptime
+            if let snap = nativeL3?.healthSnapshot() {
+                watchdogLastRxPackets = snap.proxyRxPackets
+                watchdogLastTxPackets = snap.proxyTxPackets
+                watchdogLastRxBytes = snap.proxyRxBytes
+                watchdogLastTxBytes = snap.proxyTxBytes
+                watchdogLastUdpIOErrors = snap.udpIOErrors
+                watchdogLastWgHandshakeFailures = snap.wgHandshakeFailures
+                watchdogLastProxyErrors = snap.proxyErrors
+            }
             degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds())
             guard let engine = nativeL3 else {
                 Diagnostics.record("device wake (no-engine)", process: "tunnel")

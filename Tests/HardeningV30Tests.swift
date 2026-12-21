@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.0.7")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.0.9")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -638,7 +638,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testWakeRebindPolicyRefreshesStaleNatAcrossShortSleepsWithCooldown() {
-        // Fresh RX (< 75s) during short sleep (< 45s) on same interface -> skip rebind
+        // Fresh RX (< 50s) during short sleep (< 45s) on same interface -> skip rebind
         let fresh = WakeRebindPolicy.decide(
             reason: "wake",
             forceRebind: false,
@@ -651,7 +651,7 @@ final class HardeningV30Tests: XCTestCase {
         )
         XCTAssertEqual(fresh, .skipShortSleep)
 
-        // Cumulative short wakes caused RX idle >= 75s -> proactively rebind
+        // Cumulative short wakes caused RX idle >= 50s -> proactively rebind
         let stale = WakeRebindPolicy.decide(
             reason: "wake",
             forceRebind: false,
@@ -703,6 +703,19 @@ final class HardeningV30Tests: XCTestCase {
         )
         XCTAssertEqual(skewed, .rebind(staleRxSeconds: 90))
 
+        // 55s RX idle across short sleep exceeds 50s router NAT threshold -> proactively rebind
+        let routerNatStale = WakeRebindPolicy.decide(
+            reason: "wake",
+            forceRebind: false,
+            prevIfIndex: 23,
+            currentIfIndex: 23,
+            sleepSeconds: 18,
+            nowBootSeconds: 1015,
+            lastObservedRxBootSeconds: 960,
+            lastWakeRebindBootSeconds: 800
+        )
+        XCTAssertEqual(routerNatStale, .rebind(staleRxSeconds: 55))
+
         // Non-finite rxIdleSeconds must clamp safely to Int.max without IEEE-754 Int(Double(Int.max)) trap
         let nonFinite = WakeRebindPolicy.decide(
             reason: "wake",
@@ -715,6 +728,29 @@ final class HardeningV30Tests: XCTestCase {
             lastWakeRebindBootSeconds: 0
         )
         XCTAssertEqual(nonFinite, .rebind(staleRxSeconds: Int.max))
+    }
+
+    func testWatchdogFlappingPolicyDualWindowEscalation() {
+        // Burst flapping: 2 prior rebuilds within 180s -> 3rd escalates immediately
+        var history: [TimeInterval] = [1000, 1077]
+        WatchdogFlappingPolicy.prune(&history, now: 1150)
+        XCTAssertTrue(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: history, now: 1150))
+
+        // Evening-peak chronic flapping: spaced >180s apart (short window has <2),
+        // but 3 prior rebuilds within 600s -> 4th escalates to Stage-2 failover
+        var chronic: [TimeInterval] = [1000, 1077, 1322]
+        WatchdogFlappingPolicy.prune(&chronic, now: 1511)
+        XCTAssertEqual(chronic.count, 3)
+        XCTAssertTrue(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 1511))
+
+        // Non-finite `now` must not wipe valid history
+        WatchdogFlappingPolicy.prune(&chronic, now: .infinity)
+        XCTAssertEqual(chronic.count, 3)
+
+        // Rebuilds older than 600s are pruned and do not trigger false escalation
+        WatchdogFlappingPolicy.prune(&chronic, now: 2200)
+        XCTAssertTrue(chronic.isEmpty)
+        XCTAssertFalse(WatchdogFlappingPolicy.shouldEscalateToStage2(priorRebuildUptimes: chronic, now: 2200))
     }
 
     func testStallIdleGapPolicyResetsStaleAnchorAfterQuietPeriod() {

@@ -1065,12 +1065,12 @@ enum WakeRebindDecision: Equatable, Sendable {
 
 enum WakeRebindPolicy {
     static let shortSleepThresholdSeconds: TimeInterval = 45.0
-    static let staleRxThresholdSeconds: TimeInterval = 75.0
+    static let staleRxThresholdSeconds: TimeInterval = 50.0
     static let wakeRebindCooldownSeconds: TimeInterval = 30.0
 
     /// Decides whether a same-interface wake can safely skip UDP/transport rebind.
     /// Even when each individual sleep is short (< 45s), repeated short wakes can accumulate
-    /// beyond router/carrier UDP NAT timeouts (> 75s without RX); in that case we proactively
+    /// beyond router/carrier UDP NAT timeouts (>= 50s without RX); in that case we proactively
     /// rebind unless another wake/watchdog rebind already occurred within the 30s cooldown.
     static func decide(
         reason: String,
@@ -1110,6 +1110,35 @@ enum WakeRebindPolicy {
             }
         }
         return .skipShortSleep
+    }
+}
+
+enum WatchdogFlappingPolicy {
+    /// Burst window: 3rd Stage-1 rebuild within 3 minutes escalates immediately to Stage-2 failover.
+    static let shortWindowSeconds: TimeInterval = 180.0
+    static let shortWindowMaxPriorRebuilds: Int = 2
+    /// Chronic evening-peak window: 4th Stage-1 rebuild within 10 minutes escalates to Stage-2 failover
+    /// even when individual stalls are spaced just over 3 minutes apart.
+    static let mediumWindowSeconds: TimeInterval = 600.0
+    static let mediumWindowMaxPriorRebuilds: Int = 3
+
+    static func prune(_ uptimes: inout [TimeInterval], now: TimeInterval) {
+        guard now.isFinite else { return }
+        uptimes.removeAll { ts in
+            !ts.isFinite || (now >= ts && (now - ts) > mediumWindowSeconds)
+        }
+    }
+
+    static func shouldEscalateToStage2(priorRebuildUptimes: [TimeInterval], now: TimeInterval) -> Bool {
+        guard now.isFinite else { return false }
+        var shortCount = 0
+        var mediumCount = 0
+        for ts in priorRebuildUptimes where ts.isFinite {
+            let age = now >= ts ? (now - ts) : 0
+            if age <= shortWindowSeconds { shortCount += 1 }
+            if age <= mediumWindowSeconds { mediumCount += 1 }
+        }
+        return shortCount >= shortWindowMaxPriorRebuilds || mediumCount >= mediumWindowMaxPriorRebuilds
     }
 }
 
