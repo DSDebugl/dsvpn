@@ -43,6 +43,12 @@ struct WARPRegistration: WARPRegistering {
         self.maxRetries = max(0, maxRetries)
     }
 
+    static func remainingRateLimitSeconds(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Int {
+        let cooldownUntil = rateLimitLock.withLock { $0 }
+        guard cooldownUntil > now else { return 0 }
+        return max(1, Int(ceil(cooldownUntil - now)))
+    }
+
     static func resetRateLimitCooldownForTesting() {
         rateLimitLock.withLock { $0 = 0 }
     }
@@ -439,7 +445,8 @@ struct WARPRegistration: WARPRegistering {
                 let retryAfter = (response.value(forHTTPHeaderField: "Retry-After")).flatMap(Double.init) ?? 60.0
                 let clamped = min(300.0, max(5.0, retryAfter))
                 rateLimitLock.withLock { $0 = ProcessInfo.processInfo.systemUptime + clamped }
-                throw WARPError.message("Cloudflare 暂时限制注册频率，请稍后重试。已保存的身份不会丢失。")
+                let waitSeconds = max(1, Int(ceil(clamped)))
+                throw WARPError.message("Cloudflare 暂时限制注册频率，请在 \(waitSeconds) 秒后重试。已保存的身份不会丢失。")
             }
             throw WARPError.message("Cloudflare 请求失败（HTTP \(response.statusCode)）。请稍后重试。")
         }

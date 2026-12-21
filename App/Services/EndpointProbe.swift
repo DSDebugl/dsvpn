@@ -89,7 +89,8 @@ enum EndpointProbe {
                             timeout: min(profile.timeoutSeconds, max(0.9, deadline - now)),
                             maxWinners: max(targetCount * 2, 12),
                             bindInterface: bindInterface,
-                            pacingMicroseconds: profile.pacingMicroseconds
+                            pacingMicroseconds: profile.pacingMicroseconds,
+                            awgI1Preset: settings.awgI1Preset
                         )
                     } catch let err as FastHandshakeScreener.ScreeningUnavailableError {
                         consecutiveSocketUnavailable += 1
@@ -101,7 +102,7 @@ enum EndpointProbe {
                         continue
                     }
                     try Task.checkCancellation()
-                    let passed = udpMatches.map(\.endpoint)
+                    let passed = WARPEndpoint.prioritizeSubnetDiversity(udpMatches.map(\.endpoint))
                     let ms = Int((now - waveStart) * 1000)
                     Diagnostics.record("Rust UDP wave tested=\(nodes.count) passed=\(passed.count) best=\(udpMatches.first?.rttMS ?? -1)ms elapsed=\(ms)ms tier=\(profile.tier) pacing=\(profile.pacingMicroseconds)us", process: "probe")
                     if passed.isEmpty && ms < 25 {
@@ -135,7 +136,7 @@ enum EndpointProbe {
                                 let bridge: RustWARPProbeBridge
                                 let port: UInt16
                                 do {
-                                    (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, bindInterface: bindInterface)
+                                    (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, bindInterface: bindInterface, awgI1Preset: settings.awgI1Preset)
                                 } catch is CancellationError {
                                     throw CancellationError()
                                 } catch {
@@ -244,7 +245,7 @@ enum EndpointProbe {
                         let bridge: RustWARPProbeBridge
                         let port: UInt16
                         do {
-                            (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account)
+                            (bridge, port) = try await RustWARPProbeBridge.start(endpoint: endpoint, account: account, awgI1Preset: settings.awgI1Preset)
                         } catch is CancellationError {
                             throw CancellationError()
                         } catch {

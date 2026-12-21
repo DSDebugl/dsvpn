@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Persist the requirements used for a measurement, including intentionally skipped downloads.
 struct ProbeQualityProfile: Codable, Equatable, Sendable {
@@ -104,7 +105,9 @@ struct ProbeResult: Codable, Equatable, Sendable {
 
     /// Asian nearby Cloudflare PoP IATA codes receiving a -15 ms preference bonus.
     static let asianPreferredPoPs: Set<String> = ["HKG", "NRT", "SIN", "TPE", "KIX", "ICN"]
-    /// Trans-continental European PoP IATA codes receiving a +80 ms detour penalty.
+    /// North American Cloudflare PoP IATA codes.
+    static let northAmericaPreferredPoPs: Set<String> = ["LAX", "SJC", "SEA", "DFW", "ORD", "IAD", "EWR", "YYZ"]
+    /// European Cloudflare PoP IATA codes receiving a +80 ms detour penalty under Asia-first preference.
     static let europePenaltyPoPs: Set<String> = ["AMS", "FRA", "LHR", "CDG", "MAD", "WAW", "ARN", "ZRH"]
 
     var normalizedColo: String? {
@@ -115,10 +118,32 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
 
     var popGeoPenaltyMs: Double {
+        popGeoPenaltyMs(preference: .asia)
+    }
+
+    func popGeoPenaltyMs(preference: UserSettings.PoPPreference) -> Double {
         guard let colo = normalizedColo else { return 0.0 }
-        if Self.asianPreferredPoPs.contains(colo) { return -15.0 }
-        if Self.europePenaltyPoPs.contains(colo) { return 80.0 }
-        return 0.0
+        switch preference {
+        case .asia:
+            if Self.asianPreferredPoPs.contains(colo) { return -15.0 }
+            if Self.europePenaltyPoPs.contains(colo) { return 80.0 }
+            return 0.0
+        case .northAmerica:
+            if Self.northAmericaPreferredPoPs.contains(colo) { return -15.0 }
+            if Self.europePenaltyPoPs.contains(colo) || Self.asianPreferredPoPs.contains(colo) { return 60.0 }
+            return 0.0
+        case .europe:
+            if Self.europePenaltyPoPs.contains(colo) { return -15.0 }
+            if Self.asianPreferredPoPs.contains(colo) || Self.northAmericaPreferredPoPs.contains(colo) { return 60.0 }
+            return 0.0
+        case .latencyOnly:
+            return 0.0
+        }
+    }
+
+    func isExcluded(by excludedPoPs: Set<String>) -> Bool {
+        guard !excludedPoPs.isEmpty, let colo = normalizedColo else { return false }
+        return excludedPoPs.contains(colo)
     }
 
     var p95Ms: Int32 {
@@ -136,12 +161,16 @@ struct ProbeResult: Codable, Equatable, Sendable {
     /// M3 3-round composite quality score (lower is better):
     /// `0.50 * RTT_p50 + 0.30 * Jitter_(p95 - p50) + 0.20 * (LossRate * 1000) + PoPGeoPenalty`
     var compositeScoreMs: Double {
+        compositeScoreMs(preference: .asia)
+    }
+
+    func compositeScoreMs(preference: UserSettings.PoPPreference) -> Double {
         guard let p50 = median else { return Double.greatestFiniteMagnitude }
         let jitterSpread = Double(max(0, Int(p95Ms) - Int(p50)))
         return 0.50 * Double(p50)
             + 0.30 * jitterSpread
             + 0.20 * (lossRate * 1000.0)
-            + popGeoPenaltyMs
+            + popGeoPenaltyMs(preference: preference)
     }
 
     var isDetourPoP: Bool {
@@ -154,8 +183,8 @@ struct ProbeResult: Codable, Equatable, Sendable {
         return Self.asianPreferredPoPs.contains(colo)
     }
 
-    private var quantizedCompositeScore: Int64 {
-        let score = compositeScoreMs
+    private func quantizedCompositeScore(preference: UserSettings.PoPPreference) -> Int64 {
+        let score = compositeScoreMs(preference: preference)
         guard score.isFinite else { return Int64.max }
         let scaled = (score * 1000.0).rounded()
         guard scaled.isFinite, scaled < Double(Int64.max), scaled > Double(Int64.min) else {
@@ -164,23 +193,40 @@ struct ProbeResult: Codable, Equatable, Sendable {
         return Int64(scaled)
     }
 
-    private var geoPenaltyOffsetMs: Int64 {
-        Int64(popGeoPenaltyMs.rounded())
+    private func geoPenaltyOffsetMs(preference: UserSettings.PoPPreference) -> Int64 {
+        Int64(popGeoPenaltyMs(preference: preference).rounded())
     }
 
     static func isBetter(_ lhs: ProbeResult, _ rhs: ProbeResult) -> Bool {
-        // Strict weak ordering: uniform lexicographic comparison across all candidates (no pairwise branch switching).
+        isBetter(lhs, rhs, preference: .asia, excludedPoPs: [])
+    }
+
+    /// Strict weak ordering with configurable PoP region preference and soft-exclusion.
+    /// Soft-excluded PoPs always rank after non-excluded reachable PoPs while remaining available as fallback.
+    static func isBetter(
+        _ lhs: ProbeResult,
+        _ rhs: ProbeResult,
+        preference: UserSettings.PoPPreference,
+        excludedPoPs: Set<String>
+    ) -> Bool {
         let lhsReachable = lhs.median != nil
         let rhsReachable = rhs.median != nil
         if lhsReachable != rhsReachable { return lhsReachable }
+
+        // Soft exclusion: non-excluded PoPs strictly precede excluded PoPs, never dropping to 0 nodes.
+        if !excludedPoPs.isEmpty {
+            let lhsExcluded = lhs.isExcluded(by: excludedPoPs)
+            let rhsExcluded = rhs.isExcluded(by: excludedPoPs)
+            if lhsExcluded != rhsExcluded { return !lhsExcluded }
+        }
 
         // Exact rational comparison of Laplace-smoothed reliability: (successes + 1) / (samples + 2).
         let leftRel = Int64(lhs.successes.count + 1) * Int64(rhs.samples.count + 2)
         let rightRel = Int64(rhs.successes.count + 1) * Int64(lhs.samples.count + 2)
         if leftRel != rightRel { return leftRel > rightRel }
 
-        let lhsGeo = lhs.geoPenaltyOffsetMs
-        let rhsGeo = rhs.geoPenaltyOffsetMs
+        let lhsGeo = lhs.geoPenaltyOffsetMs(preference: preference)
+        let rhsGeo = rhs.geoPenaltyOffsetMs(preference: preference)
         let leftBand = lhs.median.map { max(Int64(0), Int64($0) + lhsGeo) / 100 } ?? Int64.max
         let rightBand = rhs.median.map { max(Int64(0), Int64($0) + rhsGeo) / 100 } ?? Int64.max
         if leftBand != rightBand { return leftBand < rightBand }
@@ -191,8 +237,8 @@ struct ProbeResult: Codable, Equatable, Sendable {
         let rhsP90 = rhs.p90 == .max ? Int64.max : Int64(rhs.p90) + rhsGeo
         if lhsP90 != rhsP90 { return lhsP90 < rhsP90 }
 
-        let lhsQuant = lhs.quantizedCompositeScore
-        let rhsQuant = rhs.quantizedCompositeScore
+        let lhsQuant = lhs.quantizedCompositeScore(preference: preference)
+        let rhsQuant = rhs.quantizedCompositeScore(preference: preference)
         if lhsQuant != rhsQuant { return lhsQuant < rhsQuant }
 
         let lhsMean = lhs.mean == .max ? Int64.max : Int64(lhs.mean) + lhsGeo
@@ -210,5 +256,123 @@ struct ProbeResult: Codable, Equatable, Sendable {
             if $0.median != $1.median { return ($0.median ?? .max) < ($1.median ?? .max) }
             return isBetter($0, $1)
         }?.endpoint
+    }
+
+    /// Selects up to `limit` top results with 3-pass subnet/host diversity so cached failover
+    /// slots span distinct `/24` (IPv4) or `/48` (IPv6) networks instead of clustering on one subnet:
+    /// 1. Pass 1: unique host AND unique subnet (at most 1 best node per `/24` or `/48`).
+    /// 2. Pass 2: unique host backfill (allows a second IP in the same subnet before reusing a host).
+    /// 3. Pass 3: score-order backfill (never leaves a slot empty when fewer subnets pass).
+    /// Final winners are re-sorted by `isBetter` so slot #1 is always the globally best node.
+    static func selectDiverseTop(
+        _ results: [ProbeResult],
+        limit: Int,
+        preference: UserSettings.PoPPreference = .asia,
+        excludedPoPs: [String] = []
+    ) -> [ProbeResult] {
+        guard limit > 0, !results.isEmpty else { return [] }
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
+        let compare: (ProbeResult, ProbeResult) -> Bool = { lhs, rhs in
+            isBetter(lhs, rhs, preference: preference, excludedPoPs: excludedSet)
+        }
+        let sorted = results.sorted(by: compare)
+        if sorted.count <= 1 { return Array(sorted.prefix(limit)) }
+
+        var chosen: [ProbeResult] = []
+        chosen.reserveCapacity(min(limit, sorted.count))
+        var chosenIDs = Set<String>()
+        var usedHosts = Set<String>()
+        var usedSubnets = Set<String>()
+
+        // Pass 1: strict host + subnet diversity
+        for item in sorted {
+            guard chosen.count < limit else { break }
+            let host = item.endpoint.host
+            let subnet = item.endpoint.subnetDiversityKey
+            guard !chosenIDs.contains(item.endpoint.id), !usedHosts.contains(host), !usedSubnets.contains(subnet) else { continue }
+            chosen.append(item)
+            chosenIDs.insert(item.endpoint.id)
+            usedHosts.insert(host)
+            usedSubnets.insert(subnet)
+        }
+
+        // Pass 2: unique host backfill
+        if chosen.count < limit {
+            for item in sorted {
+                guard chosen.count < limit else { break }
+                let host = item.endpoint.host
+                guard !chosenIDs.contains(item.endpoint.id), !usedHosts.contains(host) else { continue }
+                chosen.append(item)
+                chosenIDs.insert(item.endpoint.id)
+                usedHosts.insert(host)
+            }
+        }
+
+        // Pass 3: pure score backfill
+        if chosen.count < limit {
+            for item in sorted {
+                guard chosen.count < limit else { break }
+                guard !chosenIDs.contains(item.endpoint.id) else { continue }
+                chosen.append(item)
+                chosenIDs.insert(item.endpoint.id)
+            }
+        }
+
+        return chosen.sorted(by: compare)
+    }
+}
+
+extension WARPEndpoint {
+    /// Coarse subnet bucket used to diversify cached failover nodes: `/24` for IPv4, `/48` for IPv6.
+    /// Uses binary IP parsing so compressed IPv6 notations (`::`, leading zeros, uppercase) normalize identically.
+    var subnetDiversityKey: String {
+        let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if family == .ipv6 {
+            if let raw = IPv6Address(trimmed)?.rawValue, raw.count == 16 {
+                let b = Array(raw.prefix(6))
+                return String(format: "%02x%02x:%02x%02x:%02x%02x", b[0], b[1], b[2], b[3], b[4], b[5])
+            }
+            return trimmed.lowercased()
+        }
+        if let raw = IPv4Address(trimmed)?.rawValue, raw.count == 4 {
+            let b = Array(raw.prefix(3))
+            return "\(b[0]).\(b[1]).\(b[2])"
+        }
+        let octets = trimmed.split(separator: ".")
+        if octets.count == 4 {
+            return octets.prefix(3).joined(separator: ".")
+        }
+        return trimmed
+    }
+
+    /// Reorders pre-sorted screening winners so distinct `/24` (IPv4) / `/48` (IPv6) subnets
+    /// are verified first before early-stopping at `targetCount`, while preserving all candidates.
+    static func prioritizeSubnetDiversity(_ endpoints: [WARPEndpoint]) -> [WARPEndpoint] {
+        guard endpoints.count > 1 else { return endpoints }
+        var primary: [WARPEndpoint] = []
+        var secondaryHost: [WARPEndpoint] = []
+        var remainder: [WARPEndpoint] = []
+        primary.reserveCapacity(endpoints.count)
+
+        var seenIDs = Set<String>()
+        var usedHosts = Set<String>()
+        var usedSubnets = Set<String>()
+
+        for ep in endpoints {
+            guard seenIDs.insert(ep.id).inserted else { continue }
+            let subnet = ep.subnetDiversityKey
+            if !usedHosts.contains(ep.host) && !usedSubnets.contains(subnet) {
+                primary.append(ep)
+                usedHosts.insert(ep.host)
+                usedSubnets.insert(subnet)
+            } else if !usedHosts.contains(ep.host) {
+                secondaryHost.append(ep)
+                usedHosts.insert(ep.host)
+            } else {
+                remainder.append(ep)
+            }
+        }
+        return primary + secondaryHost + remainder
     }
 }

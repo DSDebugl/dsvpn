@@ -91,6 +91,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         let endpoint_host: String
         let endpoint_port: UInt16
         let is_awg: Bool
+        let awg_i1_preset: String
         let warp_ipv4: String
         let warp_ipv6: String?
         let mtu: UInt16
@@ -461,13 +462,29 @@ final class RustV4Tunnel: @unchecked Sendable {
     @discardableResult
     func updateAnyTLSQUICPolicy(_ policy: UserSettings.AnyTLSQUICPolicy) -> Int32 {
         lock.lock()
-        self.preferences.anytlsQUICPolicy = policy
         let handle = self.engineHandle
+        if handle == nil {
+            self.preferences.anytlsQUICPolicy = policy
+        }
         lock.unlock()
         guard let handle else { return 0 }
-        return policy.rawValue.withCString { cstr in
+        let rc = policy.rawValue.withCString { cstr in
             dsvpn_v4_update_quic_policy(handle.ptr, cstr)
         }
+        if rc == 0 {
+            lock.lock()
+            if self.engineHandle === handle {
+                self.preferences.anytlsQUICPolicy = policy
+            }
+            lock.unlock()
+        }
+        return rc
+    }
+
+    func updatePreferences(_ preferences: UserSettings) {
+        lock.lock()
+        self.preferences = preferences
+        lock.unlock()
     }
 
     func anytlsMetricsJSON() -> String? {
@@ -614,8 +631,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         _ = oldHandle
     }
 
-    func switchEndpoint(to endpoint: WARPEndpoint, account: WARPAccount) throws {
-        let jsonStr = try buildConfigJSON(endpoint: endpoint, account: account)
+    func switchEndpoint(to endpoint: WARPEndpoint, account: WARPAccount, preferences: UserSettings? = nil) throws {
+        let jsonStr = try buildConfigJSON(endpoint: endpoint, account: account, preferences: preferences)
         guard let handle = currentEngineHandle() else {
             throw WARPError.message("引擎未运行。")
         }
@@ -626,6 +643,9 @@ final class RustV4Tunnel: @unchecked Sendable {
             throw TunnelReloadFailure(message: "切换节点失败。", mayHaveChangedCore: rc != -2)
         }
         lock.lock()
+        if let preferences {
+            self.preferences = preferences
+        }
         errorStatsStallSinceMs = nil
         errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
@@ -645,7 +665,7 @@ final class RustV4Tunnel: @unchecked Sendable {
         errorStatsStallSinceMs = nil
         errorStatsLastTxActivityMs = 0
         errorStatsNeedsBaselineResync = true
-        let recentPathRebind = lastPathMonitorRebindUptime > 0 && (now - lastPathMonitorRebindUptime) < 3.0
+        let recentPathRebind = lastPathMonitorRebindUptime > 0 && (now - lastPathMonitorRebindUptime) < 5.0
         let pmBaselineUdpErr = lastPathMonitorRebindUdpErrors
         let pmBaselineRxPkts = lastPathMonitorRebindRxPackets
         lock.unlock()
@@ -1463,10 +1483,10 @@ final class RustV4Tunnel: @unchecked Sendable {
         liveCellularInterfaces().preferred
     }
 
-    private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount) throws -> String {
+    private func buildConfigJSON(endpoint: WARPEndpoint, account: WARPAccount, preferences overridePreferences: UserSettings? = nil) throws -> String {
         lock.lock()
         let mtu = currentMTU
-        let prefs = preferences
+        let prefs = overridePreferences ?? preferences
         let isGlobal = isGlobalMode
         let finalAct = finalActionCode
         lock.unlock()
@@ -1489,6 +1509,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             endpoint_host: endpoint.transportEndpoint.host,
             endpoint_port: UInt16(clamping: endpoint.transportEndpoint.port),
             is_awg: endpoint.kind == .awg,
+            awg_i1_preset: prefs.awgI1Preset.rawValue,
             warp_ipv4: account.ipv4,
             warp_ipv6: account.ipv6,
             mtu: mtu,
@@ -1560,6 +1581,7 @@ final class RustV4Tunnel: @unchecked Sendable {
             endpoint_host: "127.0.0.1",
             endpoint_port: 0,
             is_awg: false,
+            awg_i1_preset: UserSettings.AWGI1Preset.dns.rawValue,
             warp_ipv4: "172.16.0.2",
             warp_ipv6: "fd00::2",
             mtu: mtu,

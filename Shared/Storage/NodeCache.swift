@@ -28,7 +28,12 @@ struct NodeCache: Codable, Equatable, Sendable {
         guard account.isRegistered, !usable.isEmpty else { throw WARPError.message("没有通过完整验证的节点，未更新缓存。") }
         schema = settings == nil ? 1 : 5
         kind = account.kind; accountFingerprint = account.fingerprint
-        self.results = Array(usable.prefix(settings?.strength.cacheSize ?? usable.count))
+        self.results = ProbeResult.selectDiverseTop(
+            usable,
+            limit: settings?.strength.cacheSize ?? usable.count,
+            preference: settings?.popPreference ?? .asia,
+            excludedPoPs: settings?.excludedPoPCodes ?? []
+        )
         if let previous, previous.accountFingerprint == account.fingerprint {
             oldestRetainedMeasurement = self.results.filter { previous.results.contains($0) }.map(\.testedAt).min().map { min($0, now) }
         }

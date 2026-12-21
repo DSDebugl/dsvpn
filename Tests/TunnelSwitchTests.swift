@@ -74,6 +74,48 @@ final class TunnelSwitchTests: XCTestCase {
         XCTAssertThrowsError(try TunnelSwitchRequest(id: id, sessionID: state.sessionID, expectedRevision: 1, endpoint: state.endpoint, automatic: false).validate(current: state))
         XCTAssertThrowsError(try TunnelSwitchRequest(id: id, sessionID: state.sessionID, expectedRevision: 0, endpoint: WARPEndpoint(host: "2606:4700:d0::1", port: 2408), automatic: false).validate(current: state))
     }
+    func testRoutingAlreadyConvergedMatchesExternalReloadWithoutWeakeningNodeSwitch() throws {
+        let ep1 = WARPEndpoint(host: "162.159.192.1", port: 2408, kind: .wg)
+        let ep2 = WARPEndpoint(host: "162.159.192.2", port: 2408, kind: .wg)
+        let digest = String(repeating: "a", count: 64)
+        var splitSettings = UserSettings()
+        splitSettings.routing = RoutingPreferences(mode: .split)
+        let base = ActiveTunnelState(
+            sessionID: UUID(), startedAt: Date(), endpoint: ep1,
+            settings: splitSettings, automatic: true, revision: 1,
+            lastRequestID: UUID(), tunOpenCount: 1, routingRevision: String(repeating: "b", count: 64)
+        )
+        let externallyReloaded = ActiveTunnelState(
+            sessionID: base.sessionID, startedAt: base.startedAt, endpoint: ep1,
+            settings: splitSettings, automatic: true, revision: 2,
+            lastRequestID: base.lastRequestID, tunOpenCount: 1, routingRevision: digest
+        )
+        let routeReq = TunnelSwitchRequest(
+            id: UUID(), sessionID: base.sessionID, expectedRevision: 1,
+            endpoint: ep1, automatic: true,
+            routing: .init(preferences: splitSettings.routing, revision: digest)
+        )
+        XCTAssertTrue(routeReq.isRoutingAlreadyConverged(by: externallyReloaded))
+        // Must NOT match a node-only switch (routing == nil) or a different endpoint/session/revision.
+        let nodeReq = TunnelSwitchRequest(
+            id: UUID(), sessionID: base.sessionID, expectedRevision: 1,
+            endpoint: ep1, automatic: true, routing: nil
+        )
+        XCTAssertFalse(nodeReq.isRoutingAlreadyConverged(by: externallyReloaded))
+        let wrongEndpointReq = TunnelSwitchRequest(
+            id: UUID(), sessionID: base.sessionID, expectedRevision: 1,
+            endpoint: ep2, automatic: true,
+            routing: .init(preferences: splitSettings.routing, revision: digest)
+        )
+        XCTAssertFalse(wrongEndpointReq.isRoutingAlreadyConverged(by: externallyReloaded))
+        let wrongDigestReq = TunnelSwitchRequest(
+            id: UUID(), sessionID: base.sessionID, expectedRevision: 1,
+            endpoint: ep1, automatic: true,
+            routing: .init(preferences: splitSettings.routing, revision: String(repeating: "c", count: 64))
+        )
+        XCTAssertFalse(wrongDigestReq.isRoutingAlreadyConverged(by: externallyReloaded))
+    }
+
     func testCompletedRequestIsIdempotentButCannotReuseAnIDForAnotherNode() throws {
         let original = state(), id = UUID(), endpoint = WARPEndpoint.fixtures[1]
         let next = original.selecting(endpoint, automatic: false, requestID: id, settings: settings)

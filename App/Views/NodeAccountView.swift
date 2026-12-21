@@ -234,13 +234,14 @@ struct NodeAccountView: View {
                                 )
                             }
 
+                            let isCoolingDown = model.registrationCooldownSeconds > 0
                             Button {
                                 runAccountAction { await startZeroTrustLogin() }
                             } label: {
                                 HStack(spacing: 8) {
                                     if busy { ProgressView().tint(.white).controlSize(.small) }
-                                    Text(t(busy ? "正在打开登录…" : "前往 Cloudflare 邮箱登录"))
-                                        .font(.subheadline.weight(.semibold))
+                                    Text(isCoolingDown ? "\(t("限流冷却中")) (\(model.registrationCooldownSeconds)s)" : t(busy ? "正在打开登录…" : "前往 Cloudflare 邮箱登录"))
+                                        .font(.subheadline.weight(.semibold).monospacedDigit())
                                 }
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
@@ -255,8 +256,8 @@ struct NodeAccountView: View {
                                 )
                             }
                             .buttonStyle(DSTactileButtonStyle(scale: 0.975))
-                            .disabled(busy || model.active)
-                            .opacity(busy || model.active ? 0.6 : 1)
+                            .disabled(busy || model.active || isCoolingDown)
+                            .opacity(busy || model.active || isCoolingDown ? 0.6 : 1)
                             .accessibilityIdentifier("zeroTrustLoginButton")
 
                             Text(t("通过官方安全网页收验证码登录，App 不接触密码"))
@@ -281,8 +282,8 @@ struct NodeAccountView: View {
                                                     .tint(DSTheme.sapphire)
                                                     .controlSize(.small)
                                             }
-                                            Text(t(busy ? "验证中…" : "验证并绑定"))
-                                                .font(.subheadline.weight(.semibold))
+                                            Text(isCoolingDown ? "\(t("限流冷却中")) (\(model.registrationCooldownSeconds)s)" : t(busy ? "验证中…" : "验证并绑定"))
+                                                .font(.subheadline.weight(.semibold).monospacedDigit())
                                         }
                                         .frame(maxWidth: .infinity)
                                         .padding(.vertical, 10)
@@ -290,8 +291,8 @@ struct NodeAccountView: View {
                                         .foregroundStyle(DSTheme.sapphire)
                                     }
                                     .buttonStyle(DSTactileButtonStyle(scale: 0.975))
-                                    .disabled(busy || model.active)
-                                    .opacity(busy || model.active ? 0.65 : 1)
+                                    .disabled(busy || model.active || isCoolingDown)
+                                    .opacity(busy || model.active || isCoolingDown ? 0.65 : 1)
                                 }
                                 .padding(.top, 8)
                             }
@@ -321,13 +322,14 @@ struct NodeAccountView: View {
                                     .accessibilityIdentifier("warpPlusLicenseField")
                             }
 
+                            let isCoolingDown = model.registrationCooldownSeconds > 0
                             Button {
                                 runAccountAction { await bindWarpPlusLicense() }
                             } label: {
                                 HStack(spacing: 8) {
                                     if busy { ProgressView().tint(.white).controlSize(.small) }
-                                    Text(t(busy ? "绑定中…" : "绑定 WARP+ 密钥"))
-                                        .font(.subheadline.weight(.semibold))
+                                    Text(isCoolingDown ? "\(t("限流冷却中")) (\(model.registrationCooldownSeconds)s)" : t(busy ? "绑定中…" : "绑定 WARP+ 密钥"))
+                                        .font(.subheadline.weight(.semibold).monospacedDigit())
                                 }
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity)
@@ -342,8 +344,8 @@ struct NodeAccountView: View {
                                 )
                             }
                             .buttonStyle(DSTactileButtonStyle(scale: 0.975))
-                            .disabled(busy || model.active)
-                            .opacity(busy || model.active ? 0.6 : 1)
+                            .disabled(busy || model.active || isCoolingDown)
+                            .opacity(busy || model.active || isCoolingDown ? 0.6 : 1)
                             .accessibilityIdentifier("warpPlusBindButton")
 
                             Text(t("支持官方 1.1.1.1 客户端 26 位密钥，绑定后升级高速路由"))
@@ -471,6 +473,12 @@ struct NodeAccountView: View {
     @MainActor
     private func triggerBindPastedZeroTrustToken() {
         guard !busy, !model.active else { return }
+        let cooldown = WARPRegistration.remainingRateLimitSeconds()
+        if cooldown > 0 {
+            model.syncRegistrationCooldown()
+            statusAlert = LocalizedText("Cloudflare 暂时限制注册频率，请在 \(cooldown) 秒后重试。已保存的身份不会丢失。").localized(in: model.settings.language)
+            return
+        }
         let team = CloudflareAccessAuth.normalizedTeamName(teamName)
         guard CloudflareAccessAuth.isValidTeamName(team) else {
             statusAlert = t("请先填写有效的团队名称。")

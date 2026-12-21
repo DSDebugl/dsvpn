@@ -223,8 +223,182 @@ struct UserSettings: Codable, Equatable, Sendable {
         }
     }
 
+    enum AWGI1Preset: String, Codable, CaseIterable, Identifiable, Sendable {
+        case dns
+        case quic
+        case stun
+        case random
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .dns: return "DNS（默认）"
+            case .quic: return "QUIC"
+            case .stun: return "STUN"
+            case .random: return "随机"
+            }
+        }
+
+        /// Canonical DNS response suffix (`icloud.com`) shared with Rust `v4_engine.rs`.
+        static let dnsI1Suffix: [UInt8] = [
+            0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x06, 0x69, 0x63, 0x6c, 0x6f, 0x75,
+            0x64, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+            0x00, 0x00, 0x10, 0x5a, 0x00, 0x04, 0x4d, 0x58,
+            0x37, 0x37
+        ]
+
+        /// Builds a single decoy I1 preamble packet sent before WireGuard handshake initiation.
+        func makeI1Packet() -> [UInt8] {
+            switch self {
+            case .dns:
+                var pkt = [UInt8]()
+                pkt.reserveCapacity(2 + Self.dnsI1Suffix.count)
+                pkt.append(UInt8.random(in: 0...255))
+                pkt.append(UInt8.random(in: 0...255))
+                pkt.append(contentsOf: Self.dnsI1Suffix)
+                return pkt
+            case .quic:
+                // RFC 9000 QUIC v1 Initial-like long header (0xc3 + version 0x00000001 + 8B DCID + 8B SCID + random payload)
+                let totalLen = Int.random(in: 48...64)
+                var pkt = [UInt8](repeating: 0, count: totalLen)
+                pkt[0] = 0xc3
+                pkt[1] = 0x00; pkt[2] = 0x00; pkt[3] = 0x00; pkt[4] = 0x01
+                pkt[5] = 0x08
+                for i in 6..<14 { pkt[i] = UInt8.random(in: 0...255) }
+                pkt[14] = 0x08
+                for i in 15..<totalLen { pkt[i] = UInt8.random(in: 0...255) }
+                return pkt
+            case .stun:
+                // RFC 5389 STUN Binding Request (0x0001, len=0x0000, magic cookie 0x2112A442, 12B transaction ID)
+                var pkt = [UInt8](repeating: 0, count: 20)
+                pkt[0] = 0x00; pkt[1] = 0x01
+                pkt[2] = 0x00; pkt[3] = 0x00
+                pkt[4] = 0x21; pkt[5] = 0x12; pkt[6] = 0xa4; pkt[7] = 0x42
+                for i in 8..<20 { pkt[i] = UInt8.random(in: 0...255) }
+                return pkt
+            case .random:
+                let totalLen = Int.random(in: 36...64)
+                return (0..<totalLen).map { _ in UInt8.random(in: 0...255) }
+            }
+        }
+
+        /// AmneziaWG CPS `i1` string representation for exported configs.
+        var cpsString: String {
+            switch self {
+            case .dns:
+                return "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
+            case .quic:
+                return "<b 0xc30000000108><r 8><b 0x08><r 36>"
+            case .stun:
+                return "<b 0x000100002112a442><r 12>"
+            case .random:
+                return "<r 48>"
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .dns
+        }
+    }
+
+    enum PoPPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+        case asia
+        case northAmerica
+        case europe
+        case latencyOnly
+
+        var id: String { rawValue }
+
+        var shortLabel: String {
+            switch self {
+            case .asia: return "亚太优先"
+            case .northAmerica: return "北美优先"
+            case .europe: return "欧洲优先"
+            case .latencyOnly: return "纯延迟"
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .asia
+        }
+    }
+
+    struct PoPItem: Identifiable, Hashable, Sendable {
+        let code: String
+        let cityName: String
+        var id: String { code }
+    }
+
+    struct PoPGroup: Identifiable, Sendable {
+        let id: String
+        let title: String
+        let items: [PoPItem]
+    }
+
+    enum PoPCatalog {
+        static let groups: [PoPGroup] = [
+            PoPGroup(id: "asia", title: "亚太地区", items: [
+                PoPItem(code: "HKG", cityName: "香港"),
+                PoPItem(code: "SIN", cityName: "新加坡"),
+                PoPItem(code: "NRT", cityName: "东京"),
+                PoPItem(code: "KIX", cityName: "大阪"),
+                PoPItem(code: "TPE", cityName: "台北"),
+                PoPItem(code: "ICN", cityName: "首尔"),
+            ]),
+            PoPGroup(id: "na", title: "北美地区", items: [
+                PoPItem(code: "LAX", cityName: "洛杉矶"),
+                PoPItem(code: "SJC", cityName: "圣何塞"),
+                PoPItem(code: "SEA", cityName: "西雅图"),
+                PoPItem(code: "DFW", cityName: "达拉斯"),
+                PoPItem(code: "ORD", cityName: "芝加哥"),
+                PoPItem(code: "IAD", cityName: "华盛顿"),
+            ]),
+            PoPGroup(id: "eu", title: "欧洲地区", items: [
+                PoPItem(code: "FRA", cityName: "法兰克福"),
+                PoPItem(code: "AMS", cityName: "阿姆斯特丹"),
+                PoPItem(code: "LHR", cityName: "伦敦"),
+                PoPItem(code: "CDG", cityName: "巴黎"),
+                PoPItem(code: "MAD", cityName: "马德里"),
+                PoPItem(code: "WAW", cityName: "华沙"),
+                PoPItem(code: "ARN", cityName: "斯德哥尔摩"),
+                PoPItem(code: "ZRH", cityName: "苏黎世"),
+            ]),
+            PoPGroup(id: "other", title: "其它地区", items: [
+                PoPItem(code: "DME", cityName: "莫斯科"),
+                PoPItem(code: "BOM", cityName: "孟买"),
+                PoPItem(code: "DXB", cityName: "迪拜"),
+                PoPItem(code: "SYD", cityName: "悉尼"),
+            ]),
+        ]
+
+        static let knownCodes: Set<String> = Set(groups.flatMap { $0.items.map(\.code) })
+        static let europeCodes: [String] = ["FRA", "AMS", "LHR", "CDG", "MAD", "WAW", "ARN", "ZRH"]
+
+        static func sanitizeExcludedPoPs(_ codes: [String]) -> [String] {
+            var seen = Set<String>()
+            var out: [String] = []
+            for raw in codes {
+                let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                guard norm.count == 3, norm.unicodeScalars.allSatisfy({ (65...90).contains($0.value) }) else { continue }
+                if seen.insert(norm).inserted {
+                    out.append(norm)
+                    if out.count >= 24 { break }
+                }
+            }
+            return out
+        }
+    }
+
     var selectedGLaDOSNodeID: String? = nil
     var anytlsQUICPolicy: AnyTLSQUICPolicy = .fastFallbackTCP
+    var awgI1Preset: AWGI1Preset = .dns
+    var popPreference: PoPPreference = .asia
+    var excludedPoPCodes: [String] = []
 
     /// Backward-compatible view onto `privacyMode` (true for `.standard` and `.strict`, false for `.off`).
     var dnsLeakProtection: Bool {
@@ -247,6 +421,7 @@ struct UserSettings: Codable, Equatable, Sendable {
         case notificationSettings
         case selectedGLaDOSNodeID
         case anytlsQUICPolicy
+        case awgI1Preset, popPreference, excludedPoPCodes
     }
     private enum LegacyCodingKeys: String, CodingKey { case cacheHours, dnsLeakProtection }
     init(from decoder: Decoder) throws {
@@ -313,6 +488,9 @@ struct UserSettings: Codable, Equatable, Sendable {
         notificationSettings = try c.decodeIfPresent(NotificationSettings.self, forKey: .notificationSettings) ?? notificationSettings
         selectedGLaDOSNodeID = try c.decodeIfPresent(String.self, forKey: .selectedGLaDOSNodeID)
         anytlsQUICPolicy = try c.decodeIfPresent(AnyTLSQUICPolicy.self, forKey: .anytlsQUICPolicy) ?? .fastFallbackTCP
+        awgI1Preset = try c.decodeIfPresent(AWGI1Preset.self, forKey: .awgI1Preset) ?? .dns
+        popPreference = try c.decodeIfPresent(PoPPreference.self, forKey: .popPreference) ?? .asia
+        excludedPoPCodes = PoPCatalog.sanitizeExcludedPoPs(try c.decodeIfPresent([String].self, forKey: .excludedPoPCodes) ?? [])
     }
     private static func daysForLegacyCache(hours: Int?) -> Int {
         switch hours {

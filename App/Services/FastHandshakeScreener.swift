@@ -20,16 +20,6 @@ enum FastHandshakeScreener {
         }
     }
 
-    // Matches WARPConfiguration.awgOptions: jc=6, jmin=10, jmax=50, i1=<r 2><b 0x8580...>
-    private static let awgI1Suffix: [UInt8] = [
-        0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x00, 0x06, 0x69, 0x63, 0x6c, 0x6f, 0x75,
-        0x64, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01,
-        0x00, 0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
-        0x00, 0x00, 0x10, 0x5a, 0x00, 0x04, 0x4d, 0x58,
-        0x37, 0x37
-    ]
-
     private final class Slot {
         let endpoint: WARPEndpoint
         let fd: Int32
@@ -63,7 +53,8 @@ enum FastHandshakeScreener {
         timeout: TimeInterval = 1.8,
         maxWinners: Int = 12,
         bindInterface: String? = nil,
-        pacingMicroseconds: useconds_t = 200
+        pacingMicroseconds: useconds_t = 200,
+        awgI1Preset: UserSettings.AWGI1Preset = .dns
     ) async throws -> [Match] {
         guard !endpoints.isEmpty else { return [] }
         guard let privData = Data(base64Encoded: account.privateKey), privData.count == 32,
@@ -138,7 +129,7 @@ enum FastHandshakeScreener {
                 }
                 let initPkt = Array(scratch.prefix(res.len))
                 let sentAt = ProcessInfo.processInfo.systemUptime
-                sendInitiation(fd: fd, kind: endpoint.kind, initPacket: initPkt)
+                sendInitiation(fd: fd, kind: endpoint.kind, initPacket: initPkt, awgI1Preset: awgI1Preset)
                 slots.append(Slot(endpoint: endpoint, fd: fd, handle: handle, initPacket: initPkt, sentAt: sentAt))
                 if pacingMicroseconds > 500 {
                     Darwin.usleep(pacingMicroseconds)
@@ -182,7 +173,7 @@ enum FastHandshakeScreener {
                 for (i, slot) in slots.enumerated() where slot.verifiedRTT == nil && !slot.failed {
                     if slot.retrySentAt == nil && now >= retryAt {
                         slot.retrySentAt = now
-                        sendInitiation(fd: slot.fd, kind: slot.endpoint.kind, initPacket: slot.initPacket)
+                        sendInitiation(fd: slot.fd, kind: slot.endpoint.kind, initPacket: slot.initPacket, awgI1Preset: awgI1Preset)
                     }
                     pfds.append(pollfd(fd: slot.fd, events: Int16(POLLIN), revents: 0))
                     activeIndices.append(i)
@@ -318,13 +309,9 @@ enum FastHandshakeScreener {
         return (nil, lastErrno)
     }
 
-    private static func sendInitiation(fd: Int32, kind: WARPProtocol, initPacket: [UInt8]) {
+    private static func sendInitiation(fd: Int32, kind: WARPProtocol, initPacket: [UInt8], awgI1Preset: UserSettings.AWGI1Preset) {
         if kind == .awg {
-            var i1 = [UInt8]()
-            i1.reserveCapacity(2 + awgI1Suffix.count)
-            i1.append(UInt8.random(in: 0...255))
-            i1.append(UInt8.random(in: 0...255))
-            i1.append(contentsOf: awgI1Suffix)
+            let i1 = awgI1Preset.makeI1Packet()
             _ = i1.withUnsafeBytes { buf in Darwin.send(fd, buf.baseAddress, buf.count, 0) }
             for _ in 0..<6 {
                 let len = Int.random(in: 10...50)

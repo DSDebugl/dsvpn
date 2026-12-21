@@ -76,7 +76,12 @@ actor MihomoOptimizer: NodeOptimizing {
                 && NodeCache.isRecentHistory($0, now: Date())
                 && (config.cacheNeverExpires || Date() < config.cacheExpiry(from: $0.testedAt))
         }
-        return Array((measured + history).sorted(by: ProbeResult.isBetter).prefix(config.strength.cacheSize))
+        return ProbeResult.selectDiverseTop(
+            measured + history,
+            limit: config.strength.cacheSize,
+            preference: config.popPreference,
+            excludedPoPs: config.excludedPoPCodes
+        )
 
     }
 

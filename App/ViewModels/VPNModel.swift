@@ -174,6 +174,8 @@ final class VPNModel {
     @ObservationIgnored var personalAccountHomeSyncTaskToken = UUID()
     @ObservationIgnored var resetIdentityTask: Task<Void, Never>?
     @ObservationIgnored var completionDismissTask: Task<Void, Never>?
+    var registrationCooldownSeconds: Int = 0
+    @ObservationIgnored var registrationCooldownTask: Task<Void, Never>?
 
     /// Synchronous physical-network check against NWPathMonitor.currentPath to avoid Airplane Mode race windows.
     func isCurrentPhysicalPathSatisfiedNow() -> Bool {
@@ -326,6 +328,7 @@ final class VPNModel {
         personalAccountHomeSyncTask?.cancel()
         resetIdentityTask?.cancel()
         completionDismissTask?.cancel()
+        registrationCooldownTask?.cancel()
         #if DEBUG
         testBackgroundDeadline?.cancel()
         #endif
@@ -333,6 +336,28 @@ final class VPNModel {
     @ObservationIgnored var foreground = true
     @ObservationIgnored var taskFingerprint: String?
     @ObservationIgnored var taskCacheLifetime: TimeInterval?
+
+    /// Syncs observable 429 rate-limit countdown from `WARPRegistration.rateLimitLock` and ticks once per second only while active.
+    func syncRegistrationCooldown() {
+        let remaining = WARPRegistration.remainingRateLimitSeconds()
+        registrationCooldownSeconds = remaining
+        guard remaining > 0 else {
+            registrationCooldownTask?.cancel()
+            registrationCooldownTask = nil
+            return
+        }
+        guard registrationCooldownTask == nil else { return }
+        registrationCooldownTask = Task { @MainActor [weak self] in
+            defer { self?.registrationCooldownTask = nil }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { break }
+                let left = WARPRegistration.remainingRateLimitSeconds()
+                self.registrationCooldownSeconds = left
+                if left <= 0 { break }
+            }
+        }
+    }
 
     var active: Bool { [.connected, .connecting, .reasserting, .disconnecting].contains(status) }
     var busy: Bool { active || switching || measuring || authorizingVPN || stoppingConnection }

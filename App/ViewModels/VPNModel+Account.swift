@@ -83,7 +83,13 @@ extension VPNModel {
 
     func loginZeroTrust(teamName: String, jwtToken: String) async throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再登录专属账号。") }
-        let account = try await WARPRegistration().registerZeroTrust(teamName: teamName, jwtToken: jwtToken, kind: settings.tunnelProtocol)
+        let account: WARPAccount
+        do {
+            account = try await WARPRegistration().registerZeroTrust(teamName: teamName, jwtToken: jwtToken, kind: settings.tunnelProtocol)
+        } catch {
+            syncRegistrationCooldown()
+            throw error
+        }
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再登录专属账号。") }
         personalAccountHomeSyncTask?.cancel()
         personalAccountHomeSyncTask = nil
@@ -93,7 +99,13 @@ extension VPNModel {
 
     func loginWarpPlus(licenseKey: String) async throws {
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再绑定 WARP+ 密钥。") }
-        let account = try await WARPRegistration().registerWarpPlus(licenseKey: licenseKey, kind: settings.tunnelProtocol)
+        let account: WARPAccount
+        do {
+            account = try await WARPRegistration().registerWarpPlus(licenseKey: licenseKey, kind: settings.tunnelProtocol)
+        } catch {
+            syncRegistrationCooldown()
+            throw error
+        }
         guard !active else { throw WARPError.message("请先断开 VPN 连接后再绑定 WARP+ 密钥。") }
         personalAccountHomeSyncTask?.cancel()
         personalAccountHomeSyncTask = nil

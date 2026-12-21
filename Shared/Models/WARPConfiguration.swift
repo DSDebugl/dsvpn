@@ -96,10 +96,14 @@ enum WARPConfiguration {
     static let defaultTunnelIPv6 = "fd01:5ca1:ab1e::2"
     static let peerKey = "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
     static var awgOptions: [String: Any] {
+        awgOptions(preset: .dns)
+    }
+
+    static func awgOptions(preset: UserSettings.AWGI1Preset) -> [String: Any] {
         [
             "jc": 6, "jmin": 10, "jmax": 50, "s1": 0, "s2": 0,
             "h1": 1, "h2": 2, "h3": 3, "h4": 4,
-            "i1": "<r 2><b 0x858000010001000000000669636c6f756403636f6d0000010001c00c000100010000105a00044d583737>"
+            "i1": preset.cpsString
         ]
     }
 
@@ -110,7 +114,13 @@ enum WARPConfiguration {
         return url
     }
 
-    static func proxyDefinitions(endpoints: [WARPEndpoint], account: WARPAccount, family: IPAddressFamily, mtu: Int) throws -> [[String: Any]] {
+    static func proxyDefinitions(
+        endpoints: [WARPEndpoint],
+        account: WARPAccount,
+        family: IPAddressFamily,
+        mtu: Int,
+        awgI1Preset: UserSettings.AWGI1Preset = .dns
+    ) throws -> [[String: Any]] {
         guard account.isRegistered, !endpoints.isEmpty, (1280...1500).contains(mtu),
               IPAddressFamily.ipv4.contains(account.ipv4),
               endpoints.allSatisfy({ $0.kind == account.kind && $0.isValid && $0.family == family }),
@@ -119,19 +129,26 @@ enum WARPConfiguration {
         }
         let ipv6 = family == .ipv6
         return endpoints.map { endpoint in
-            wireguardProxy(endpoint, account: account, name: endpoint.name, ipv6: ipv6, mtu: mtu)
+            wireguardProxy(endpoint, account: account, name: endpoint.name, ipv6: ipv6, mtu: mtu, awgI1Preset: awgI1Preset)
         }
     }
 
-    private static func wireguardProxy(_ endpoint: WARPEndpoint, account: WARPAccount, name: String, ipv6: Bool, mtu: Int,
-        keepalive: Int = 25) -> [String: Any] {
+    private static func wireguardProxy(
+        _ endpoint: WARPEndpoint,
+        account: WARPAccount,
+        name: String,
+        ipv6: Bool,
+        mtu: Int,
+        keepalive: Int = 25,
+        awgI1Preset: UserSettings.AWGI1Preset = .dns
+    ) -> [String: Any] {
         var proxy: [String: Any] = ["name": name, "type": "wireguard", "server": endpoint.host, "port": endpoint.port,
             "ip": account.ipv4, "private-key": account.privateKey, "public-key": account.peerPublicKey,
             "allowed-ips": ipv6 ? ["0.0.0.0/0", "::/0"] : ["0.0.0.0/0"], "persistent-keepalive": keepalive,
             "mtu": mtu, "udp": true, "workers": 1, "remote-dns-resolve": false]
         if account.reserved.count == 3 { proxy["reserved"] = account.reserved.map(Int.init) }
         if ipv6 { proxy["ipv6"] = account.ipv6 }
-        if endpoint.kind == .awg { proxy["amnezia-wg-option"] = awgOptions }
+        if endpoint.kind == .awg { proxy["amnezia-wg-option"] = awgOptions(preset: awgI1Preset) }
         return proxy
     }
 
@@ -153,7 +170,7 @@ enum WARPConfiguration {
         let servers = custom.isEmpty ? ["1.1.1.1"] : custom
         let protectedDNS = configuration.doNotSetDNS || configuration.dnsLeakProtection
         let routed: (String) -> String = { protectedDNS ? $0 + "#" + selected.name : $0 }
-        var proxies = try proxyDefinitions(endpoints: endpoints, account: account, family: family, mtu: configuration.effectiveMTU)
+        var proxies = try proxyDefinitions(endpoints: endpoints, account: account, family: family, mtu: configuration.effectiveMTU, awgI1Preset: configuration.awgI1Preset)
         var config: [String: Any] = [
             "mode": "rule", "log-level": {
                 #if DEBUG

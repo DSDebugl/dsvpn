@@ -29,7 +29,13 @@ extension VPNModel {
         catch { Diagnostics.record("could not save connected node latency: \(error.localizedDescription)", process: "app") }
     }
     func preferredNode(in cache: NodeCache) -> WARPEndpoint? {
-        CachedNodeChoice.resolve(cache, stored: "auto", measurements: measurements)?.endpoint
+        CachedNodeChoice.resolve(
+            cache,
+            stored: "auto",
+            measurements: measurements,
+            preference: settings.popPreference,
+            excludedPoPs: settings.excludedPoPCodes
+        )?.endpoint
     }
 
     func awaitTaskWithTimeout<T: Sendable>(_ task: Task<T, Never>?, timeoutMs: UInt64 = 3_000, label: String) async {
@@ -65,6 +71,7 @@ extension VPNModel {
                     finish(false)
                 }
                 timeoutBox.withLock { $0 = tTask }
+                if resumed.withLock({ $0 }) { tTask.cancel() }
                 Task {
                     _ = await task.value
                     tTask.cancel()
@@ -82,6 +89,12 @@ extension VPNModel {
 
     func resetIdentity() {
         guard settings.accountMode != .personal, !disconnectingForOptimization else { return }
+        let cooldown = WARPRegistration.remainingRateLimitSeconds()
+        if cooldown > 0 {
+            syncRegistrationCooldown()
+            fail(WARPError.message("Cloudflare 暂时限制注册频率，请在 \(cooldown) 秒后重试。已保存的身份不会丢失。"))
+            return
+        }
         resetIdentityTask?.cancel()
         completionDismissTask?.cancel()
         completionDismissTask = nil
@@ -228,7 +241,8 @@ extension VPNModel {
                         account: account,
                         timeout: 2.5,
                         maxWinners: allNodes.count,
-                        bindInterface: currentPhysicalInterface
+                        bindInterface: currentPhysicalInterface,
+                        awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
                     for ep in allNodes {
@@ -377,7 +391,29 @@ extension VPNModel {
             mtu: settings.effectiveMTU)
     }
 
+    /// Read-only disk hydration of saved WARP node cache and `.ready` stage for an already-active tunnel.
+    /// Safe to invoke during cold-start fast-path restore even while `connectionTask != nil`.
+    func hydrateSavedCacheForActiveTunnelIfNeeded() {
+        guard initialized, settings.protocolPreference != .glados, !isRunningGLaDOS, active else { return }
+        let kind = selected.kind
+        let family = addressFamily
+        let configuration = effectiveSettings.forProtocol(kind)
+        if cache == nil || cache?.kind != kind || cache?.addressFamily != family || !cacheIsFresh {
+            if let loaded = try? caches.load(for: configuration) {
+                cache = loaded
+                apply(loaded)
+            }
+        }
+        if cacheIsFresh, progress.stage != .ready {
+            progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: "节点缓存有效")
+        }
+    }
+
     func startPreparation(force requestedForce: Bool = false, allowOptimization: Bool = true, allowWhileConnected: Bool = false) {
+        if initialized, settings.protocolPreference != .glados, !isRunningGLaDOS, active, connectionTask != nil {
+            hydrateSavedCacheForActiveTunnelIfNeeded()
+            return
+        }
         guard initialized, settings.protocolPreference != .glados, !isRunningGLaDOS, foreground || !allowOptimization, connectionTask == nil, !switching, !measuring, !disconnectingForOptimization else { return }
         let kind = selected.kind
         let family = addressFamily
@@ -465,6 +501,7 @@ extension VPNModel {
                 if generation == ticket {
                     scanning = false
                     endBackgroundExecution()
+                    preparationTask = nil
                 }
             }
             // The SDK owns process-global state. A protocol switch must await teardown first (bounded).
@@ -695,6 +732,7 @@ extension VPNModel {
                 if generation == ticket {
                     scanning = false
                     endBackgroundExecution()
+                    preparationTask = nil
                 }
             }
             await awaitTaskWithTimeout(previous, timeoutMs: 2_500, label: "dual.previous")

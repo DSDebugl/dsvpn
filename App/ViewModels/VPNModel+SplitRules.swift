@@ -54,7 +54,13 @@ extension VPNModel {
     }
 
     func applyRouting() async throws {
-        guard connected, !switching, !measuring, let current = runtimeState else { return }
+        guard connected, !switching, !measuring, var current = runtimeState else { return }
+        if let diskState = try? ActiveTunnelStore().load(),
+           diskState.sessionID == current.sessionID,
+           diskState.revision > current.revision {
+            acceptRuntime(diskState, preservingVerification: true)
+            current = diskState
+        }
         let desired = settings.routing
         let desiredRevision: String?
         if desired.mode == .split {
@@ -85,8 +91,28 @@ extension VPNModel {
                 acceptRuntime(live, preservingVerification: true)
             }
         } else {
-            let state = try await hotSwitch(to: current.endpoint, automatic: current.automatic,
-                routing: .init(preferences: desired, revision: desiredRevision))
+            let routingUpdate = TunnelSwitchRequest.RoutingUpdate(preferences: desired, revision: desiredRevision)
+            let state: ActiveTunnelState
+            do {
+                state = try await hotSwitch(to: current.endpoint, automatic: current.automatic, routing: routingUpdate)
+            } catch {
+                guard !Task.isCancelled, switchingTaskToken == routeToken, systemConnected, !stoppingConnection, !userInitiatedDisconnect else {
+                    throw error
+                }
+                if let latest = runtimeState,
+                   latest.sessionID == current.sessionID,
+                   latest.revision > current.revision,
+                   latest.endpoint == current.endpoint,
+                   latest.automatic == current.automatic {
+                    if latest.settings.routing == desired && latest.routingRevision == desiredRevision {
+                        state = latest
+                    } else {
+                        state = try await hotSwitch(to: latest.endpoint, automatic: latest.automatic, routing: routingUpdate)
+                    }
+                } else {
+                    throw error
+                }
+            }
             guard !Task.isCancelled, switchingTaskToken == routeToken, systemConnected, !stoppingConnection, !userInitiatedDisconnect else { return }
             acceptRuntime(state, preservingVerification: true)
         }

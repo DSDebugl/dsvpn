@@ -11,14 +11,6 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     private static let traceTargetPrimaryIPv4: UInt32 = 0x0101_0101
     private static let traceTargetFallbackIPv4: UInt32 = 0x0100_0001
     private static let traceTargetPort: UInt16 = 443
-    private static let awgI1Suffix: [UInt8] = [
-        0x85, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
-        0x00, 0x00, 0x06, 0x69, 0x63, 0x6c, 0x6f, 0x75,
-        0x64, 0x03, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01,
-        0x00, 0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
-        0x00, 0x00, 0x10, 0x5a, 0x00, 0x04, 0x4d, 0x58,
-        0x37, 0x37
-    ]
 
     private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
     private let queue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).rust.probe.bridge")
@@ -50,9 +42,11 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     private var lastRxPacketSummary = "none"
     private var closed = false
     private let endpoint: WARPEndpoint
+    private let awgI1Preset: UserSettings.AWGI1Preset
 
-    private init(endpoint: WARPEndpoint, l3: OpaquePointer, l4: OpaquePointer, udpFD: Int32, warpLocalIP: UInt32) {
+    private init(endpoint: WARPEndpoint, l3: OpaquePointer, l4: OpaquePointer, udpFD: Int32, warpLocalIP: UInt32, awgI1Preset: UserSettings.AWGI1Preset = .dns) {
         self.endpoint = endpoint
+        self.awgI1Preset = awgI1Preset
         self.l3Handle = l3
         self.l4Stack = l4
         self.udpFD = udpFD
@@ -82,7 +76,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
     }
 
     /// Starts a pure-Rust WARP probe bridge and returns the bound `127.0.0.1` listener port.
-    static func start(endpoint: WARPEndpoint, account: WARPAccount, bindInterface: String? = nil) async throws -> (bridge: RustWARPProbeBridge, port: UInt16) {
+    static func start(endpoint: WARPEndpoint, account: WARPAccount, bindInterface: String? = nil, awgI1Preset: UserSettings.AWGI1Preset = .dns) async throws -> (bridge: RustWARPProbeBridge, port: UInt16) {
         guard let privData = Data(base64Encoded: account.privateKey), privData.count == 32,
               let pubData = Data(base64Encoded: account.peerPublicKey), pubData.count == 32 else {
             throw WARPError.message("WARP 密钥格式无效，无法创建探测通道。")
@@ -114,7 +108,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
         }
 
         let localIP = Self.parseIPv4(account.ipv4) ?? 0xAC10_0002
-        let bridge = RustWARPProbeBridge(endpoint: endpoint, l3: l3, l4: l4, udpFD: fd, warpLocalIP: localIP)
+        let bridge = RustWARPProbeBridge(endpoint: endpoint, l3: l3, l4: l4, udpFD: fd, warpLocalIP: localIP, awgI1Preset: awgI1Preset)
         do {
             let port = try await bridge.startListenerAndTunnel()
             return (bridge, port)
@@ -289,10 +283,7 @@ final class RustWARPProbeBridge: @unchecked Sendable {
             handshakeStartedAt = ProcessInfo.processInfo.systemUptime
         }
         if endpoint.kind == .awg {
-            var i1 = [UInt8](repeating: 0, count: 2 + Self.awgI1Suffix.count)
-            i1[0] = UInt8.random(in: 0...255)
-            i1[1] = UInt8.random(in: 0...255)
-            for idx in 0..<Self.awgI1Suffix.count { i1[2 + idx] = Self.awgI1Suffix[idx] }
+            let i1 = awgI1Preset.makeI1Packet()
             _ = i1.withUnsafeBytes { Darwin.send(udpFD, $0.baseAddress, i1.count, 0) }
             for _ in 0..<6 {
                 let len = Int.random(in: 10...50)

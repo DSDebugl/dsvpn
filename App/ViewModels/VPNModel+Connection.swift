@@ -35,7 +35,7 @@ extension VPNModel {
             return
         }
         let previous = runtimeState
-        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements) : [endpoint]
+        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes) : [endpoint]
         let switchToken = UUID()
         switchingTaskToken = switchToken
         switching = true
@@ -262,9 +262,11 @@ extension VPNModel {
                    let choice = CachedNodeChoice.resolve(
                     cached,
                     stored: preferBestNode ? "auto" : AppGroupPreferences.shared.string(forKey: nodeChoiceKey(kind, family: cached.addressFamily)),
-                    measurements: savedMeasurements
+                    measurements: savedMeasurements,
+                    preference: settings.popPreference,
+                    excludedPoPs: settings.excludedPoPCodes
                    ) {
-                    let ranked = CachedNodeChoice.rankedEndpoints(in: cached, measurements: savedMeasurements)
+                    let ranked = CachedNodeChoice.rankedEndpoints(in: cached, measurements: savedMeasurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
                     let candidates: [WARPEndpoint] = choice.automatic
                         ? ranked
                         : (settings.autoFailover ? [choice.endpoint] + ranked.filter { $0 != choice.endpoint } : [choice.endpoint])
@@ -431,7 +433,8 @@ extension VPNModel {
                 }
                 reply = resolved
             }
-            guard reply.requestID == request.id, reply.success, let state = reply.state, request.isConfirmed(by: state) else {
+            guard reply.requestID == request.id, reply.success, let state = reply.state,
+                  request.isConfirmed(by: state) || request.isRoutingAlreadyConverged(by: state) else {
                 throw WARPError.message(LocalizedText(reply.error ?? "无法确认热切换结果。"))
             }
             guard [.connected, .reasserting].contains(session.status) else { throw WARPError.message("VPN 已断开。") }
@@ -441,11 +444,11 @@ extension VPNModel {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
             // A lost acknowledgement must not make the UI claim a node the provider is no longer using.
             if let state = try? await queryRuntime(session), state.sessionID == request.sessionID, systemConnected {
-                if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
+                if (request.isConfirmed(by: state) || request.isRoutingAlreadyConverged(by: state)), [.connected, .reasserting].contains(session.status) { return state }
                 let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
                 acceptRuntime(state, preservingVerification: sameLiveTunnel)
             } else if let state = try? ActiveTunnelStore().load(), state.sessionID == request.sessionID, systemConnected {
-                if request.isConfirmed(by: state), [.connected, .reasserting].contains(session.status) { return state }
+                if (request.isConfirmed(by: state) || request.isRoutingAlreadyConverged(by: state)), [.connected, .reasserting].contains(session.status) { return state }
                 let sameLiveTunnel = runtimeState?.sessionID == state.sessionID && runtimeState?.endpoint.id == state.endpoint.id
                 acceptRuntime(state, preservingVerification: sameLiveTunnel)
             } else if routing == nil, !systemConnected, manager?.isOnDemandEnabled != true {
@@ -601,6 +604,7 @@ extension VPNModel {
             let label = activeGLaDOSNode?.tag ?? runtimeState?.effectiveEndpointID ?? "anytls"
             Diagnostics.record("AnyTLS verified endpoint=glados:\(label) delay=\(trace.milliseconds)ms", process: "app")
         } else {
+            hydrateSavedCacheForActiveTunnelIfNeeded()
             Diagnostics.record("WARP verified endpoint=\(selected.id) delay=\(trace.milliseconds)ms", process: "app")
         }
         scheduleRoutingSync()
@@ -1031,6 +1035,7 @@ extension VPNModel {
                     }
                     errorMessage = nil
                     message = "隧道已建立"
+                    hydrateSavedCacheForActiveTunnelIfNeeded()
                     Diagnostics.record("restored fast-path connected source=\(healthSource) rxAge=\(liveHealth.lastRxAgeMs)ms proxyRx=\(liveHealth.proxyRxPackets)", process: "app")
                     scheduleRoutingSync()
                     updateWatchdog()
@@ -1125,7 +1130,7 @@ extension VPNModel {
         // Try current endpoint once; on timeout with an active physical path, fail over immediately to healthy backups.
         var candidates = [runtime.endpoint]
         if (runtime.automatic || settings.autoFailover), let cached {
-            candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached))
+            candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached), preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
                 .filter { $0 != runtime.endpoint }
         }
         try await verifyCandidates(candidates, automatic: runtime.automatic, silent: expectedSilentToken != nil)
@@ -1387,7 +1392,7 @@ extension VPNModel {
             try? caches.save(cache)
         }
         let automatic = automaticSelection
-        let ranked = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements)
+        let ranked = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
         let candidates: [WARPEndpoint] = automatic
             ? ranked
             : (settings.autoFailover ? [selected] + ranked.filter { $0 != selected } : [selected])

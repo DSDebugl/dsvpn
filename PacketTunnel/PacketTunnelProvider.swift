@@ -425,6 +425,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 preferences.selectedDNSID = latest.selectedDNSID
                 preferences.doNotSetDNS = latest.doNotSetDNS
                 preferences.anytlsQUICPolicy = latest.anytlsQUICPolicy
+                preferences.awgI1Preset = latest.awgI1Preset
                 preferences.autoFailover = latest.autoFailover
                 preferences.onDemandEnabled = latest.onDemandEnabled
                 preferences.trafficStatsEnabled = latest.trafficStatsEnabled
@@ -2699,6 +2700,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 desired.trafficBillingDay = latest.trafficBillingDay
                 desired.trafficSplitNetworkType = latest.trafficSplitNetworkType
                 desired.anytlsQUICPolicy = latest.anytlsQUICPolicy
+                desired.awgI1Preset = latest.awgI1Preset
                 desired.language = latest.language
                 desired.notificationSettings = latest.notificationSettings
                 let compiledRelevant = desired.routing.mode != .global || preferences.routing.mode != .global
@@ -2716,8 +2718,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.lastCompiledModDate = compiledMod
                     }
                     if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
-                        nativeL3.updateAnyTLSQUICPolicy(desired.anytlsQUICPolicy)
+                        let rc = nativeL3.updateAnyTLSQUICPolicy(desired.anytlsQUICPolicy)
+                        if rc != 0 {
+                            desired.anytlsQUICPolicy = preferences.anytlsQUICPolicy
+                        }
                     }
+                    nativeL3.updatePreferences(desired)
                     self.preferences = desired
                     if var state = self.runtimeState {
                         state.settings = desired
@@ -2935,6 +2941,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             desired.trafficBillingDay = latest.trafficBillingDay
             desired.trafficSplitNetworkType = latest.trafficSplitNetworkType
             desired.anytlsQUICPolicy = latest.anytlsQUICPolicy
+            desired.awgI1Preset = latest.awgI1Preset
             desired.language = latest.language
             desired.notificationSettings = latest.notificationSettings
             if !headerChanged, compiledMod == lastCompiledModDate,
@@ -2947,9 +2954,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                desired.directDNSPort53Escape == preferences.directDNSPort53Escape,
                desired.selectedDNSID == preferences.selectedDNSID,
                desired.doNotSetDNS == preferences.doNotSetDNS {
-                if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
-                    nativeL3?.updateAnyTLSQUICPolicy(desired.anytlsQUICPolicy)
+                if desired.anytlsQUICPolicy != preferences.anytlsQUICPolicy, let l3 = nativeL3 {
+                    let rc = l3.updateAnyTLSQUICPolicy(desired.anytlsQUICPolicy)
+                    if rc != 0 {
+                        desired.anytlsQUICPolicy = preferences.anytlsQUICPolicy
+                    }
                 }
+                nativeL3?.updatePreferences(desired)
                 self.preferences = desired
                 if var state = self.runtimeState {
                     state.settings = desired
@@ -3459,6 +3470,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             guard !isSleeping, !isSettingsOutcomeBlocked(), !isApplyingSettingsOrSwitching, let previous = runtimeState, nativeL3 != nil else {
                 throw WARPError.message("隧道尚未就绪。")
             }
+            if request.isRoutingAlreadyConverged(by: previous) {
+                completion(.success(previous))
+                return
+            }
             try request.validate(current: previous)
             if previous.lastRequestID == request.id {
                 completion(.success(previous))
@@ -3576,7 +3591,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         guard let self, self.lifecycleGeneration == gen else { throw WARPError.message("隧道生命周期已变更。") }
                         didReloadTargetBox.set(true)
                         nativeL3.configureMTU(mtu)
-                        if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account) }
+                        if changeEndpoint { try nativeL3.switchEndpoint(to: next.endpoint, account: account, preferences: next.settings) }
                         if changePolicy {
                             let oldDNS = TunnelNetworkSettings.effectiveDNSServers(for: previous.settings)
                             nativeL3.configurePrivacy(preferences: next.settings, extraAllowedDNS: oldDNS)
@@ -3599,7 +3614,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             }
                             nativeL3.configurePrivacy(preferences: previous.settings)
                         }
-                        if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount) }
+                        if changeEndpoint { try nativeL3.switchEndpoint(to: previous.endpoint, account: oldAccount, preferences: previous.settings) }
                     },
                     installPreviousRoutes: {},
                     savePrevious: { [weak self] in
@@ -3694,11 +3709,29 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 )
                 return
             } else {
-                try runtimeStore.save(next)
-                selected = next.endpoint
-                preferences = next.settings
+                var committedNext = next
+                var didUpdateQUICPolicy = false
+                if committedNext.settings.anytlsQUICPolicy != preferences.anytlsQUICPolicy {
+                    let rc = nativeL3.updateAnyTLSQUICPolicy(committedNext.settings.anytlsQUICPolicy)
+                    if rc == 0 {
+                        didUpdateQUICPolicy = true
+                    } else {
+                        committedNext.settings.anytlsQUICPolicy = preferences.anytlsQUICPolicy
+                    }
+                }
+                do {
+                    try runtimeStore.save(committedNext)
+                } catch {
+                    if didUpdateQUICPolicy {
+                        _ = nativeL3.updateAnyTLSQUICPolicy(preferences.anytlsQUICPolicy)
+                    }
+                    throw error
+                }
+                nativeL3.updatePreferences(committedNext.settings)
+                selected = committedNext.endpoint
+                preferences = committedNext.settings
                 setActivePolicy(policy)
-                runtimeState = next
+                runtimeState = committedNext
                 completion(.success(()))
             }
         } catch {

@@ -231,19 +231,26 @@ struct ContentView: View {
                     .accessibilityIdentifier("refreshPersonalAccountButton")
                 } else {
                     let isResetSpinning = model.scanning || model.disconnectingForOptimization
-                    let isResetDisabled = isResetSpinning || model.preparingApp || model.authorizingVPN || model.switching || model.measuring
+                    let isRateLimited = model.registrationCooldownSeconds > 0
+                    let isResetDisabled = isResetSpinning || isRateLimited || model.preparingApp || model.authorizingVPN || model.switching || model.measuring
                     Button {
                         DSHaptics.warning()
                         activeHomeAlert = .resetIdentity
                     } label: {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(isResetSpinning ? DSTheme.sapphire : .primary)
-                            .symbolEffect(.rotate.counterClockwise, isActive: isResetSpinning)
+                        if isRateLimited {
+                            Text("\(model.registrationCooldownSeconds)s")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(isResetSpinning ? DSTheme.sapphire : .primary)
+                                .symbolEffect(.rotate.counterClockwise, isActive: isResetSpinning)
+                        }
                     }
                     .tint(isResetSpinning ? DSTheme.sapphire : .primary)
                     .disabled(isResetDisabled)
-                    .accessibilityLabel(t("重置设备身份"))
+                    .accessibilityLabel(isRateLimited ? "\(t("限流冷却中")) (\(model.registrationCooldownSeconds)s)" : t("重置设备身份"))
                     .accessibilityIdentifier("resetIdentityButton")
                 }
 

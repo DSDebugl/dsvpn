@@ -6,35 +6,73 @@ import os
 struct CachedNodeChoice: Equatable, Sendable {
     let endpoint: WARPEndpoint
     let automatic: Bool
-    static func resolve(_ cache: NodeCache, stored: String?, measurements: [String: NodeMeasurement] = [:]) -> Self? {
+    static func resolve(
+        _ cache: NodeCache,
+        stored: String?,
+        measurements: [String: NodeMeasurement] = [:],
+        preference: UserSettings.PoPPreference = .asia,
+        excludedPoPs: [String] = []
+    ) -> Self? {
         if let stored, stored != "auto", let endpoint = cache.results.first(where: { $0.endpoint.id == stored })?.endpoint {
             return Self(endpoint: endpoint, automatic: false)
         }
-        return rankedEndpoints(in: cache, measurements: measurements).first.map { Self(endpoint: $0, automatic: true) }
+        return rankedEndpoints(in: cache, measurements: measurements, preference: preference, excludedPoPs: excludedPoPs)
+            .first.map { Self(endpoint: $0, automatic: true) }
     }
 
-    static func rankedEndpoints(in cache: NodeCache, measurements: [String: NodeMeasurement]) -> [WARPEndpoint] {
+    static func rankedEndpoints(
+        in cache: NodeCache,
+        measurements: [String: NodeMeasurement],
+        preference: UserSettings.PoPPreference = .asia,
+        excludedPoPs: [String] = []
+    ) -> [WARPEndpoint] {
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
         let indexed = Array(cache.results.enumerated())
-        var healthy: [(idx: Int, ep: WARPEndpoint, ms: Int)] = []
+        var healthy: [(idx: Int, ep: WARPEndpoint, excluded: Bool, effMs: Int)] = []
         var failed: [WARPEndpoint] = []
         for (idx, res) in indexed {
             let ep = res.endpoint
+            let liveColo = measurements[ep.id]?.exitColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let effectiveColo = (liveColo?.isEmpty == false ? liveColo : res.normalizedColo)
+            let isExcluded = effectiveColo.map { excludedSet.contains($0) } ?? false
+            let geoAdj: Int = {
+                guard let c = effectiveColo else { return 0 }
+                switch preference {
+                case .asia:
+                    if ProbeResult.asianPreferredPoPs.contains(c) { return -15 }
+                    if ProbeResult.europePenaltyPoPs.contains(c) { return 80 }
+                    return 0
+                case .northAmerica:
+                    if ProbeResult.northAmericaPreferredPoPs.contains(c) { return -15 }
+                    if ProbeResult.europePenaltyPoPs.contains(c) || ProbeResult.asianPreferredPoPs.contains(c) { return 60 }
+                    return 0
+                case .europe:
+                    if ProbeResult.europePenaltyPoPs.contains(c) { return -15 }
+                    if ProbeResult.asianPreferredPoPs.contains(c) || ProbeResult.northAmericaPreferredPoPs.contains(c) { return 60 }
+                    return 0
+                case .latencyOnly:
+                    return 0
+                }
+            }()
             if let live = measurements[ep.id]?.latencyMS {
                 if live < 0 {
                     failed.append(ep)
                 } else if live > 0 {
-                    healthy.append((idx, ep, live))
+                    healthy.append((idx, ep, isExcluded, max(1, live + geoAdj)))
                 } else {
                     let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                    healthy.append((idx, ep, med))
+                    let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
+                    healthy.append((idx, ep, isExcluded, eff))
                 }
             } else {
                 let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                healthy.append((idx, ep, med))
+                let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
+                healthy.append((idx, ep, isExcluded, eff))
             }
         }
         healthy.sort { lhs, rhs in
-            if lhs.ms != rhs.ms { return lhs.ms < rhs.ms }
+            if lhs.excluded != rhs.excluded { return !lhs.excluded }
+            if lhs.effMs != rhs.effMs { return lhs.effMs < rhs.effMs }
             return lhs.idx < rhs.idx
         }
         return healthy.map(\.ep) + failed
@@ -469,6 +507,18 @@ struct TunnelSwitchRequest: Codable, Sendable {
             && state.endpoint == endpoint && state.automatic == automatic
             && endpoint.matches(state.settings)
             && (routing.map { $0.preferences == state.settings.routing && $0.revision == state.routingRevision } ?? true)
+    }
+    /// True when a pure routing-reload request has already been satisfied by a newer revision
+    /// on the same tunnel session (e.g. background disk sync applied the update first).
+    func isRoutingAlreadyConverged(by state: ActiveTunnelState) -> Bool {
+        guard let routing else { return false }
+        return state.sessionID == sessionID
+            && state.revision > expectedRevision
+            && state.endpoint == endpoint
+            && state.automatic == automatic
+            && endpoint.matches(state.settings)
+            && state.settings.routing == routing.preferences
+            && state.routingRevision == routing.revision
     }
     func validate(current: ActiveTunnelState) throws {
         guard sessionID == current.sessionID, endpoint.isValid, endpoint.family == current.settings.addressFamily,

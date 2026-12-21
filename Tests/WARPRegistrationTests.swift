@@ -154,6 +154,9 @@ final class WARPRegistrationTests: XCTestCase {
             XCTFail("Expected cooldown rejection without network call")
         } catch {}
         XCTAssertEqual(calls, 1)
+        XCTAssertGreaterThan(WARPRegistration.remainingRateLimitSeconds(), 0)
+        WARPRegistration.resetRateLimitCooldownForTesting()
+        XCTAssertEqual(WARPRegistration.remainingRateLimitSeconds(), 0)
     }
 
     func testSyncDeviceStatusDetectsRevocationAndConfigUpdates() async throws {

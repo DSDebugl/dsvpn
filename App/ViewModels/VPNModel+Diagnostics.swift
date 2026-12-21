@@ -338,7 +338,7 @@ extension VPNModel {
             guard !Task.isCancelled, systemConnected, isPhysicalNetworkSatisfied, settings.autoFailover,
                   !switching, !measuring, !userInitiatedDisconnect, !stoppingConnection else { return }
         }
-        let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements)
+        let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
             .filter { $0 != selected }
         guard !alternatives.isEmpty else { return }
         Diagnostics.record("watchdog initiating seamless failover from \(selected.id)", process: "app")
@@ -385,6 +385,7 @@ extension VPNModel {
     }
 
     func fail(_ error: Error, logToDiagnostics: Bool = true) {
+        syncRegistrationCooldown()
         errorMessage = error.localizedDescription; message = LocalizedText(error.localizedDescription); DSHaptics.error()
         if scanning { progress = progress.stopped(failed: true, detail: message) }
         if logToDiagnostics {

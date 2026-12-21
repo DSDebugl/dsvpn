@@ -93,6 +93,8 @@ pub struct V4EngineConfig {
     pub endpoint_host: String,
     pub endpoint_port: u16,
     pub is_awg: bool,
+    #[serde(default)]
+    pub awg_i1_preset: String,
     pub warp_ipv4: String,
     pub warp_ipv6: Option<String>,
     pub mtu: u16,
@@ -854,7 +856,57 @@ const AWG_I1_SUFFIX: [u8; 42] = [
     0x37, 0x37,
 ];
 
-async fn send_awg_handshake_preamble(sock: &UdpSocket, is_awg: bool) {
+/// Builds a stack-allocated decoy I1 packet matching `UserSettings.AWGI1Preset` (`dns` / `quic` / `stun` / `random`).
+fn build_awg_i1_packet(preset: &str, next_u8: &mut impl FnMut() -> u8, out: &mut [u8; 64]) -> usize {
+    match preset {
+        "quic" => {
+            let len = 48 + (next_u8() as usize % 17); // 48..=64
+            out[0] = 0xc3;
+            out[1] = 0x00;
+            out[2] = 0x00;
+            out[3] = 0x00;
+            out[4] = 0x01;
+            out[5] = 0x08;
+            for b in out[6..14].iter_mut() {
+                *b = next_u8();
+            }
+            out[14] = 0x08;
+            for b in out[15..len].iter_mut() {
+                *b = next_u8();
+            }
+            len
+        }
+        "stun" => {
+            out[0] = 0x00;
+            out[1] = 0x01;
+            out[2] = 0x00;
+            out[3] = 0x00;
+            out[4] = 0x21;
+            out[5] = 0x12;
+            out[6] = 0xa4;
+            out[7] = 0x42;
+            for b in out[8..20].iter_mut() {
+                *b = next_u8();
+            }
+            20
+        }
+        "random" => {
+            let len = 36 + (next_u8() as usize % 29); // 36..=64
+            for b in out[..len].iter_mut() {
+                *b = next_u8();
+            }
+            len
+        }
+        _ => {
+            out[0] = next_u8();
+            out[1] = next_u8();
+            out[2..44].copy_from_slice(&AWG_I1_SUFFIX);
+            44
+        }
+    }
+}
+
+async fn send_awg_handshake_preamble(sock: &UdpSocket, is_awg: bool, preset: &str) {
     if !is_awg {
         return;
     }
@@ -868,11 +920,9 @@ async fn send_awg_handshake_preamble(sock: &UdpSocket, is_awg: bool) {
         seed ^= seed << 17;
         (seed & 0xFF) as u8
     };
-    let mut i1 = [0u8; 44];
-    i1[0] = next_u8();
-    i1[1] = next_u8();
-    i1[2..].copy_from_slice(&AWG_I1_SUFFIX);
-    let _ = sock.send(&i1).await;
+    let mut i1 = [0u8; 64];
+    let i1_len = build_awg_i1_packet(preset, &mut next_u8, &mut i1);
+    let _ = sock.send(&i1[..i1_len]).await;
     for _ in 0..6 {
         let len = 10 + (next_u8() as usize % 41); // 10..=50
         let mut junk = [0u8; 50];
@@ -884,7 +934,7 @@ async fn send_awg_handshake_preamble(sock: &UdpSocket, is_awg: bool) {
 }
 
 /// Non-blocking AWG handshake preamble for inline `WireGuardError::ConnectionExpired` re-handshakes.
-fn send_awg_handshake_preamble_try(sock: &UdpSocket, is_awg: bool) {
+fn send_awg_handshake_preamble_try(sock: &UdpSocket, is_awg: bool, preset: &str) {
     if !is_awg {
         return;
     }
@@ -898,11 +948,9 @@ fn send_awg_handshake_preamble_try(sock: &UdpSocket, is_awg: bool) {
         seed ^= seed << 17;
         (seed & 0xFF) as u8
     };
-    let mut i1 = [0u8; 44];
-    i1[0] = next_u8();
-    i1[1] = next_u8();
-    i1[2..].copy_from_slice(&AWG_I1_SUFFIX);
-    let _ = sock.try_send(&i1);
+    let mut i1 = [0u8; 64];
+    let i1_len = build_awg_i1_packet(preset, &mut next_u8, &mut i1);
+    let _ = sock.try_send(&i1[..i1_len]);
     for _ in 0..6 {
         let len = 10 + (next_u8() as usize % 41); // 10..=50
         let mut junk = [0u8; 50];
@@ -963,7 +1011,7 @@ async fn connect_and_handshake_tunnel_udp_he(
         let Some(ref mut t) = tunn else {
             return Ok((sock, false, false));
         };
-        send_awg_handshake_preamble(&sock, cfg.is_awg).await;
+        send_awg_handshake_preamble(&sock, cfg.is_awg, &cfg.awg_i1_preset).await;
         let mut hs = [0u8; 256];
         let pkt_len = match t.format_handshake_initiation(&mut hs, true) {
             TunnResult::WriteToNetwork(pkt) => {
@@ -1067,14 +1115,14 @@ async fn connect_and_handshake_tunnel_udp_he(
     let mut send_err_v4 = String::new();
     let mut send_err_v6 = String::new();
     if let Some(ref s4) = sock_v4 {
-        send_awg_handshake_preamble(s4, cfg.is_awg).await;
+        send_awg_handshake_preamble(s4, cfg.is_awg, &cfg.awg_i1_preset).await;
         match s4.send(&hs[..pkt_len]).await {
             Ok(_) => sent_v4 = true,
             Err(e) => send_err_v4 = e.to_string(),
         }
     }
     if let Some(ref s6) = sock_v6 {
-        send_awg_handshake_preamble(s6, cfg.is_awg).await;
+        send_awg_handshake_preamble(s6, cfg.is_awg, &cfg.awg_i1_preset).await;
         match s6.send(&hs[..pkt_len]).await {
             Ok(_) => sent_v6 = true,
             Err(e) => send_err_v6 = e.to_string(),
@@ -1091,7 +1139,7 @@ async fn connect_and_handshake_tunnel_udp_he(
             let mut alt_se = String::new();
             let alt_s4 = match alt_v4 {
                 Ok(s4) => {
-                    send_awg_handshake_preamble(&s4, cfg.is_awg).await;
+                    send_awg_handshake_preamble(&s4, cfg.is_awg, &cfg.awg_i1_preset).await;
                     match s4.send(&hs[..pkt_len]).await {
                         Ok(_) => {
                             sent_v4 = true;
@@ -1110,7 +1158,7 @@ async fn connect_and_handshake_tunnel_udp_he(
             };
             let alt_s6 = match alt_v6 {
                 Ok(s6) => {
-                    send_awg_handshake_preamble(&s6, cfg.is_awg).await;
+                    send_awg_handshake_preamble(&s6, cfg.is_awg, &cfg.awg_i1_preset).await;
                     match s6.send(&hs[..pkt_len]).await {
                         Ok(_) => {
                             sent_v6 = true;
@@ -1149,7 +1197,7 @@ async fn connect_and_handshake_tunnel_udp_he(
                     connect_udp_raw(v6_target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024))
                 );
                 let fb_s4 = if let Ok(s4) = fb_v4 {
-                    send_awg_handshake_preamble(&s4, cfg.is_awg).await;
+                    send_awg_handshake_preamble(&s4, cfg.is_awg, &cfg.awg_i1_preset).await;
                     if s4.send(&hs[..pkt_len]).await.is_ok() {
                         sent_v4 = true;
                         Some(s4)
@@ -1160,7 +1208,7 @@ async fn connect_and_handshake_tunnel_udp_he(
                     None
                 };
                 let fb_s6 = if let Ok(s6) = fb_v6 {
-                    send_awg_handshake_preamble(&s6, cfg.is_awg).await;
+                    send_awg_handshake_preamble(&s6, cfg.is_awg, &cfg.awg_i1_preset).await;
                     if s6.send(&hs[..pkt_len]).await.is_ok() {
                         sent_v6 = true;
                         Some(s6)
@@ -1175,7 +1223,7 @@ async fn connect_and_handshake_tunnel_udp_he(
                     sock_v6 = fb_s6;
                 }
             } else if let Ok(fb_s4) = connect_udp_raw(target, 0, 2 * 1024 * 1024, 512 * 1024, Some(1024 * 1024)).await {
-                send_awg_handshake_preamble(&fb_s4, cfg.is_awg).await;
+                send_awg_handshake_preamble(&fb_s4, cfg.is_awg, &cfg.awg_i1_preset).await;
                 if fb_s4.send(&hs[..pkt_len]).await.is_ok() {
                     sent_v4 = true;
                     sock_v4 = Some(fb_s4);
@@ -3152,7 +3200,7 @@ fn send_warp_raw_pkt_tunn(
         if let TunnResult::WriteToNetwork(enc) = t.encapsulate(pkt, wg_enc_buf) {
             stamp_reserved(enc, cfg.reserved);
             if cfg.is_awg && enc.first() == Some(&1) {
-                send_awg_handshake_preamble_try(sock, true);
+                send_awg_handshake_preamble_try(sock, true, &cfg.awg_i1_preset);
             }
             match sock.try_send(enc) {
                 Ok(_) => {
@@ -4639,7 +4687,7 @@ async fn run_engine_loop(
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
                                 if cfg.is_awg && enc.first() == Some(&1) {
-                                    send_awg_handshake_preamble_try(sock, true);
+                                    send_awg_handshake_preamble_try(sock, true, &cfg.awg_i1_preset);
                                 }
                                 if let Err(ref e) = sock.try_send(enc) {
                                     if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -4679,7 +4727,7 @@ async fn run_engine_loop(
                                             push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                             let mut hs = [0u8; 256];
                                             if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, true) {
-                                                send_awg_handshake_preamble_try(sock, cfg.is_awg);
+                                                send_awg_handshake_preamble_try(sock, cfg.is_awg, &cfg.awg_i1_preset);
                                                 stamp_reserved(hpkt, cfg.reserved);
                                                 match sock.try_send(hpkt) {
                                                     Ok(_) => {
@@ -4882,7 +4930,7 @@ async fn run_engine_loop(
                                         stamp_reserved(enc, cfg.reserved);
                                         if let Some(ref sock) = warp_udp {
                                             if cfg.is_awg && enc.first() == Some(&1) {
-                                                send_awg_handshake_preamble_try(sock, true);
+                                                send_awg_handshake_preamble_try(sock, true, &cfg.awg_i1_preset);
                                             }
                                             match sock.try_send(enc) {
                                                 Ok(_) => {
@@ -5900,7 +5948,7 @@ async fn run_engine_loop(
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
                                 if cfg.is_awg && enc.first() == Some(&1) {
-                                    send_awg_handshake_preamble_try(sock, true);
+                                    send_awg_handshake_preamble_try(sock, true, &cfg.awg_i1_preset);
                                 }
                                 if let Err(ref e) = sock.try_send(enc) {
                                     if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -5943,7 +5991,7 @@ async fn run_engine_loop(
                                             push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                             let mut hs = [0u8; 256];
                                             if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, true) {
-                                                send_awg_handshake_preamble_try(sock, cfg.is_awg);
+                                                send_awg_handshake_preamble_try(sock, cfg.is_awg, &cfg.awg_i1_preset);
                                                 stamp_reserved(hpkt, cfg.reserved);
                                                 match sock.try_send(hpkt) {
                                                     Ok(_) => {
@@ -6662,7 +6710,7 @@ async fn run_engine_loop(
                             TunnResult::WriteToNetwork(enc) => {
                                 stamp_reserved(enc, cfg.reserved);
                                 if cfg.is_awg && enc.first() == Some(&1) {
-                                    send_awg_handshake_preamble_try(sock, true);
+                                    send_awg_handshake_preamble_try(sock, true, &cfg.awg_i1_preset);
                                 }
                                 if let Err(ref e) = sock.try_send(enc) {
                                     if e.kind() == std::io::ErrorKind::WouldBlock {
@@ -6705,7 +6753,7 @@ async fn run_engine_loop(
                                             push_error_log(&error_logs, &error_throttle, start_instant, "wg_encap", format!("{e:?}"));
                                             let mut hs = [0u8; 256];
                                             if let TunnResult::WriteToNetwork(hpkt) = t.format_handshake_initiation(&mut hs, true) {
-                                                send_awg_handshake_preamble_try(sock, cfg.is_awg);
+                                                send_awg_handshake_preamble_try(sock, cfg.is_awg, &cfg.awg_i1_preset);
                                                 stamp_reserved(hpkt, cfg.reserved);
                                                 match sock.try_send(hpkt) {
                                                     Ok(_) => {
