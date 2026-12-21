@@ -623,6 +623,7 @@ fn probe_physical_network_is_ipv6_only() -> bool {
             || name.starts_with("gif")
             || name.starts_with("stf")
             || name.starts_with("ap")
+            || (name.starts_with("pdp_ip") && name != "pdp_ip0")
         {
             continue;
         }
@@ -645,8 +646,9 @@ fn probe_physical_network_is_ipv6_only() -> bool {
     !has_phys_v4 && has_phys_v6
 }
 
-/// Scans `getifaddrs` for a live physical interface (`en*` or `pdp_ip*`, never `utun*`/`lo*`)
-/// that is UP+RUNNING with a routable IPv4 or global IPv6 address, excluding `exclude_if`.
+/// Scans `getifaddrs` for a live physical internet interface (`en*` or primary `pdp_ip0`, never
+/// auxiliary IMS/VoLTE `pdp_ip1+`, `utun*`, or `lo*`) that is UP+RUNNING with a routable IPv4 or
+/// global IPv6 address, excluding `exclude_if`.
 pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
@@ -655,7 +657,6 @@ pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
     let mut en0_idx: Option<u32> = None;
     let mut en_other_idx: Option<u32> = None;
     let mut pdp0_idx: Option<u32> = None;
-    let mut pdp_other_idx: Option<u32> = None;
     let mut cur = ifap;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
@@ -670,8 +671,8 @@ pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
         }
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
         let is_en = name.starts_with("en");
-        let is_pdp = name.starts_with("pdp_ip");
-        if !is_en && !is_pdp {
+        let is_pdp0 = name == "pdp_ip0";
+        if !is_en && !is_pdp0 {
             continue;
         }
         let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
@@ -697,14 +698,12 @@ pub(crate) fn detect_live_physical_if_index(exclude_if: u32) -> Option<u32> {
             en0_idx = Some(idx);
         } else if is_en && en_other_idx.is_none() {
             en_other_idx = Some(idx);
-        } else if name == "pdp_ip0" {
+        } else if is_pdp0 {
             pdp0_idx = Some(idx);
-        } else if is_pdp && pdp_other_idx.is_none() {
-            pdp_other_idx = Some(idx);
         }
     }
     unsafe { libc::freeifaddrs(ifap) };
-    en0_idx.or(en_other_idx).or(pdp0_idx).or(pdp_other_idx)
+    en0_idx.or(en_other_idx).or(pdp0_idx)
 }
 
 /// Returns cached IPv6-only 5G/NAT64 detection, probing `getifaddrs` only when invalidated

@@ -191,7 +191,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let wifiIdx = UInt32(clamping: max(0, path.availableInterfaces.first(where: { $0.type == .wifi })?.index ?? 0))
-            let rawCellIdx = UInt32(clamping: max(0, path.availableInterfaces.first(where: { $0.type == .cellular })?.index ?? 0))
+            let rawCellIdx = UInt32(clamping: max(0, (path.availableInterfaces.first(where: { $0.type == .cellular && $0.name == "pdp_ip0" })
+                ?? path.availableInterfaces.first(where: { $0.type == .cellular && !$0.name.hasPrefix("pdp_ip") }))?.index ?? 0))
             let cellIdx = rawCellIdx > 0 ? rawCellIdx : (Self.activeCellularInterfaceIndex() ?? 0)
             let otherIdx = UInt32(clamping: max(0, (path.availableInterfaces.first(where: { $0.type == .wiredEthernet })
                 ?? path.availableInterfaces.first(where: {
@@ -1260,7 +1261,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                let namePtr = cur.pointee.ifa_name,
                let addrPtr = cur.pointee.ifa_addr {
                 let name = String(cString: namePtr)
-                let isCellularIf = name.hasPrefix("pdp_ip")
+                let isCellularIf = name == "pdp_ip0"
                 let isWifiOrWiredIf = name.hasPrefix("en")
                 if isCellularIf || isWifiOrWiredIf {
                     let family = Int32(addrPtr.pointee.sa_family)
@@ -1400,8 +1401,8 @@ final class RustV4Tunnel: @unchecked Sendable {
         return en0Candidate ?? ipv4Candidate ?? ipv6Candidate
     }
 
-    /// Finds all active cellular `pdp_ip*` interfaces that are UP+RUNNING with a routable IPv4/IPv6 address,
-    /// preferring `pdp_ip0` over secondary PDP contexts so stale cached cellular indices are never dispatched.
+    /// Finds the active primary cellular data interface (`pdp_ip0`, excluding auxiliary IMS/VoLTE
+    /// `pdp_ip1+` contexts that have no public internet route) that is UP+RUNNING with a routable IP.
     private static func liveCellularInterfaces() -> (preferred: UInt32?, all: Set<UInt32>) {
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return (nil, []) }
@@ -1419,7 +1420,7 @@ final class RustV4Tunnel: @unchecked Sendable {
                let namePtr = current.pointee.ifa_name,
                let addr = current.pointee.ifa_addr {
                 let name = String(cString: namePtr)
-                if name.hasPrefix("pdp_ip") {
+                if name == "pdp_ip0" {
                     let family = Int32(addr.pointee.sa_family)
                     if family == AF_INET {
                         var sin = sockaddr_in(); memcpy(&sin, addr, MemoryLayout<sockaddr_in>.size)
