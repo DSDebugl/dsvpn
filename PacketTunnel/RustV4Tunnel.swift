@@ -314,17 +314,21 @@ final class RustV4Tunnel: @unchecked Sendable {
                         let isHotspotWifi = monExpensive && monUsesWifiNow && !monUsesCellNow
                         if monExpensive && !isHotspotWifi {
                             let liveCell = Self.liveCellularInterfaces()
-                            if !liveCell.all.contains(reconnectIdx), let preferred = liveCell.preferred {
-                                reconnectIdx = preferred
-                                self.lock.lock()
-                                self.cachedCellularIfIndex = preferred
-                                self.lock.unlock()
-                                if reconnectIdx == prevDispatched {
+                            if !liveCell.all.contains(reconnectIdx) {
+                                if let preferred = liveCell.preferred {
+                                    reconnectIdx = preferred
+                                    self.lock.lock()
+                                    self.cachedCellularIfIndex = preferred
+                                    self.lock.unlock()
+                                    if reconnectIdx == prevDispatched {
+                                        shouldReconnect = false
+                                    }
+                                } else {
                                     shouldReconnect = false
                                 }
                             }
                         }
-                        if shouldReconnect {
+                        if shouldReconnect && reconnectIdx > 0 {
                         self.lock.lock()
                         self.lastSameExpensiveReconnectUptime = now
                         self.lastWakeRebindBootSeconds = now
@@ -676,6 +680,10 @@ final class RustV4Tunnel: @unchecked Sendable {
         }
         let prevIdx = currentDispatchedIfIndex()
         let idx = currentInterfaceIndex(isExpensive: isExpensive)
+        if idx == 0 {
+            Diagnostics.record("tunnel reconnect reason=\(reason) if=\(prevIdx)->0 exp=\(isExpensive.map(String.init) ?? "auto") rebind=skipped_no_if", process: "tunnel")
+            return
+        }
         recordDispatchedIfIndex(idx)
         if (reason == "interfaceSwitch" || reason == "pathRecovered") && !forceRebind && prevIdx == idx && idx > 0 && recentPathRebind {
             var stNow = DSVPNV4Stats()
@@ -734,6 +742,10 @@ final class RustV4Tunnel: @unchecked Sendable {
             dsvpn_v4_set_sleep(handle.ptr, 0)
             let prevIdx = currentDispatchedIfIndex()
             let idx = currentInterfaceIndex(isExpensive: isExpensive)
+            if idx == 0 {
+                Diagnostics.record("tunnel wake reason=\(reason) if=\(prevIdx)->0 exp=\(isExpensive.map(String.init) ?? "auto") rebind=skipped_no_if", process: "tunnel")
+                return
+            }
             recordDispatchedIfIndex(idx)
             let sleepSeconds = sleptSinceBoot.map { nowBoot - $0 } ?? .infinity
             let decision = WakeRebindPolicy.decide(

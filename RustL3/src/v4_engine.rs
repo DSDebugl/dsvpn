@@ -7064,8 +7064,18 @@ pub unsafe extern "C" fn dsvpn_v4_reconnect_udp(engine: *mut DSVPNV4Engine, if_i
     if engine.is_null() {
         return -1;
     }
+    let effective_if = if if_index > 0 {
+        if_index
+    } else if let Some(live) = detect_live_physical_if_index(0) {
+        live
+    } else {
+        // No routable Wi-Fi or primary cellular (pdp_ip0) interface is currently available
+        // (e.g. cellular NWPath only lists auxiliary IMS/VoLTE pdp_ip1+ contexts).
+        // Skip dispatching if_index=0 so ACTIVE_PHYSICAL_IF_INDEX and outbound_pool stay intact.
+        return 0;
+    };
     let eng = &*engine;
-    match eng.cmd_tx.try_send(EngineCmd::ReconnectUdp { if_index }) {
+    match eng.cmd_tx.try_send(EngineCmd::ReconnectUdp { if_index: effective_if }) {
         Ok(()) => 0,
         Err(_) => -2,
     }
