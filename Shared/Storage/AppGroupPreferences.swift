@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// App Group JSON-backed key-value store for user preferences that must survive
 /// p12 Bundle ID resigning (where sandbox `UserDefaults.standard` is wiped).
@@ -10,6 +11,7 @@ final class AppGroupPreferences: @unchecked Sendable {
     private let lock = NSLock()
     private let filename = "app-preferences.json"
     private let lockFilename = ".app-preferences.lock"
+    private static let logger = Logger(subsystem: AppIdentity.effectiveBundleID, category: "AppGroupPreferences")
     private static let writeOptions: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
     private struct FileFingerprint: Equatable {
         let inode: UInt64?
@@ -76,7 +78,10 @@ final class AppGroupPreferences: @unchecked Sendable {
 
     @discardableResult
     private func mutateUnlocked(_ update: (inout [String: String]) -> Bool) -> Bool {
-        guard let url = try? fileURL() else { return false }
+        guard let url = try? fileURL() else {
+            Self.logger.error("AppGroupPreferences unavailable: failed to resolve storage path")
+            return false
+        }
         func apply() -> Bool {
             guard var map = readFromDiskUnlocked(at: url) else { return false }
             guard update(&map) else { return true }
@@ -88,13 +93,21 @@ final class AppGroupPreferences: @unchecked Sendable {
                 return true
             } catch {
                 // Preserve prior cache/fingerprint on write failure so reads stay consistent with disk.
+                Self.logger.error("AppGroupPreferences write failed: \(error.localizedDescription, privacy: .public)")
                 return false
             }
         }
         if let lurl = try? lockURL() {
-            return CrossProcessFileLock.withRMWLock(at: lurl) {
-                apply()
+            for attempt in 0..<3 {
+                if let result = CrossProcessFileLock.tryWithRMWLock(at: lurl, timeoutMs: 250, { apply() }) {
+                    return result
+                }
+                if attempt < 2 {
+                    Thread.sleep(forTimeInterval: 0.015)
+                }
             }
+            Self.logger.error("AppGroupPreferences RMW lock timed out after 3 attempts; aborting write to prevent lost updates")
+            return false
         } else {
             return apply()
         }

@@ -6,7 +6,6 @@ struct NetworkAndResolverView: View {
     var model: VPNModel
 
     @State private var validationError: String?
-    @State private var showExcludedPoPSheet = false
     @Environment(\.colorScheme) private var colorScheme
     private var isDark: Bool { colorScheme == .dark }
 
@@ -153,181 +152,6 @@ struct NetworkAndResolverView: View {
                         .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
                     }
 
-                    SettingsBentoSection(title: t("AnyTLS 转发策略")) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "waveform.path.ecg", tint: .indigo)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("视频与 UDP 转发方式"))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(t("切换后立即生效，无需重新连接"))
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                }
-                                Spacer(minLength: 4)
-                            }
-
-                            HStack(spacing: 2) {
-                                ForEach(UserSettings.AnyTLSQUICPolicy.allCases) { policy in
-                                    let isSelected = model.settings.anytlsQUICPolicy == policy
-                                    Button {
-                                        guard model.settings.anytlsQUICPolicy != policy else { return }
-                                        DSHaptics.selection()
-                                        var value = model.settings
-                                        value.anytlsQUICPolicy = policy
-                                        apply(value)
-                                    } label: {
-                                        Text(t(LocalizedText(policy.shortLabel)))
-                                            .font(.caption.weight(isSelected ? .semibold : .regular))
-                                            .foregroundStyle(isSelected ? .white : Color(.secondaryLabel))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 7)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                    .fill(isSelected ? DSTheme.sapphire : Color.clear)
-                                            )
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(DSTactileButtonStyle())
-                                }
-                            }
-                            .padding(3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(isDark ? Color.white.opacity(0.08) : Color(.tertiarySystemFill))
-                            )
-                            .accessibilityIdentifier("anytlsQUICPolicyPicker")
-
-                            Text(t(LocalizedText(model.settings.anytlsQUICPolicy.detailDescription)))
-                                .font(.caption)
-                                .foregroundStyle(Color(.secondaryLabel))
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                        .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                    }
-
-                    SettingsBentoSection(title: t("WARP / AWG 优选")) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "shield.lefthalf.filled", tint: .teal)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("AWG 伪装首包"))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(t(model.active ? "已连接，切换后将在重新连接时生效" : "默认 DNS 即可；运营商限速时可切换其它伪装首包"))
-                                        .font(.caption)
-                                        .foregroundStyle(model.active ? Color.orange : Color(.secondaryLabel))
-                                }
-                                Spacer(minLength: 4)
-                            }
-                            HStack(spacing: 2) {
-                                ForEach(UserSettings.AWGI1Preset.allCases) { preset in
-                                    let isSelected = model.settings.awgI1Preset == preset
-                                    Button {
-                                        guard model.settings.awgI1Preset != preset else { return }
-                                        DSHaptics.selection()
-                                        var value = model.settings
-                                        value.awgI1Preset = preset
-                                        apply(value)
-                                    } label: {
-                                        Text(t(LocalizedText(preset.shortLabel)))
-                                            .font(.caption.weight(isSelected ? .semibold : .medium))
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.8)
-                                            .foregroundStyle(isSelected ? Color(.label) : Color(.secondaryLabel))
-                                            .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 7)
-                                            .background(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .fill(isSelected ? (isDark ? Color.white.opacity(0.16) : Color.white) : Color.clear)
-                                            )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(3)
-                            .background(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
-                            )
-                        }
-                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                        .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-
-                        SettingsBentoDivider()
-
-                        HStack(spacing: 12) {
-                            SettingsGlassBadge(systemName: "globe.asia.australia.fill", tint: .blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(t("出口地区偏好"))
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(Color(.label))
-                                Text(t("优先匹配目标地区低延迟节点"))
-                                    .font(.caption)
-                                    .foregroundStyle(Color(.secondaryLabel))
-                            }
-                            Spacer(minLength: 8)
-                            Menu {
-                                ForEach(UserSettings.PoPPreference.allCases) { pref in
-                                    Button {
-                                        guard model.settings.popPreference != pref else { return }
-                                        DSHaptics.selection()
-                                        var value = model.settings
-                                        value.popPreference = pref
-                                        apply(value)
-                                    } label: {
-                                        if model.settings.popPreference == pref {
-                                            Label(t(LocalizedText(pref.shortLabel)), systemImage: "checkmark")
-                                        } else {
-                                            Text(t(LocalizedText(pref.shortLabel)))
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(t(LocalizedText(model.settings.popPreference.shortLabel)))
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(DSTheme.sapphire)
-                                    Image(systemName: "chevron.up.chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(DSTheme.sapphire.opacity(0.8))
-                                }
-                            }
-                        }
-                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                        .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-
-                        SettingsBentoDivider()
-
-                        Button {
-                            DSHaptics.selection()
-                            showExcludedPoPSheet = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsGlassBadge(systemName: "mappin.slash", tint: .orange)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(t("排除出口节点"))
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(Color(.label))
-                                    Text(excludedPoPSummaryText)
-                                        .font(.caption)
-                                        .foregroundStyle(Color(.secondaryLabel))
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 8)
-                                Image(systemName: "chevron.right")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(Color(.tertiaryLabel))
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .padding(.horizontal, SettingsBentoMetrics.rowHorizontalPadding)
-                        .padding(.vertical, SettingsBentoMetrics.rowVerticalPadding)
-                        .accessibilityIdentifier("excludedPoPButton")
-                    }
                 }
                 .padding(.horizontal, SettingsBentoMetrics.horizontalPadding)
                 .padding(.top, SettingsBentoMetrics.topPadding)
@@ -337,17 +161,6 @@ struct NetworkAndResolverView: View {
         }
         .navigationTitle(t("网络与解析"))
         .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showExcludedPoPSheet) {
-            ExcludedPoPPickerSheet(
-                language: model.settings.language,
-                selectedCodes: model.settings.excludedPoPCodes,
-                discoveredCodes: discoveredPoPCodes
-            ) { updated in
-                var value = model.settings
-                value.excludedPoPCodes = UserSettings.PoPCatalog.sanitizeExcludedPoPs(updated)
-                apply(value)
-            }
-        }
         .alert(
             t("设置提示"),
             isPresented: Binding(
@@ -361,168 +174,577 @@ struct NetworkAndResolverView: View {
         }
     }
 
-    private var excludedPoPSummaryText: String {
-        let codes = model.settings.excludedPoPCodes
-        guard !codes.isEmpty else { return t("未设置") }
-        let preview = codes.prefix(3).joined(separator: ", ")
-        let suffix = codes.count > 3 ? "…" : ""
-        return "\(t("已排除")) \(codes.count) · \(preview)\(suffix)"
-    }
-
-    private var discoveredPoPCodes: [String] {
-        var extra = Set<String>()
-        if let cache = model.cache {
-            for r in cache.results {
-                if let c = r.normalizedColo, !UserSettings.PoPCatalog.knownCodes.contains(c) {
-                    extra.insert(c)
-                }
-            }
-        }
-        for m in model.measurements.values {
-            if let raw = m.exitColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-               raw.count == 3, !UserSettings.PoPCatalog.knownCodes.contains(raw) {
-                extra.insert(raw)
-            }
-        }
-        if let loc = model.connectionLocation?.colo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-           loc.count == 3, !UserSettings.PoPCatalog.knownCodes.contains(loc) {
-            extra.insert(loc)
-        }
-        return extra.sorted()
-    }
-
     private func apply(_ value: UserSettings) {
         guard value != model.settings else { return }
         do { try model.applySettings(value) } catch { validationError = error.localizedDescription }
     }
 }
 
-private struct ExcludedPoPPickerSheet: View {
-    let language: UserSettings.AppLanguage
-    let discoveredCodes: [String]
-    let onCommit: ([String]) -> Void
+struct PoPPickerSheet: View {
+    enum Mode: String, Identifiable, CaseIterable {
+        case preferred
+        case excluded
+        var id: String { rawValue }
+    }
 
-    @State private var selected: Set<String>
+    let language: AppLanguage
+    let strength: UserSettings.Strength
+    let onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)?
+    let onCommit: ([String], [String]) -> Void
+
+    @State private var mode: Mode
+    @State private var preferredSet: Set<String>
+    @State private var excludedSet: Set<String>
+    @State private var summaries: [String: UserSettings.PoPLatencySummary]
+    @State private var liveDiscoveredCodes: [String]
+    @State private var sortedMeasuredPoPs: [UserSettings.PoPLatencySummary]
+    @State private var probing = false
+    @State private var probeCompleted = 0
+    @State private var probeTotal = 18
+    @State private var lastRefreshedAt: Date? = nil
+    @State private var probeError: String? = nil
+    @State private var probeTask: Task<Void, Never>? = nil
+    @State private var activeProbeID: UUID? = nil
+    @State private var frozenOrderByGroup: [String: [String]] = [:]
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
+
+    private static func sortSummaries(_ map: [String: UserSettings.PoPLatencySummary]) -> [UserSettings.PoPLatencySummary] {
+        map.values.sorted { lhs, rhs in
+            if lhs.minLatencyMS != rhs.minLatencyMS { return lhs.minLatencyMS < rhs.minLatencyMS }
+            return lhs.code < rhs.code
+        }
+    }
 
     init(
-        language: UserSettings.AppLanguage,
-        selectedCodes: [String],
+        initialMode: Mode = .preferred,
+        language: AppLanguage,
+        strength: UserSettings.Strength,
+        preferredCodes: [String],
+        excludedCodes: [String],
         discoveredCodes: [String],
-        onCommit: @escaping ([String]) -> Void
+        latencySummaries: [String: UserSettings.PoPLatencySummary],
+        onRefresh: (@MainActor (@escaping @MainActor (Int, Int, [String: UserSettings.PoPLatencySummary], [String]) -> Void) async -> String?)? = nil,
+        onCommit: @escaping ([String], [String]) -> Void
     ) {
         self.language = language
-        self.discoveredCodes = discoveredCodes
+        self.strength = strength
+        self.onRefresh = onRefresh
         self.onCommit = onCommit
-        _selected = State(initialValue: Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(selectedCodes)))
+        let sanitizedPreferred = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredCodes))
+        let sanitizedExcluded = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedCodes)).subtracting(sanitizedPreferred)
+        _mode = State(initialValue: initialMode)
+        _preferredSet = State(initialValue: sanitizedPreferred)
+        _excludedSet = State(initialValue: sanitizedExcluded)
+        _summaries = State(initialValue: latencySummaries)
+        _liveDiscoveredCodes = State(initialValue: discoveredCodes)
+        _sortedMeasuredPoPs = State(initialValue: Self.sortSummaries(latencySummaries))
     }
 
     private func t(_ text: LocalizedText) -> String { text.localized(in: language) }
 
-    private var allEuropeSelected: Bool {
-        UserSettings.PoPCatalog.europeCodes.allSatisfy { selected.contains($0) }
+    private var accentColor: Color {
+        mode == .preferred ? DSTheme.sapphire : Color.orange
+    }
+
+    private var activeSelectionEmpty: Bool {
+        mode == .preferred ? preferredSet.isEmpty : excludedSet.isEmpty
+    }
+
+    private var quickQuota: (preferTop: Int, excludeBottom: Int) {
+        UserSettings.PoPCatalog.quickSelectCounts(measuredCount: sortedMeasuredPoPs.count, strength: strength)
+    }
+
+    private var quickSelectCodes: [String] {
+        switch mode {
+        case .preferred:
+            let k = quickQuota.preferTop
+            guard k > 0 else { return [] }
+            return sortedMeasuredPoPs.prefix(k).map(\.code)
+        case .excluded:
+            let m = quickQuota.excludeBottom
+            guard m > 0 else { return [] }
+            let protected = Set(sortedMeasuredPoPs.prefix(quickQuota.preferTop).map(\.code))
+            return sortedMeasuredPoPs
+                .filter { !protected.contains($0.code) }
+                .sorted { lhs, rhs in
+                    if lhs.maxLatencyMS != rhs.maxLatencyMS { return lhs.maxLatencyMS > rhs.maxLatencyMS }
+                    return lhs.code < rhs.code
+                }
+                .prefix(m)
+                .map(\.code)
+        }
+    }
+
+    private var quickButtonTitle: String {
+        let count = quickSelectCodes.count
+        switch mode {
+        case .preferred:
+            return count > 0 ? "\(t("一键选最快")) \(count) \(t("个"))" : t("暂无实测数据")
+        case .excluded:
+            return count > 0 ? "\(t("一键排最慢")) \(count) \(t("个"))" : t("暂无可排数据")
+        }
+    }
+
+    private var quickFooterText: String {
+        let strengthName = t(LocalizedText(strength.label))
+        switch mode {
+        case .preferred:
+            return "\(t("按实测相对排序选取")) · \(t("当前"))\(strengthName)\(t("强度"))（\(t("低"))1 / \(t("中"))2 / \(t("高"))3）"
+        case .excluded:
+            let keep = max(1, quickQuota.preferTop)
+            return "\(t("按实测相对排序避开")) · \(t("至少保留最快")) \(keep) \(t("个地区"))"
+        }
+    }
+
+    private func latencyTint(_ ms: Int) -> Color {
+        if ms < 150 { return DSTheme.emerald }
+        if ms <= 400 { return Color.orange }
+        return Color.red
+    }
+
+    private func displayLatencyMS(for summary: UserSettings.PoPLatencySummary) -> Int {
+        mode == .preferred ? summary.minLatencyMS : summary.maxLatencyMS
+    }
+
+    private func computeSortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
+        group.items.enumerated().sorted { lhs, rhs in
+            let lMs = summaries[lhs.element.code].map { displayLatencyMS(for: $0) }
+            let rMs = summaries[rhs.element.code].map { displayLatencyMS(for: $0) }
+            switch (lMs, rMs) {
+            case let (l?, r?):
+                if l != r { return mode == .preferred ? l < r : l > r }
+                return lhs.offset < rhs.offset
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                return lhs.offset < rhs.offset
+            }
+        }.map(\.element)
+    }
+
+    private func sortedItems(for group: UserSettings.PoPGroup) -> [UserSettings.PoPItem] {
+        if probing, let frozen = frozenOrderByGroup[group.id] {
+            let rank = Dictionary(uniqueKeysWithValues: frozen.enumerated().map { ($0.element, $0.offset) })
+            return group.items.sorted { (rank[$0.code] ?? Int.max) < (rank[$1.code] ?? Int.max) }
+        }
+        return computeSortedItems(for: group)
+    }
+
+    private func toggle(code: String) {
+        if mode == .preferred {
+            if preferredSet.contains(code) {
+                preferredSet.remove(code)
+            } else if preferredSet.count < 24 {
+                preferredSet.insert(code)
+                excludedSet.remove(code)
+            }
+        } else {
+            if excludedSet.contains(code) {
+                excludedSet.remove(code)
+            } else if excludedSet.count < 24 {
+                excludedSet.insert(code)
+                preferredSet.remove(code)
+            }
+        }
+    }
+
+    private func applyQuickSelect(_ targets: [String]) {
+        let picked = Set(targets)
+        if mode == .preferred {
+            preferredSet = picked
+            excludedSet.subtract(picked)
+        } else {
+            excludedSet = picked
+            preferredSet.subtract(picked)
+        }
+    }
+
+    private func clearCurrentMode() {
+        if mode == .preferred {
+            preferredSet.removeAll()
+        } else {
+            excludedSet.removeAll()
+        }
+    }
+
+    private func startRefresh() {
+        guard !probing, let onRefresh else { return }
+        var snapshot: [String: [String]] = [:]
+        for group in UserSettings.PoPCatalog.groups {
+            snapshot[group.id] = computeSortedItems(for: group).map(\.code)
+        }
+        frozenOrderByGroup = snapshot
+        probeError = nil
+        probing = true
+        probeCompleted = 0
+        probeTotal = 18
+        probeTask?.cancel()
+        let runID = UUID()
+        activeProbeID = runID
+        probeTask = Task {
+            let err = await onRefresh { done, total, updatedSummaries, updatedDiscovered in
+                guard !Task.isCancelled, self.activeProbeID == runID else { return }
+                self.probeCompleted = done
+                self.probeTotal = max(1, total)
+                self.summaries = updatedSummaries
+                self.liveDiscoveredCodes = updatedDiscovered
+                self.sortedMeasuredPoPs = Self.sortSummaries(updatedSummaries)
+            }
+            await MainActor.run {
+                guard !Task.isCancelled, self.activeProbeID == runID else { return }
+                self.probing = false
+                self.frozenOrderByGroup.removeAll()
+                self.probeTask = nil
+                self.activeProbeID = nil
+                if let err, !err.isEmpty {
+                    self.probeError = err
+                } else {
+                    self.lastRefreshedAt = Date()
+                }
+            }
+        }
+    }
+
+    private func stopRefresh() {
+        activeProbeID = nil
+        probeTask?.cancel()
+        probeTask = nil
+        probing = false
+        frozenOrderByGroup.removeAll()
     }
 
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    HStack(spacing: 10) {
-                        Button {
-                            DSHaptics.selection()
-                            if allEuropeSelected {
-                                for c in UserSettings.PoPCatalog.europeCodes { selected.remove(c) }
-                            } else {
-                                for c in UserSettings.PoPCatalog.europeCodes where selected.count < 24 {
-                                    selected.insert(c)
-                                }
-                            }
-                        } label: {
-                            Label(
-                                t(allEuropeSelected ? "取消排除欧洲" : "一键排除欧洲"),
-                                systemImage: allEuropeSelected ? "checkmark.circle.fill" : "globe.europe.africa"
-                            )
-                            .font(.subheadline.weight(.medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DSTheme.sapphire.opacity(0.14)))
-                            .foregroundStyle(DSTheme.sapphire)
-                        }
-                        .buttonStyle(.plain)
+                heroControlSection
 
-                        Button {
-                            DSHaptics.selection()
-                            selected.removeAll()
-                        } label: {
-                            Text(t("清空"))
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 8)
-                                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color(.secondarySystemFill)))
-                                .foregroundStyle(selected.isEmpty ? Color(.tertiaryLabel) : Color(.label))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(selected.isEmpty)
-                    }
-                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                } footer: {
-                    Text(t("选中的地区节点在优选与自动切换时会被尽量避开；若所有可用节点均在排除列表中，仍会兜底连接以防断网。"))
-                }
-
-                if !discoveredCodes.isEmpty {
-                    Section(t("近期检测到")) {
-                        ForEach(discoveredCodes, id: \.self) { code in
+                if !liveDiscoveredCodes.isEmpty {
+                    Section {
+                        ForEach(liveDiscoveredCodes, id: \.self) { code in
                             popRow(code: code, city: code)
                         }
+                    } header: {
+                        Text(t("近期检测到"))
                     }
                 }
 
                 ForEach(UserSettings.PoPCatalog.groups) { group in
-                    Section(t(LocalizedText(group.title))) {
-                        ForEach(group.items) { item in
+                    Section {
+                        ForEach(sortedItems(for: group)) { item in
                             popRow(code: item.code, city: t(LocalizedText(item.cityName)))
                         }
+                    } header: {
+                        regionHeader(group)
                     }
                 }
             }
-            .navigationTitle(t("排除出口节点"))
+            .refreshable {
+                guard !probing, onRefresh != nil else { return }
+                startRefresh()
+                while probing && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(120))
+                }
+            }
+            .navigationTitle(t("出口地区策略"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(t("取消")) { dismiss() }
+                    Button(t("取消")) {
+                        stopRefresh()
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(t("完成")) {
-                        onCommit(selected.sorted())
+                        stopRefresh()
+                        let cleanPreferred = UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredSet.sorted())
+                        let cleanPreferredSet = Set(cleanPreferred)
+                        let cleanExcluded = UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedSet.sorted())
+                            .filter { !cleanPreferredSet.contains($0) }
+                        onCommit(cleanPreferred, cleanExcluded)
                         dismiss()
                     }
                     .fontWeight(.semibold)
                 }
+            }
+            .onDisappear {
+                activeProbeID = nil
+                probeTask?.cancel()
+                probeTask = nil
+                probing = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var heroControlSection: some View {
+        let quickTargets = quickSelectCodes
+        let canQuickSelect = !quickTargets.isEmpty
+        let progressRatio = probeTotal > 0 ? min(1.0, max(0.06, Double(probeCompleted) / Double(probeTotal))) : 0.06
+        Section {
+            VStack(spacing: 12) {
+                heroStatusHeader
+
+                if probing {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(accentColor.opacity(isDark ? 0.18 : 0.12))
+                            Capsule()
+                                .fill(accentColor)
+                                .frame(width: max(12, geo.size.width * progressRatio))
+                                .animation(.easeOut(duration: 0.25), value: probeCompleted)
+                        }
+                    }
+                    .frame(height: 3.5)
+                }
+
+                SettingsHairlineDivider(leading: 0)
+
+                modeSegmentBar
+
+                HStack(spacing: 10) {
+                    Button {
+                        applyQuickSelect(quickTargets)
+                    } label: {
+                        Label(
+                            quickButtonTitle,
+                            systemImage: mode == .preferred ? "bolt.fill" : "line.3.horizontal.decrease.circle"
+                        )
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(
+                            Capsule()
+                                .fill(canQuickSelect ? accentColor.opacity(isDark ? 0.22 : 0.13) : Color(.secondarySystemFill))
+                        )
+                        .foregroundStyle(canQuickSelect ? accentColor : Color(.tertiaryLabel))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canQuickSelect)
+
+                    Button {
+                        clearCurrentMode()
+                    } label: {
+                        Text(t(mode == .preferred ? "清空偏好" : "清空排除"))
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(Capsule().fill(Color(.secondarySystemFill)))
+                            .foregroundStyle(activeSelectionEmpty ? Color(.tertiaryLabel) : Color(.label))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(activeSelectionEmpty)
+                }
+            }
+            .padding(.vertical, 4)
+            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+        } footer: {
+            Text(quickFooterText)
+        }
+    }
+
+    @ViewBuilder
+    private var modeSegmentBar: some View {
+        HStack(spacing: 4) {
+            modeSegmentButton(.preferred, title: t("偏好地区"), count: preferredSet.count, tint: DSTheme.sapphire)
+            modeSegmentButton(.excluded, title: t("排除节点"), count: excludedSet.count, tint: Color.orange)
+        }
+        .padding(3)
+        .background(Capsule().fill(Color(.secondarySystemFill)))
+    }
+
+    @ViewBuilder
+    private func modeSegmentButton(_ target: Mode, title: String, count: Int, tint: Color) -> some View {
+        let isActive = mode == target
+        Button {
+            guard mode != target else { return }
+            frozenOrderByGroup.removeAll()
+            withAnimation(.snappy(duration: 0.22)) {
+                mode = target
+            }
+        } label: {
+            Text(count > 0 ? "\(title) · \(count)" : title)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
+                .background(
+                    Capsule()
+                        .fill(isActive ? tint : Color.clear)
+                )
+                .foregroundStyle(isActive ? Color.white : Color(.secondaryLabel))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(target == .preferred ? "popModePreferred" : "popModeExcluded")
+    }
+
+    @ViewBuilder
+    private var heroStatusHeader: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                Circle()
+                    .fill((probing ? accentColor : (summaries.isEmpty ? Color(.tertiaryLabel) : DSTheme.emerald)).opacity(isDark ? 0.22 : 0.14))
+                    .frame(width: 30, height: 30)
+                if probing {
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accentColor)
+                } else {
+                    Circle()
+                        .fill(summaries.isEmpty ? Color(.tertiaryLabel) : DSTheme.emerald)
+                        .frame(width: 10, height: 10)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(
+                    probing
+                        ? t("正在探测全网段机房")
+                        : (summaries.isEmpty ? t("尚未探测机房") : "\(t("已覆盖")) \(summaries.count) \(t("个机房"))")
+                )
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Color(.label))
+
+                if let probeError, !probing {
+                    Text(t(LocalizedText(probeError)))
+                        .font(.caption2)
+                        .foregroundStyle(Color.orange)
+                        .lineLimit(2)
+                } else if probing {
+                    Text("\(t("已发现")) \(summaries.count) \(t("个地区")) · \(t("不断开当前连接")) (\(probeCompleted)/\(probeTotal))")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                } else {
+                    Text(lastRefreshedAt != nil ? t("刚刚更新 · 不断开当前连接") : t("探测 18 个网段 · 不断开当前连接"))
+                        .font(.caption2)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if onRefresh != nil {
+                Button {
+                    if probing { stopRefresh() } else { startRefresh() }
+                } label: {
+                    HStack(spacing: 4) {
+                        if !probing {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        Text(t(probing ? "停止" : "刷新"))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(probing ? Color(.secondarySystemFill) : accentColor.opacity(isDark ? 0.22 : 0.13))
+                    )
+                    .foregroundStyle(probing ? Color(.label) : accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func regionHeader(_ group: UserSettings.PoPGroup) -> some View {
+        let groupStats = group.items.compactMap { summaries[$0.code] }
+        let headerMs = mode == .preferred
+            ? groupStats.map(\.minLatencyMS).min()
+            : groupStats.map(\.maxLatencyMS).max()
+        let totalNodes = groupStats.reduce(0) { $0 + $1.nodeCount }
+        HStack(spacing: 6) {
+            Text(t(LocalizedText(group.title)))
+            Spacer(minLength: 8)
+            if let headerMs, totalNodes > 0 {
+                Text("\(t(mode == .preferred ? "最低" : "最高")) \(headerMs) ms · \(totalNodes) \(t("节点"))")
+                    .font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(latencyTint(headerMs))
+                    .textCase(nil)
+            } else {
+                Text(t("暂无实测"))
+                    .font(.caption2)
+                    .foregroundStyle(Color(.tertiaryLabel))
+                    .textCase(nil)
             }
         }
     }
 
     @ViewBuilder
     private func popRow(code: String, city: String) -> some View {
-        let isExcluded = selected.contains(code)
+        let isSelected = mode == .preferred ? preferredSet.contains(code) : excludedSet.contains(code)
+        let isOpposite = mode == .preferred ? excludedSet.contains(code) : preferredSet.contains(code)
+        let summary = summaries[code]
+        let isMuted = summary == nil && !isSelected && !isOpposite
         Button {
-            DSHaptics.selection()
-            if isExcluded {
-                selected.remove(code)
-            } else if selected.count < 24 {
-                selected.insert(code)
-            }
+            toggle(code: code)
         } label: {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(city == code ? code : "\(city) · \(code)")
-                        .font(.body)
-                        .foregroundStyle(Color(.label))
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(city)
+                            .font(.body.weight(summary != nil || isSelected ? .medium : .regular))
+                            .foregroundStyle(isMuted ? Color(.secondaryLabel) : Color(.label))
+                        if city != code {
+                            Text(code)
+                                .font(.caption2.weight(.semibold).monospaced())
+                                .foregroundStyle(Color(.secondaryLabel))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(Color(.tertiarySystemFill))
+                                )
+                        }
+                    }
+                    if let summary {
+                        Text("\(summary.nodeCount) \(t("个节点"))")
+                            .font(.caption2)
+                            .foregroundStyle(Color(.secondaryLabel))
+                    } else {
+                        Text(t("暂无实测"))
+                            .font(.caption2)
+                            .foregroundStyle(Color(.tertiaryLabel))
+                    }
                 }
-                Spacer()
-                Image(systemName: isExcluded ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isExcluded ? Color.orange : Color(.tertiaryLabel))
+                Spacer(minLength: 8)
+                if let summary {
+                    let ms = displayLatencyMS(for: summary)
+                    let tint = latencyTint(ms)
+                    Text("\(ms) ms")
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(tint)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(tint.opacity(isDark ? 0.22 : 0.12)))
+                }
+                if isOpposite {
+                    let oppTint = mode == .preferred ? Color.orange : DSTheme.sapphire
+                    Text(t(mode == .preferred ? "已排除" : "已偏好"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(oppTint)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(oppTint.opacity(isDark ? 0.22 : 0.12)))
+                }
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? accentColor : Color(.tertiaryLabel))
             }
+            .padding(.vertical, 2)
+            .opacity(isMuted ? 0.72 : 1.0)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

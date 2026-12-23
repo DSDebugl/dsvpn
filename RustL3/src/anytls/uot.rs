@@ -232,10 +232,10 @@ impl Drop for UotOutboundPacket {
     fn drop(&mut self) {
         if self.accounted_bytes > 0 {
             let n = self.accounted_bytes;
-            let _ = self.session_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            let _ = self.session_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(n))
             });
-            let _ = self.global_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            let _ = self.global_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(n))
             });
             self.accounted_bytes = 0;

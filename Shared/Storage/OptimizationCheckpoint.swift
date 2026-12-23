@@ -41,7 +41,7 @@ struct OptimizationCheckpoint: Codable, Equatable, Sendable {
         let screened = Dictionary(allowedPool.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let all = completed.map(\.endpoint) + pending
         return Set(all.map(\.id)).count == all.count && all.allSatisfy { screened[$0.id] == $0 }
-            && completed.count <= settings.strength.desiredResults
+            && completed.count <= settings.strength.verificationPoolSize
             && completed.allSatisfy { $0.qualifies(settings: settings) }
     }
 }
@@ -146,6 +146,36 @@ enum EndpointCatalog {
                 let subnet = i % prefixes.count
                 add("\(prefixes[subnet]).\(Int.random(in: 1...254))", wgPorts[(offset + subnet + i / prefixes.count) % wgPorts.count])
             }
+        }
+        return result
+    }
+
+    /// Lightweight candidate set covering every Cloudflare WARP `/24` subnet (2 hosts per subnet = 36 IPv4
+    /// candidates, or 18 IPv6 candidates) for quick PoP discovery without disrupting active connections.
+    static func poPDiscoveryCandidates(kind: WARPProtocol, family: IPAddressFamily = .ipv4) -> [WARPEndpoint] {
+        var result: [WARPEndpoint] = []
+        var seen = Set<String>()
+        func add(_ host: String, _ port: Int) {
+            let ep = WARPEndpoint(host: host, port: port, kind: kind)
+            if allowed(ep, kind: kind, family: family), seen.insert(ep.id).inserted {
+                result.append(ep)
+            }
+        }
+        let offset = Int.random(in: wgPorts.indices)
+        if family == .ipv6 {
+            let prefixes = ["2606:4700:d0", "2606:4700:d1"]
+            for i in 0..<18 {
+                let suffix = (0..<4).map { _ in String(UInt16.random(in: 1 ... .max), radix: 16) }.joined(separator: ":")
+                add("\(prefixes[i % 2]):0:\(suffix)", wgPorts[(offset + i) % wgPorts.count])
+            }
+            return result
+        }
+        let prefixes = wireguardNetworks.shuffled()
+        for (idx, prefix) in prefixes.enumerated() {
+            let firstOctet = Int.random(in: 1...127)
+            let secondOctet = Int.random(in: 128...254)
+            add("\(prefix).\(firstOctet)", wgPorts[(offset + idx) % wgPorts.count])
+            add("\(prefix).\(secondOctet)", wgPorts[(offset + idx + 3) % wgPorts.count])
         }
         return result
     }

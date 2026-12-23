@@ -413,16 +413,20 @@ struct WARPRegistration: WARPRegistering {
 
     private static func shouldRetryError(_ error: Error, method: String) -> Bool {
         guard let urlError = error as? URLError else { return false }
+        // `.secureConnectionFailed` (-1200) fails during the TLS handshake before any HTTP bytes are sent,
+        // so retrying POST /reg is idempotent while certificate validation errors remain strictly non-retryable.
         if method == "POST" {
             return urlError.code == .dnsLookupFailed
                 || urlError.code == .cannotFindHost
                 || urlError.code == .cannotConnectToHost
+                || urlError.code == .secureConnectionFailed
         }
         return urlError.code == .timedOut
             || urlError.code == .networkConnectionLost
             || urlError.code == .cannotConnectToHost
             || urlError.code == .dnsLookupFailed
             || urlError.code == .cannotFindHost
+            || urlError.code == .secureConnectionFailed
     }
 
     private static func isDNSOrConnectFailure(_ error: Error) -> Bool {
@@ -431,6 +435,7 @@ struct WARPRegistration: WARPRegistering {
             || urlError.code == .dnsLookupFailed
             || urlError.code == .cannotConnectToHost
             || urlError.code == .timedOut
+            || urlError.code == .secureConnectionFailed
     }
 
     private static func validateStatus(_ response: HTTPURLResponse) throws {

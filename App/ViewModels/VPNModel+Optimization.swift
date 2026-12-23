@@ -34,6 +34,7 @@ extension VPNModel {
             stored: "auto",
             measurements: measurements,
             preference: settings.popPreference,
+            preferredPoPs: settings.preferredPoPCodes,
             excludedPoPs: settings.excludedPoPCodes
         )?.endpoint
     }
@@ -165,6 +166,7 @@ extension VPNModel {
                     try? FileManager.default.removeItem(at: container.appendingPathComponent(sub))
                 }
             }
+            PoPBaselineStore().deleteAll()
             self.cache = nil
             self.endpoints = []
             self.results = [:]
@@ -235,7 +237,7 @@ extension VPNModel {
                     // so a same-key WireGuard handshake never invalidates the live session counter.
                     let activeWARPEndpointID = (runtimeState?.target?.isGLaDOS == true) ? nil : runtimeState?.endpoint.id
                     let allNodes = cached.results.map(\.endpoint).filter { $0.id != activeWARPEndpointID }
-                    await self.showLatencyWave(allNodes)
+                    self.showLatencyWave(allNodes)
                     let matches = try await FastHandshakeScreener.screen(
                         endpoints: allNodes,
                         account: account,
@@ -245,9 +247,10 @@ extension VPNModel {
                         awgI1Preset: configuration.awgI1Preset
                     )
                     udpMatchesByID = Dictionary(matches.map { ($0.endpoint.id, $0) }, uniquingKeysWith: { _, latest in latest })
-                    for ep in allNodes {
-                        try await self.recordLatency(endpoint: ep, delay: udpMatchesByID[ep.id]?.rttMS ?? -1, location: nil, cache: cached)
+                    let batch: [(WARPEndpoint, Int, ConnectionLocation?)] = allNodes.map { ep in
+                        (ep, udpMatchesByID[ep.id]?.rttMS ?? -1, nil)
                     }
+                    try self.recordLatencies(batch, cache: cached)
                 } else {
                     try await EndpointProbe.measureLatency(nodes: cached.results.map(\.endpoint), account: account, settings: configuration,
                         started: { wave in await self.showLatencyWave(wave) },
@@ -351,18 +354,25 @@ extension VPNModel {
         message = "延迟测试"
     }
     func recordLatency(endpoint: WARPEndpoint, delay: Int, location: ConnectionLocation? = nil, cache: NodeCache) throws {
+        try recordLatencies([(endpoint, delay, location)], cache: cache)
+    }
+
+    func recordLatencies(_ entries: [(WARPEndpoint, Int, ConnectionLocation?)], cache: NodeCache) throws {
         try Task.checkCancellation()
-        testingNodeIDs.remove(endpoint.id)
-        if let location { nodeLocations[endpoint.id] = location }
-        let existing = measurements[endpoint.id]
-        measurements[endpoint.id] = NodeMeasurement(
-            latencyMS: delay,
-            exitCountry: location?.country ?? existing?.exitCountry,
-            exitColo: location?.colo ?? existing?.exitColo,
-            exitIP: location?.ip ?? existing?.exitIP
-        )
+        guard !entries.isEmpty else { return }
+        for (endpoint, delay, location) in entries {
+            testingNodeIDs.remove(endpoint.id)
+            if let location { nodeLocations[endpoint.id] = location }
+            let existing = measurements[endpoint.id]
+            measurements[endpoint.id] = NodeMeasurement(
+                latencyMS: delay,
+                exitCountry: location?.country ?? existing?.exitCountry,
+                exitColo: location?.colo ?? existing?.exitColo,
+                exitIP: location?.ip ?? existing?.exitIP
+            )
+            Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
+        }
         try NodeMeasurementStore().save(measurements, for: cache)
-        Diagnostics.record("cached latency \(endpoint.id) value=\(delay)", process: "app")
     }
 
     func location(for endpoint: WARPEndpoint) -> ConnectionLocation? {
@@ -610,7 +620,13 @@ extension VPNModel {
             guard !connected else { return }
             results[result.endpoint.id] = result
             let cap = effectiveSettings.strength.cacheSize
-            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            let ranked = ProbeResult.selectDiverseTop(
+                Array(results.values.filter { $0.endpoint.kind == kind }),
+                limit: cap,
+                preference: effectiveSettings.popPreference,
+                preferredPoPs: effectiveSettings.preferredPoPCodes,
+                excludedPoPs: effectiveSettings.excludedPoPCodes
+            )
             endpoints = ranked.map(\.endpoint)
             // Fast-First: unlock in-memory connection immediately once the first verified node is ready,
             // without exceeding the final cacheSize cap so node count never inflates then drops.
@@ -887,8 +903,7 @@ extension VPNModel {
             scanning = false
             endBackgroundExecution()
             preparationTask = nil
-            let willAutoConnect = errorMessage == nil && cacheIsFresh
-                && (pendingAutoConnect == ticket || settings.autoConnectAfterOptimization)
+            let willAutoConnect = errorMessage == nil && cacheIsFresh && pendingAutoConnect == ticket
             if errorMessage == nil && cacheIsFresh {
                 Task { @MainActor [weak self] in
                     await self?.connectAfterOptimizationIfReady()
@@ -896,8 +911,16 @@ extension VPNModel {
             } else {
                 pendingAutoConnect = nil
             }
+            let fallbackSecondary: WARPProtocol? = deferredSecondaryProtocol ?? {
+                guard failedProtocols.count == 1,
+                      validKinds.count == 1,
+                      let failed = failedProtocols.first,
+                      failed != validKinds[0],
+                      (try? accounts.load(validKinds[0]))?.isRegistered == true else { return nil }
+                return failed
+            }()
             if !willAutoConnect,
-               let secondary = deferredSecondaryProtocol,
+               let secondary = fallbackSecondary,
                !connected,
                !busy,
                generation == ticket,
@@ -951,7 +974,13 @@ extension VPNModel {
             if selected.kind != kind { selected = WARPEndpoint.placeholder(for: settings) }
             results[result.endpoint.id] = result
             let cap = effectiveSettings.strength.cacheSize
-            let ranked = Array(results.values.filter { $0.endpoint.kind == kind }.sorted(by: ProbeResult.isBetter).prefix(cap))
+            let ranked = ProbeResult.selectDiverseTop(
+                Array(results.values.filter { $0.endpoint.kind == kind }),
+                limit: cap,
+                preference: effectiveSettings.popPreference,
+                preferredPoPs: effectiveSettings.preferredPoPCodes,
+                excludedPoPs: effectiveSettings.excludedPoPCodes
+            )
             endpoints = ranked.map(\.endpoint)
             if let account = try? accounts.load(kind),
                let interim = try? NodeCache(account: account, results: ranked, now: Date(), family: addressFamily, settings: effectiveSettings.forProtocol(kind)) {
@@ -1105,6 +1134,92 @@ extension VPNModel {
         nodeRefreshNotice = notice
         message = notice
         progress = .init(stage: .ready, fraction: 1, title: "连接已就绪", detail: notice)
+    }
+
+    /// Runs lightweight all-subnet PoP discovery for `PoPPickerSheet` without disconnecting VPN or altering `NodeCache`.
+    @MainActor
+    func discoverPoPs(onProgress: @escaping @MainActor (Int, Int) -> Void) async -> String? {
+        guard !scanning && !switching && !measuring && !authorizingVPN && !stoppingConnection && !discoveringPoPs else {
+            return "当前正在优选或切换连接，请稍后再试"
+        }
+        guard status == .disconnected || status == .invalid || connected else {
+            return "当前正在优选或切换连接，请稍后再试"
+        }
+        discoveringPoPs = true
+        defer { discoveringPoPs = false }
+        let preferredKind = effectiveSettings.tunnelProtocol
+        let siblingKind: WARPProtocol = (preferredKind == .awg) ? .wg : .awg
+        let account: WARPAccount? = {
+            if let primary = try? accounts.load(preferredKind), primary.isRegistered { return primary }
+            if let sibling = try? accounts.load(siblingKind), sibling.isRegistered { return sibling }
+            return nil
+        }()
+        guard let account else {
+            return "请先完成一次连接或优选以注册节点身份"
+        }
+        let probeSettings = effectiveSettings.forProtocol(account.kind).connectionSettings
+        let iface = connected ? currentPhysicalInterface : nil
+        Diagnostics.record("pop-discovery started protocol=\(account.kind.rawValue) family=\(probeSettings.addressFamily.rawValue) bound=\(iface ?? "default")", process: "app")
+        let discoveredCount = LockedBox<Int>(0)
+        let discoveredBuckets = LockedBox<[String: (minMS: Int, maxMS: Int, endpoints: Set<String>)]>([:])
+        do {
+            try await EndpointProbe.discoverPoPs(
+                account: account,
+                settings: probeSettings,
+                bindInterface: iface
+            ) { [weak self] done, total, sample in
+                let model = self
+                await MainActor.run {
+                    guard let model else { return }
+                    if let (ep, ms, loc) = sample {
+                        discoveredCount.withLock { $0 += 1 }
+                        let colo = loc.colo.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                        if colo.count == 3, ms > 0 {
+                            discoveredBuckets.withLock { map in
+                                var entry = map[colo] ?? (minMS: ms, maxMS: ms, endpoints: [])
+                                entry.minMS = min(entry.minMS, ms)
+                                entry.maxMS = max(entry.maxMS, ms)
+                                entry.endpoints.insert(ep.id)
+                                map[colo] = entry
+                            }
+                        }
+                        model.measurements[ep.id] = NodeMeasurement(
+                            latencyMS: ms,
+                            exitCountry: loc.country,
+                            exitColo: loc.colo,
+                            exitIP: loc.ip
+                        )
+                    }
+                    onProgress(done, total)
+                }
+            }
+            let freshBuckets = discoveredBuckets.get()
+            if !freshBuckets.isEmpty {
+                var summaries: [String: UserSettings.PoPLatencySummary] = [:]
+                for (code, bucket) in freshBuckets {
+                    summaries[code] = UserSettings.PoPLatencySummary(
+                        code: code,
+                        minLatencyMS: bucket.minMS,
+                        maxLatencyMS: bucket.maxMS,
+                        nodeCount: max(1, bucket.endpoints.count)
+                    )
+                }
+                try? PoPBaselineStore().save(
+                    summaries,
+                    kind: account.kind,
+                    family: probeSettings.addressFamily,
+                    accountFingerprint: account.fingerprint
+                )
+            }
+            Diagnostics.record("pop-discovery completed protocol=\(account.kind.rawValue) samples=\(discoveredCount.get())", process: "app")
+            return nil
+        } catch is CancellationError {
+            Diagnostics.record("pop-discovery cancelled protocol=\(account.kind.rawValue) samples=\(discoveredCount.get())", process: "app")
+            return nil
+        } catch {
+            Diagnostics.record("pop-discovery failed: \(error.localizedDescription)", process: "app")
+            return error.localizedDescription
+        }
     }
 
     func pendingCheckpoint(kind: WARPProtocol, settings: UserSettings) throws -> OptimizationCheckpoint? {

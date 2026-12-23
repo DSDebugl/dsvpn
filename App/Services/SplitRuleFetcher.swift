@@ -27,16 +27,18 @@ enum SplitRuleFetcher {
         return []
     }
 
-    private static func downloadBounded(url: URL) async throws -> Data {
+    private static func downloadBounded(url: URL, isFinalMirror: Bool) async throws -> Data {
         var request = URLRequest(url: url)
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        let reqTimeout: TimeInterval = isFinalMirror ? 20 : 8
+        let resTimeout: TimeInterval = isFinalMirror ? 45 : 25
         // Bounded streaming: the byte limit is enforced while the body arrives, so an
         // oversized or endless response can never be fully buffered first.
         let holder = LockedBox<BoundedRuleDownload?>(nil)
         return try await withTaskCancellationHandler(operation: {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                let download = BoundedRuleDownload(limit: maxBytes) { result in
+                let download = BoundedRuleDownload(limit: maxBytes, requestTimeout: reqTimeout, resourceTimeout: resTimeout) { result in
                     holder.set(nil)
                     continuation.resume(with: result)
                 }
@@ -63,9 +65,9 @@ enum SplitRuleFetcher {
         let candidates = [primaryURL] + fallbackURLs(for: trimmed).compactMap { URL(string: $0) }
         var downloaded: Data?
         var lastError: Error?
-        for candidate in candidates {
+        for (idx, candidate) in candidates.enumerated() {
             do {
-                downloaded = try await downloadBounded(url: candidate)
+                downloaded = try await downloadBounded(url: candidate, isFinalMirror: idx == candidates.count - 1)
                 break
             } catch {
                 if Task.isCancelled || error is CancellationError {
@@ -562,6 +564,8 @@ enum SplitRuleFetcher {
 /// AsyncSequence element-by-element suspends once per byte.
 private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let limit: Int
+    private let requestTimeout: TimeInterval
+    private let resourceTimeout: TimeInterval
     private let completion: (Result<Data, Error>) -> Void
     private var session: URLSession?
     private var buffer = Data()
@@ -569,15 +573,17 @@ private final class BoundedRuleDownload: NSObject, URLSessionDataDelegate, @unch
     private var settled = false
     private let lock = NSLock()
 
-    init(limit: Int, completion: @escaping (Result<Data, Error>) -> Void) {
+    init(limit: Int, requestTimeout: TimeInterval = 20, resourceTimeout: TimeInterval = 45, completion: @escaping (Result<Data, Error>) -> Void) {
         self.limit = limit
+        self.requestTimeout = requestTimeout
+        self.resourceTimeout = resourceTimeout
         self.completion = completion
     }
 
     func start(request: URLRequest) {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 20
-        config.timeoutIntervalForResource = 45
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         lock.lock()

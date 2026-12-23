@@ -98,9 +98,25 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
     private static let routingSnapshotQueue = DispatchQueue(label: "\(AppIdentity.effectiveBundleID).routing-snapshot", qos: .utility)
     private let outboundHostSnapshot = OSAllocatedUnfairLock<[String]>(initialState: [])
 
+    static let maxSubscriptionCount = 20
+    static let maxTotalSubscriptionBytes = 16 * 1024 * 1024
+    private static let containerFallbackLogger = Logger(subsystem: AppIdentity.effectiveBundleID, category: "GLaDOSSubscriptionStore")
+    private static let containerFallbackLogged = OSAllocatedUnfairLock<Bool>(initialState: false)
+
     static func defaultHomeURL() -> URL {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppIdentity.effectiveAppGroup)
-            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: AppIdentity.effectiveAppGroup) {
+            return container
+        }
+        let shouldLog = containerFallbackLogged.withLock { logged -> Bool in
+            if logged { return false }
+            logged = true
+            return true
+        }
+        if shouldLog {
+            containerFallbackLogger.error("App Group container unavailable (\(AppIdentity.effectiveAppGroup, privacy: .public)); falling back to local Application Support")
+            Diagnostics.record("GLaDOSSubscriptionStore: App Group container unavailable (\(AppIdentity.effectiveAppGroup)); falling back to local Application Support", process: "shared")
+        }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
     }
 
@@ -198,6 +214,13 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
             if let idx = nextState.subscriptions.firstIndex(where: { $0.id == targetID }) {
                 nextState.subscriptions[idx] = bundle
             } else {
+                if nextState.subscriptions.count >= Self.maxSubscriptionCount {
+                    throw NSError(
+                        domain: "GLaDOSSubscriptionStore",
+                        code: -101,
+                        userInfo: [NSLocalizedDescriptionKey: "订阅数量已达上限（最多 20 个），请先删除不用的订阅。"]
+                    )
+                }
                 nextState.subscriptions.append(bundle)
             }
             if nextState.activeSubscriptionID == nil {
@@ -1150,6 +1173,13 @@ final class GLaDOSSubscriptionStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let diskData = try encoder.encode(sanitized)
+        if diskData.count > Self.maxTotalSubscriptionBytes {
+            throw NSError(
+                domain: "GLaDOSSubscriptionStore",
+                code: -102,
+                userInfo: [NSLocalizedDescriptionKey: "订阅总数据量超过上限（最大 16 MiB），请删减部分订阅后重试。"]
+            )
+        }
 
         let lockURL = home.appendingPathComponent(".glados-subscriptions.lock")
         var committedSecrets = secrets

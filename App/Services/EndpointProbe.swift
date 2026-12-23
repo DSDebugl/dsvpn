@@ -36,20 +36,32 @@ enum EndpointProbe {
         let deadline = now + Double(tier.budgetSeconds)
         var state = await journal.snapshot()
         let targetCount = tier.desiredResults
+        let poolTarget = tier.verificationPoolSize
+        let oversampleReserveSeconds: TimeInterval = 5.0
         let maxWorkers = min(8, max(4, tier.workers))
-        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) workers=\(maxWorkers) engine=rust-pure", process: "probe")
+        Diagnostics.record("selection protocol=\(account.kind.rawValue) tier=\(tier.rawValue) candidates=\(state.candidates.count) cursor=\(state.cursor) target=\(targetCount) pool=\(poolTarget) workers=\(maxWorkers) engine=rust-pure", process: "probe")
         var waves = 0
         var didResetCursorForSupplement = state.didResetCursorForSupplement ?? false
         var consecutiveSocketUnavailable = 0
         var waveController = AdaptiveWaveController(isCellular: isExpensiveNetwork)
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(settings.excludedPoPCodes))
+        let nonExcludedCount: ([ProbeResult]) -> Int = { items in
+            guard !excludedSet.isEmpty else { return items.count }
+            return items.reduce(0) { $0 + ($1.isExcluded(by: excludedSet) ? 0 : 1) }
+        }
+        var probedIDs = Set(state.completed.map(\.endpoint.id))
         let minimumDesiredNodes = min(3, targetCount)
-        while state.completed.count < targetCount {
+        while nonExcludedCount(state.completed) < poolTarget {
             try Task.checkCancellation()
+            let verifiedGood = nonExcludedCount(state.completed)
+            if verifiedGood >= targetCount && (deadline - now) < oversampleReserveSeconds {
+                break
+            }
             var remaining = state.candidates.dropFirst(state.cursor)
             if state.pending.isEmpty && remaining.isEmpty {
                 if !didResetCursorForSupplement,
                    consecutiveSocketUnavailable == 0,
-                   state.completed.count < minimumDesiredNodes,
+                   verifiedGood < minimumDesiredNodes,
                    !state.candidates.isEmpty,
                    now + 6 < deadline {
                     didResetCursorForSupplement = true
@@ -63,11 +75,12 @@ enum EndpointProbe {
             }
             do {
                 guard now < deadline else { throw BudgetReached() }
-                if state.pending.isEmpty || (waves == 1 && state.pending.count < targetCount && !remaining.isEmpty) {
+                if state.pending.isEmpty || (waves == 1 && state.pending.count < poolTarget && !remaining.isEmpty) {
                     let profile = waveController.currentProfile
                     let udpBatchSize = min(profile.batchSize, remaining.count)
                     let rawBatch = Array(remaining.prefix(udpBatchSize))
-                    var excludedIDs = Set(state.completed.map(\.endpoint.id))
+                    var excludedIDs = probedIDs
+                    excludedIDs.formUnion(state.completed.map(\.endpoint.id))
                     excludedIDs.formUnion(state.pending.map(\.id))
                     let nodes = rawBatch.filter { !excludedIDs.contains($0.id) }
                     if nodes.isEmpty {
@@ -87,7 +100,7 @@ enum EndpointProbe {
                             endpoints: nodes,
                             account: account,
                             timeout: min(profile.timeoutSeconds, max(0.9, deadline - now)),
-                            maxWinners: max(targetCount * 2, 12),
+                            maxWinners: excludedSet.isEmpty ? max(poolTarget * 2, 12) : max(poolTarget * 3, 18),
                             bindInterface: bindInterface,
                             pacingMicroseconds: profile.pacingMicroseconds,
                             awgI1Preset: settings.awgI1Preset
@@ -124,12 +137,14 @@ enum EndpointProbe {
                     // Sliding-window concurrent pool: each slot launches and tears down its own Rust bridge independently,
                     // refilling immediately on completion and cancelling remaining slow tasks as soon as targetCount is met.
                     var queue = state.pending
-                    var completedCount = state.completed.count
+                    var completedCount = nonExcludedCount(state.completed)
                     var launchedOffset = 0
                     try await withThrowingTaskGroup(of: Bool.self) { group in
                         func enqueueNext() {
-                            guard !queue.isEmpty, completedCount < targetCount, now < deadline else { return }
+                            let stopForBudget = completedCount >= targetCount && (deadline - now) < oversampleReserveSeconds
+                            guard !queue.isEmpty, completedCount < poolTarget, !stopForBudget, now < deadline else { return }
                             let endpoint = queue.removeFirst()
+                            probedIDs.insert(endpoint.id)
                             let slotIndex = completedCount + launchedOffset
                             launchedOffset += 1
                             group.addTask {
@@ -141,7 +156,14 @@ enum EndpointProbe {
                                     throw CancellationError()
                                 } catch {
                                     try Task.checkCancellation()
-                                    try await journal.finish(nil, endpoint: endpoint, maxCompleted: targetCount)
+                                    try await journal.finish(
+                                        nil,
+                                        endpoint: endpoint,
+                                        maxCompleted: poolTarget,
+                                        preference: settings.popPreference,
+                                        preferredPoPs: settings.preferredPoPCodes,
+                                        excludedPoPs: settings.excludedPoPCodes
+                                    )
                                     Diagnostics.record("trace \(endpoint.id) bridge start failed: \(error.localizedDescription)", process: "probe")
                                     return false
                                 }
@@ -154,15 +176,15 @@ enum EndpointProbe {
                                     session: session,
                                     settings: settings,
                                     deadline: deadline,
-                                    count: min(slotIndex, max(0, targetCount - 1)),
-                                    targetCount: targetCount,
+                                    count: min(slotIndex, max(0, poolTarget - 1)),
+                                    targetCount: poolTarget,
                                     journal: journal,
                                     progress: progress
                                 )
                             }
                         }
 
-                        let initialSlots = min(maxWorkers, queue.count, max(1, (targetCount - completedCount) * 2))
+                        let initialSlots = min(maxWorkers, queue.count, max(1, (poolTarget - completedCount) * 2))
                         for _ in 0..<initialSlots {
                             enqueueNext()
                         }
@@ -170,10 +192,10 @@ enum EndpointProbe {
                         while let passed = try await group.next() {
                             if passed {
                                 completedCount += 1
-                                if completedCount >= targetCount {
-                                    group.cancelAll()
-                                    break
-                                }
+                            }
+                            if completedCount >= poolTarget || (completedCount >= targetCount && (deadline - now) < oversampleReserveSeconds) {
+                                group.cancelAll()
+                                break
                             }
                             enqueueNext()
                         }
@@ -187,6 +209,12 @@ enum EndpointProbe {
                     throw BudgetReached()
                 }
                 break
+            }
+        }
+        if !excludedSet.isEmpty {
+            let nonExcluded = state.completed.filter { !$0.isExcluded(by: excludedSet) }
+            if !nonExcluded.isEmpty {
+                return nonExcluded
             }
         }
         return state.completed
@@ -215,12 +243,122 @@ enum EndpointProbe {
             result?.exitIP = loc.ip
         }
         try Task.checkCancellation()
-        try await journal.finish(result, endpoint: endpoint, maxCompleted: targetCount)
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(settings.excludedPoPCodes))
+        let isExcluded = result?.isExcluded(by: excludedSet) ?? false
+        try await journal.finish(
+            result,
+            endpoint: endpoint,
+            maxCompleted: targetCount,
+            preference: settings.popPreference,
+            preferredPoPs: settings.preferredPoPCodes,
+            excludedPoPs: settings.excludedPoPCodes
+        )
         let extra = session.lastDiagnosticNote.map { " \($0)" } ?? ""
-        let suffix = result == nil ? " (\(bridge.diagnosticSummary)\(extra))" : ""
+        let suffix: String
+        if result == nil {
+            suffix = " (\(bridge.diagnosticSummary)\(extra))"
+        } else if isExcluded {
+            suffix = " excluded=\(result?.normalizedColo ?? "?")"
+        } else {
+            suffix = ""
+        }
         Diagnostics.record("trace \(endpoint.id) verified=\(result?.successes.count ?? 0)/\(tier.minimumRounds)\(suffix)", process: "probe")
-        if let result { await progress(.sample(result)) }
-        return result != nil
+        if let result, !isExcluded { await progress(.sample(result)) }
+        return result != nil && !isExcluded
+    }
+
+    /// Quick lightweight PoP discovery across all 18 Cloudflare WARP `/24` subnets:
+    /// 1 fast UDP screening wave -> 1 fastest endpoint per distinct subnet -> single-shot `cdn-cgi/trace`.
+    /// Never mutates `NodeCache` or disconnects an active VPN (binds `bindInterface` when connected).
+    static func discoverPoPs(
+        account: WARPAccount,
+        settings: UserSettings,
+        bindInterface: String? = nil,
+        onProgress: @escaping @Sendable (Int, Int, (WARPEndpoint, Int, ConnectionLocation)?) async -> Void
+    ) async throws {
+        try await AppProbeCore.shared.use {
+            try Task.checkCancellation()
+            let candidates = EndpointCatalog.poPDiscoveryCandidates(kind: account.kind, family: settings.addressFamily)
+            let matches = try await FastHandshakeScreener.screen(
+                endpoints: candidates,
+                account: account,
+                timeout: 1.5,
+                maxWinners: candidates.count,
+                bindInterface: bindInterface,
+                pacingMicroseconds: 200,
+                awgI1Preset: settings.awgI1Preset
+            )
+            try Task.checkCancellation()
+            let prioritized = WARPEndpoint.prioritizeSubnetDiversity(matches.map(\.endpoint))
+            var targets: [WARPEndpoint] = []
+            if settings.addressFamily == .ipv6 {
+                var seenIDs = Set<String>()
+                for ep in prioritized where targets.count < 8 {
+                    if seenIDs.insert(ep.id).inserted {
+                        targets.append(ep)
+                    }
+                }
+            } else {
+                var seenSubnets = Set<String>()
+                for ep in prioritized {
+                    if seenSubnets.insert(ep.subnetDiversityKey).inserted {
+                        targets.append(ep)
+                    }
+                }
+            }
+            let total = targets.count
+            await onProgress(0, total, nil)
+            guard total > 0 else { return }
+
+            let workers = 10
+            let perProbeTimeout = min(Double(settings.probeTimeout), 3.0)
+            var done = 0
+            try await withThrowingTaskGroup(of: (WARPEndpoint, Int, ConnectionLocation)?.self) { group in
+                var iterator = targets.makeIterator()
+                func enqueueNext() {
+                    guard let ep = iterator.next() else { return }
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let bridge: RustWARPProbeBridge
+                        let port: UInt16
+                        do {
+                            (bridge, port) = try await RustWARPProbeBridge.start(
+                                endpoint: ep,
+                                account: account,
+                                bindInterface: bindInterface,
+                                awgI1Preset: settings.awgI1Preset
+                            )
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return nil
+                        }
+                        defer { bridge.close() }
+                        let session = NodeQualityProbeSession(port: port)
+                        defer { session.close() }
+                        let outcome: NodeQualityProbe.TraceOutcome
+                        do {
+                            outcome = try await session.runWithLocation(timeout: perProbeTimeout)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return nil
+                        }
+                        guard let loc = outcome.location, outcome.latencyMS > 0 else {
+                            return nil
+                        }
+                        return (ep, Int(outcome.latencyMS), loc)
+                    }
+                }
+                for _ in 0..<min(workers, total) { enqueueNext() }
+                while let result = try await group.next() {
+                    try Task.checkCancellation()
+                    done += 1
+                    await onProgress(done, total, result)
+                    enqueueNext()
+                }
+            }
+        }
     }
 
     static func measureLatency(nodes: [WARPEndpoint], account: WARPAccount, settings: UserSettings,

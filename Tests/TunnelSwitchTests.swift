@@ -79,6 +79,7 @@ final class TunnelSwitchTests: XCTestCase {
         let ep2 = WARPEndpoint(host: "162.159.192.2", port: 2408, kind: .wg)
         let digest = String(repeating: "a", count: 64)
         var splitSettings = UserSettings()
+        splitSettings.tunnelProtocol = .wg
         splitSettings.routing = RoutingPreferences(mode: .split)
         let base = ActiveTunnelState(
             sessionID: UUID(), startedAt: Date(), endpoint: ep1,

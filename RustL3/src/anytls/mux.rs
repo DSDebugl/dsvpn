@@ -129,14 +129,14 @@ impl WriteQueue {
             let reserved_session = self
                 .accounting
                 .session_bytes
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                     let next = cur.checked_add(len)?;
                     (next <= MAX_SESSION_WRITE_BYTES).then_some(next)
                 })
                 .is_ok();
             let reserved_both = if reserved_session {
                 let ok_global = GLOBAL_WRITE_QUEUE_BYTES
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                         let next = cur.checked_add(len)?;
                         (next <= MAX_GLOBAL_WRITE_BYTES).then_some(next)
                     })
@@ -492,14 +492,14 @@ impl AnyTlsMuxSession {
                                     }
                                     let reserved_stream = slot
                                         .queued_bytes
-                                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                             let next = cur.checked_add(data_len)?;
                                             (next <= MAX_STREAM_DOWNLINK_BYTES).then_some(next)
                                         })
                                         .is_ok();
                                     let reserved_both = if reserved_stream {
                                         let ok_global = GLOBAL_DOWNLINK_QUEUE_BYTES
-                                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                                 let next = cur.checked_add(data_len)?;
                                                 (next <= MAX_GLOBAL_DOWNLINK_BYTES).then_some(next)
                                             })
@@ -569,14 +569,14 @@ impl AnyTlsMuxSession {
                                     tokio::pin!(notified);
                                     notified.as_mut().enable();
                                     let ok_stream = qbytes
-                                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                             let next = cur.checked_add(data_len)?;
                                             (next <= MAX_STREAM_DOWNLINK_BYTES).then_some(next)
                                         })
                                         .is_ok();
                                     if ok_stream {
                                         let ok_global = GLOBAL_DOWNLINK_QUEUE_BYTES
-                                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                                                 let next = cur.checked_add(data_len)?;
                                                 (next <= MAX_GLOBAL_DOWNLINK_BYTES).then_some(next)
                                             })

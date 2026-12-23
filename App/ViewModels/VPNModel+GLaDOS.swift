@@ -859,8 +859,12 @@ extension VPNModel {
         }
 
         if gladosSlotAssignments != slotAssignments {
-            try? gladosStore.replaceSlotAssignments(slotAssignments)
-            gladosSlotAssignments = slotAssignments
+            do {
+                try gladosStore.replaceSlotAssignments(slotAssignments)
+                gladosSlotAssignments = slotAssignments
+            } catch {
+                gladosError = error.localizedDescription
+            }
         }
         if splitChanged {
             persistAndApplySplitRules()

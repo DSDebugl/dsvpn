@@ -289,7 +289,7 @@ final class HardeningV30Tests: XCTestCase {
     }
 
     func testVersion308Identity() {
-        XCTAssertEqual(AppIdentity.fallbackVersion, "8.1.0")
+        XCTAssertEqual(AppIdentity.fallbackVersion, "8.3.6")
     }
 
     func testSplitRuleIndexSkipDigestMatchesFullVerification() throws {
@@ -986,6 +986,28 @@ final class HardeningV30Tests: XCTestCase {
             // expected
         } else {
             XCTFail("Expected fresh tracker without handover to evaluate immediately even when bootNow < 12s")
+        }
+    }
+
+    func testSubscriptionCountQuotaGuardrailAllowsUpdateButRejectsOverflow() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("dsvpn-sub-quota-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = GLaDOSSubscriptionStore(home: dir, secretStore: InMemorySecretStore())
+        let sample = "anytls://secret@example.com:443#NodeA"
+        var firstID: String?
+        for i in 0..<GLaDOSSubscriptionStore.maxSubscriptionCount {
+            let bundle = try store.importContent(sample, name: "Sub\(i)")
+            if firstID == nil { firstID = bundle.id }
+        }
+        // Updating an existing subscription at the cap must still succeed
+        XCTAssertNoThrow(try store.importContent(sample, subscriptionID: firstID, name: "Sub0-Updated"))
+        // Adding a brand-new subscription beyond the cap must throw -101
+        XCTAssertThrowsError(try store.importContent(sample, name: "SubOverflow")) { err in
+            let ns = err as NSError
+            XCTAssertEqual(ns.domain, "GLaDOSSubscriptionStore")
+            XCTAssertEqual(ns.code, -101)
         }
     }
 }

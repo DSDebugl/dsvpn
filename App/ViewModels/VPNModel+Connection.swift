@@ -35,7 +35,7 @@ extension VPNModel {
             return
         }
         let previous = runtimeState
-        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes) : [endpoint]
+        let candidates = automatic ? CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, preferredPoPs: settings.preferredPoPCodes, excludedPoPs: settings.excludedPoPCodes) : [endpoint]
         let switchToken = UUID()
         switchingTaskToken = switchToken
         switching = true
@@ -264,9 +264,10 @@ extension VPNModel {
                     stored: preferBestNode ? "auto" : AppGroupPreferences.shared.string(forKey: nodeChoiceKey(kind, family: cached.addressFamily)),
                     measurements: savedMeasurements,
                     preference: settings.popPreference,
+                    preferredPoPs: settings.preferredPoPCodes,
                     excludedPoPs: settings.excludedPoPCodes
                    ) {
-                    let ranked = CachedNodeChoice.rankedEndpoints(in: cached, measurements: savedMeasurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
+                    let ranked = CachedNodeChoice.rankedEndpoints(in: cached, measurements: savedMeasurements, preference: settings.popPreference, preferredPoPs: settings.preferredPoPCodes, excludedPoPs: settings.excludedPoPCodes)
                     let candidates: [WARPEndpoint] = choice.automatic
                         ? ranked
                         : (settings.autoFailover ? [choice.endpoint] + ranked.filter { $0 != choice.endpoint } : [choice.endpoint])
@@ -1130,7 +1131,7 @@ extension VPNModel {
         // Try current endpoint once; on timeout with an active physical path, fail over immediately to healthy backups.
         var candidates = [runtime.endpoint]
         if (runtime.automatic || settings.autoFailover), let cached {
-            candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached), preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
+            candidates += CachedNodeChoice.rankedEndpoints(in: cached, measurements: NodeMeasurementStore().load(for: cached), preference: settings.popPreference, preferredPoPs: settings.preferredPoPCodes, excludedPoPs: settings.excludedPoPCodes)
                 .filter { $0 != runtime.endpoint }
         }
         try await verifyCandidates(candidates, automatic: runtime.automatic, silent: expectedSilentToken != nil)
@@ -1392,7 +1393,7 @@ extension VPNModel {
             try? caches.save(cache)
         }
         let automatic = automaticSelection
-        let ranked = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
+        let ranked = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, preferredPoPs: settings.preferredPoPCodes, excludedPoPs: settings.excludedPoPCodes)
         let candidates: [WARPEndpoint] = automatic
             ? ranked
             : (settings.autoFailover ? [selected] + ranked.filter { $0 != selected } : [selected])

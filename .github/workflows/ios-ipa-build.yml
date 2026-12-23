@@ -11,7 +11,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
 
       - name: Enable Continue-After-Errors in Xcode
         run: defaults write com.apple.dt.Xcode PBXBuildsContinueAfterErrors -bool YES
@@ -24,7 +24,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             RustL3/target
-          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/Cargo.lock', 'RustL3/src/**/*.rs') }}
+          key: rust-l3-${{ runner.os }}-${{ hashFiles('RustL3/Cargo.toml', 'RustL3/Cargo.lock') }}
           restore-keys: |
             rust-l3-${{ runner.os }}-
 
@@ -144,6 +144,7 @@ jobs:
             -target PacketTunnel \
             -configuration Release \
             -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \

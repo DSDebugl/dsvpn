@@ -13,6 +13,7 @@ const MAGIC_R02: &[u8; 8] = b"DSVPNR02";
 const MAGIC_R03: &[u8; 8] = b"DSVPNR03";
 const MAX_IDX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_GROUPS: usize = 1024;
+const MAX_TOTAL_RULES: usize = 150_000;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -192,6 +193,7 @@ impl RuleEngine {
             let _ = take(&mut p, n)?;
         }
 
+        let mut total_rules: usize = 0;
         let mut ip_table = IpNetworkTable::new();
         if is_r03 {
             // DSVPNR03 IP/CIDR rule groups (high priority first; insert in reverse so higher priority wins).
@@ -218,6 +220,10 @@ impl RuleEngine {
                 };
 
                 let v4_count = read_u32(&mut p)? as usize;
+                total_rules = total_rules.saturating_add(v4_count);
+                if total_rules > MAX_TOTAL_RULES {
+                    return Err("too many rules".to_string());
+                }
                 let v4_bytes = v4_count.checked_mul(5).ok_or_else(|| "ipv4 rule offset overflow".to_string())?;
                 let v4_start = take(&mut p, v4_bytes)?;
                 let mut v4 = Vec::with_capacity(v4_count);
@@ -233,6 +239,10 @@ impl RuleEngine {
                 }
 
                 let v6_count = read_u32(&mut p)? as usize;
+                total_rules = total_rules.saturating_add(v6_count);
+                if total_rules > MAX_TOTAL_RULES {
+                    return Err("too many rules".to_string());
+                }
                 let v6_bytes = v6_count.checked_mul(17).ok_or_else(|| "ipv6 rule offset overflow".to_string())?;
                 let v6_start = take(&mut p, v6_bytes)?;
                 let mut v6 = Vec::with_capacity(v6_count);
@@ -269,6 +279,10 @@ impl RuleEngine {
             for slot in 0..3u8 {
                 let action = RuleAction::from_u8(slot).unwrap_or(RuleAction::Direct);
                 let n = read_u32(&mut p)? as usize;
+                total_rules = total_rules.saturating_add(n);
+                if total_rules > MAX_TOTAL_RULES {
+                    return Err("too many rules".to_string());
+                }
                 let s = take(&mut p, n.checked_mul(5).ok_or("idx v4_r02 overflow")?)?;
                 let decision = RuleDecision {
                     action,
@@ -316,6 +330,10 @@ impl RuleEngine {
             let kinds = [MatchKind::Exact, MatchKind::Suffix, MatchKind::Keyword];
             for kind in kinds {
                 let rows = read_u32(&mut p)? as usize;
+                total_rules = total_rules.saturating_add(rows);
+                if total_rules > MAX_TOTAL_RULES {
+                    return Err("too many rules".to_string());
+                }
                 let offset_bytes = rows.checked_add(1).and_then(|n| n.checked_mul(4)).ok_or_else(|| "domain offset overflow".to_string())?;
                 let offsets_start = take(&mut p, offset_bytes)?;
                 let end_word_off = offsets_start + rows * 4;

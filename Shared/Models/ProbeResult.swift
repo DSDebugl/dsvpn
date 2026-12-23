@@ -117,6 +117,29 @@ struct ProbeResult: Codable, Equatable, Sendable {
         return raw
     }
 
+    var normalizedExitIP: String? {
+        guard let raw = exitIP?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let stripped = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if let v4 = IPv4Address(stripped) {
+            let b = Array(v4.rawValue)
+            if b.count == 4 { return "\(b[0]).\(b[1]).\(b[2]).\(b[3])" }
+        }
+        if let v6 = IPv6Address(stripped) {
+            let b = Array(v6.rawValue)
+            if b.count == 16 {
+                if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xff && b[11] == 0xff {
+                    return "\(b[12]).\(b[13]).\(b[14]).\(b[15])"
+                }
+                return stride(from: 0, to: 16, by: 2)
+                    .map { String(format: "%02x%02x", b[$0], b[$0 + 1]) }
+                    .joined(separator: ":")
+            }
+        }
+        return stripped.lowercased()
+    }
+
     var popGeoPenaltyMs: Double {
         popGeoPenaltyMs(preference: .asia)
     }
@@ -139,6 +162,11 @@ struct ProbeResult: Codable, Equatable, Sendable {
         case .latencyOnly:
             return 0.0
         }
+    }
+
+    func isPreferred(by preferredPoPs: Set<String>) -> Bool {
+        guard !preferredPoPs.isEmpty, let colo = normalizedColo else { return false }
+        return preferredPoPs.contains(colo)
     }
 
     func isExcluded(by excludedPoPs: Set<String>) -> Bool {
@@ -198,15 +226,16 @@ struct ProbeResult: Codable, Equatable, Sendable {
     }
 
     static func isBetter(_ lhs: ProbeResult, _ rhs: ProbeResult) -> Bool {
-        isBetter(lhs, rhs, preference: .asia, excludedPoPs: [])
+        isBetter(lhs, rhs, preference: .asia, preferredPoPs: [], excludedPoPs: [])
     }
 
-    /// Strict weak ordering with configurable PoP region preference and soft-exclusion.
+    /// Strict weak ordering with configurable PoP preference (explicit city list or legacy region) and soft-exclusion.
     /// Soft-excluded PoPs always rank after non-excluded reachable PoPs while remaining available as fallback.
     static func isBetter(
         _ lhs: ProbeResult,
         _ rhs: ProbeResult,
         preference: UserSettings.PoPPreference,
+        preferredPoPs: Set<String> = [],
         excludedPoPs: Set<String>
     ) -> Bool {
         let lhsReachable = lhs.median != nil
@@ -220,13 +249,21 @@ struct ProbeResult: Codable, Equatable, Sendable {
             if lhsExcluded != rhsExcluded { return !lhsExcluded }
         }
 
+        // Explicit preferred PoP cities strictly precede non-preferred cities.
+        if !preferredPoPs.isEmpty {
+            let lhsPreferred = lhs.isPreferred(by: preferredPoPs)
+            let rhsPreferred = rhs.isPreferred(by: preferredPoPs)
+            if lhsPreferred != rhsPreferred { return lhsPreferred }
+        }
+
         // Exact rational comparison of Laplace-smoothed reliability: (successes + 1) / (samples + 2).
         let leftRel = Int64(lhs.successes.count + 1) * Int64(rhs.samples.count + 2)
         let rightRel = Int64(rhs.successes.count + 1) * Int64(lhs.samples.count + 2)
         if leftRel != rightRel { return leftRel > rightRel }
 
-        let lhsGeo = lhs.geoPenaltyOffsetMs(preference: preference)
-        let rhsGeo = rhs.geoPenaltyOffsetMs(preference: preference)
+        let effectivePref: UserSettings.PoPPreference = preferredPoPs.isEmpty ? preference : .latencyOnly
+        let lhsGeo = lhs.geoPenaltyOffsetMs(preference: effectivePref)
+        let rhsGeo = rhs.geoPenaltyOffsetMs(preference: effectivePref)
         let leftBand = lhs.median.map { max(Int64(0), Int64($0) + lhsGeo) / 100 } ?? Int64.max
         let rightBand = rhs.median.map { max(Int64(0), Int64($0) + rhsGeo) / 100 } ?? Int64.max
         if leftBand != rightBand { return leftBand < rightBand }
@@ -237,8 +274,8 @@ struct ProbeResult: Codable, Equatable, Sendable {
         let rhsP90 = rhs.p90 == .max ? Int64.max : Int64(rhs.p90) + rhsGeo
         if lhsP90 != rhsP90 { return lhsP90 < rhsP90 }
 
-        let lhsQuant = lhs.quantizedCompositeScore(preference: preference)
-        let rhsQuant = rhs.quantizedCompositeScore(preference: preference)
+        let lhsQuant = lhs.quantizedCompositeScore(preference: effectivePref)
+        let rhsQuant = rhs.quantizedCompositeScore(preference: effectivePref)
         if lhsQuant != rhsQuant { return lhsQuant < rhsQuant }
 
         let lhsMean = lhs.mean == .max ? Int64.max : Int64(lhs.mean) + lhsGeo
@@ -258,22 +295,28 @@ struct ProbeResult: Codable, Equatable, Sendable {
         }?.endpoint
     }
 
-    /// Selects up to `limit` top results with 3-pass subnet/host diversity so cached failover
-    /// slots span distinct `/24` (IPv4) or `/48` (IPv6) networks instead of clustering on one subnet:
-    /// 1. Pass 1: unique host AND unique subnet (at most 1 best node per `/24` or `/48`).
-    /// 2. Pass 2: unique host backfill (allows a second IP in the same subnet before reusing a host).
-    /// 3. Pass 3: score-order backfill (never leaves a slot empty when fewer subnets pass).
-    /// Final winners are re-sorted by `isBetter` so slot #1 is always the globally best node.
+    /// Selects up to `limit` top results with stratified soft-diversity across entry subnets,
+    /// exit PoPs (`exitColo`), and exit NAT IPs (`exitIP`):
+    /// - Priority order: non-excluded explicit preferred PoPs > non-excluded general PoPs > excluded fallback.
+    /// - Within each tier, progressive passes relax constraints gracefully so slots are never starved:
+    ///   1. Unique host + unique entry `/24` (`/48`) + unique exit IP (if known) + per-PoP cap (if known).
+    ///   2. Unique host + unique entry `/24` (`/48`) + per-PoP cap (allows shared exit IP).
+    ///   3. Unique host + unique entry `/24` (`/48`) (relaxes per-PoP cap).
+    ///   4. Unique host backfill, then pure score backfill.
+    /// - Single-city explicit preference is never diluted by the per-PoP cap; `nil` exit metadata skips exit caps.
+    /// - Final winners are re-sorted by `isBetter` so slot #1 (WG01/AWG01) is always the globally best node.
     static func selectDiverseTop(
         _ results: [ProbeResult],
         limit: Int,
         preference: UserSettings.PoPPreference = .asia,
+        preferredPoPs: [String] = [],
         excludedPoPs: [String] = []
     ) -> [ProbeResult] {
         guard limit > 0, !results.isEmpty else { return [] }
+        let preferredSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredPoPs))
         let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
         let compare: (ProbeResult, ProbeResult) -> Bool = { lhs, rhs in
-            isBetter(lhs, rhs, preference: preference, excludedPoPs: excludedSet)
+            isBetter(lhs, rhs, preference: preference, preferredPoPs: preferredSet, excludedPoPs: excludedSet)
         }
         let sorted = results.sorted(by: compare)
         if sorted.count <= 1 { return Array(sorted.prefix(limit)) }
@@ -283,39 +326,88 @@ struct ProbeResult: Codable, Equatable, Sendable {
         var chosenIDs = Set<String>()
         var usedHosts = Set<String>()
         var usedSubnets = Set<String>()
+        var usedExitIPs = Set<String>()
+        var coloCounts: [String: Int] = [:]
 
-        // Pass 1: strict host + subnet diversity
-        for item in sorted {
-            guard chosen.count < limit else { break }
-            let host = item.endpoint.host
-            let subnet = item.endpoint.subnetDiversityKey
-            guard !chosenIDs.contains(item.endpoint.id), !usedHosts.contains(host), !usedSubnets.contains(subnet) else { continue }
+        func accept(_ item: ProbeResult) {
             chosen.append(item)
             chosenIDs.insert(item.endpoint.id)
-            usedHosts.insert(host)
-            usedSubnets.insert(subnet)
+            usedHosts.insert(item.endpoint.host)
+            usedSubnets.insert(item.endpoint.subnetDiversityKey)
+            if let ip = item.normalizedExitIP { usedExitIPs.insert(ip) }
+            if let colo = item.normalizedColo { coloCounts[colo, default: 0] += 1 }
         }
 
-        // Pass 2: unique host backfill
-        if chosen.count < limit {
-            for item in sorted {
-                guard chosen.count < limit else { break }
-                let host = item.endpoint.host
-                guard !chosenIDs.contains(item.endpoint.id), !usedHosts.contains(host) else { continue }
-                chosen.append(item)
-                chosenIDs.insert(item.endpoint.id)
-                usedHosts.insert(host)
+        func fillDiverse(from pool: [ProbeResult], maxPerColo: Int) {
+            guard !pool.isEmpty, chosen.count < limit else { return }
+
+            // Pass 1: unique host + entry /24(/48) + unique exit IP + per-PoP cap
+            for item in pool where chosen.count < limit {
+                guard !chosenIDs.contains(item.endpoint.id),
+                      !usedHosts.contains(item.endpoint.host),
+                      !usedSubnets.contains(item.endpoint.subnetDiversityKey) else { continue }
+                if let ip = item.normalizedExitIP, usedExitIPs.contains(ip) { continue }
+                if let colo = item.normalizedColo, coloCounts[colo, default: 0] >= maxPerColo { continue }
+                accept(item)
+            }
+
+            // Pass 2: relax exit IP uniqueness, keep entry /24(/48) + per-PoP cap
+            if chosen.count < limit {
+                for item in pool where chosen.count < limit {
+                    guard !chosenIDs.contains(item.endpoint.id),
+                          !usedHosts.contains(item.endpoint.host),
+                          !usedSubnets.contains(item.endpoint.subnetDiversityKey) else { continue }
+                    if let colo = item.normalizedColo, coloCounts[colo, default: 0] >= maxPerColo { continue }
+                    accept(item)
+                }
+            }
+
+            // Pass 3: relax per-PoP cap, keep unique host + entry /24(/48)
+            if chosen.count < limit {
+                for item in pool where chosen.count < limit {
+                    guard !chosenIDs.contains(item.endpoint.id),
+                          !usedHosts.contains(item.endpoint.host),
+                          !usedSubnets.contains(item.endpoint.subnetDiversityKey) else { continue }
+                    accept(item)
+                }
+            }
+
+            // Pass 4a: unique host backfill
+            if chosen.count < limit {
+                for item in pool where chosen.count < limit {
+                    guard !chosenIDs.contains(item.endpoint.id),
+                          !usedHosts.contains(item.endpoint.host) else { continue }
+                    accept(item)
+                }
+            }
+
+            // Pass 4b: pure score backfill
+            if chosen.count < limit {
+                for item in pool where chosen.count < limit {
+                    guard !chosenIDs.contains(item.endpoint.id) else { continue }
+                    accept(item)
+                }
             }
         }
 
-        // Pass 3: pure score backfill
-        if chosen.count < limit {
-            for item in sorted {
-                guard chosen.count < limit else { break }
-                guard !chosenIDs.contains(item.endpoint.id) else { continue }
-                chosen.append(item)
-                chosenIDs.insert(item.endpoint.id)
-            }
+        let generalMaxPerColo = limit <= 6 ? 2 : 3
+        let nonExcluded = excludedSet.isEmpty ? sorted : sorted.filter { !$0.isExcluded(by: excludedSet) }
+        let excluded = excludedSet.isEmpty ? [] : sorted.filter { $0.isExcluded(by: excludedSet) }
+
+        if !preferredSet.isEmpty {
+            let preferredPool = nonExcluded.filter { $0.isPreferred(by: preferredSet) }
+            let otherPool = nonExcluded.filter { !$0.isPreferred(by: preferredSet) }
+            let preferredMaxPerColo = preferredSet.count <= 1
+                ? limit
+                : max(1, (limit + preferredSet.count - 1) / preferredSet.count)
+            fillDiverse(from: preferredPool, maxPerColo: preferredMaxPerColo)
+            fillDiverse(from: otherPool, maxPerColo: generalMaxPerColo)
+        } else {
+            fillDiverse(from: nonExcluded, maxPerColo: generalMaxPerColo)
+        }
+
+        if chosen.count < limit, !excluded.isEmpty {
+            fillDiverse(from: excluded, maxPerColo: generalMaxPerColo)
         }
 
         return chosen.sorted(by: compare)

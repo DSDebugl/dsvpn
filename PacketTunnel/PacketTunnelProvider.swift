@@ -60,7 +60,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private var unsatisfiedDebounceItem: DispatchWorkItem?
     private var lastPathStatus: NWPathStatus = .invalid
     private var lastPathExpensive: Bool?
-    private var trafficFlushTimer: DispatchSourceTimer?
     private var maintenanceTimer: DispatchSourceTimer?
     private var maintenanceIntervalMs: Int = 2_000
     private var maintenanceTickCount: UInt64 = 0
@@ -708,7 +707,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             engine.installPolicy(policy, preferences: preferences)
             try engine.start(anyTLSNode: node, resolvedIPs: resolvedIPs)
             nativeL3 = engine
-            startTrafficFlushTimer()
             startMaintenanceTimer()
             startSwitchDirectoryWatcher()
             startControlChannelObserver()
@@ -777,9 +775,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                             if wasSuspended {
                                 self.isNetworkSuspended = false
                                 Diagnostics.record("network satisfied -> resumed (anytls) net=\(netDesc)", process: "tunnel")
-                            }
-                            if self.trafficFlushTimer == nil {
-                                self.startTrafficFlushTimer()
                             }
                             if self.maintenanceIntervalMs > 2_000 {
                                 self.startMaintenanceTimer(intervalMs: 2_000)
@@ -980,7 +975,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 engine.installPolicy(policy, preferences: preferences)
                 try engine.start(endpoint: endpoint, account: account)
                 nativeL3 = engine
-                startTrafficFlushTimer()
                 startMaintenanceTimer()
                 startSwitchDirectoryWatcher()
                 startControlChannelObserver()
@@ -1047,9 +1041,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                 if wasSuspended {
                                     self.isNetworkSuspended = false
                                     Diagnostics.record("network satisfied -> resumed (warp) net=\(netDesc)", process: "tunnel")
-                                }
-                                if self.trafficFlushTimer == nil {
-                                    self.startTrafficFlushTimer()
                                 }
                                 if self.maintenanceIntervalMs > 2_000 {
                                     self.startMaintenanceTimer(intervalMs: 2_000)
@@ -1173,24 +1164,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
     }
 
-    private func startTrafficFlushTimer() {
-        trafficFlushTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
-        timer.setEventHandler { [weak self] in
-            guard let self, !self.isSleeping else { return }
-            if let s = self.nativeL3?.snapshot(),
-               s.rxBytes == self.lastFlushedSessionRx,
-               s.txBytes == self.lastFlushedSessionTx,
-               !self.hasUnpersistedTrafficBytes {
-                return
-            }
-            _ = self.currentTrafficStats(persist: true)
-        }
-        timer.resume()
-        trafficFlushTimer = timer
-    }
-
     private func startMaintenanceTimer(intervalMs: Int = 2_000) {
         maintenanceTimer?.cancel()
         guard !isSleeping else {
@@ -1302,9 +1275,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             pendingNERouteRefresh = true
         }
         lastPathExpensive = phys.isExpensive
-        if trafficFlushTimer == nil {
-            startTrafficFlushTimer()
-        }
         if maintenanceIntervalMs > 2_000 {
             startMaintenanceTimer(intervalMs: 2_000)
         }
@@ -1330,6 +1300,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
         let logViewerActive = SplitRuleLogStore.shared.isViewerActive()
         let statsViewerActive = TrafficStatsStore.shared.isViewerActive()
+        let now = ProcessInfo.processInfo.systemUptime
+        let mStats = nativeL3.maintenanceStatsSnapshot()
 
         // 1. Honor cross-process clear token before flushing logs (stat()-gated to avoid 2s disk reads)
         let clearMod = SplitRuleLogStore.shared.clearTokenModDate()
@@ -1348,9 +1320,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             SplitRuleLogStore.shared.saveSnapshot(.empty)
         } else {
             // 2. Dual-rate dirty log flush (0.8s when SplitRuleLogView is open; 5.0s lazy background flush)
-            let ver = nativeL3.routingLogVersion()
+            let ver = mStats.routingLogVersion
             if ver != lastFlushedLogVersion {
-                let now = ProcessInfo.processInfo.systemUptime
                 let interval: TimeInterval = logViewerActive ? 0.8 : 5.0
                 if now - lastLogFlushUptime >= interval {
                     let snapshot = nativeL3.routingLogSnapshot()
@@ -1361,7 +1332,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             }
         }
 
-        // 2.5 Dual-rate traffic flush & reset-token sync (stat()-gated; 2s when viewer active, 30s in background)
+        // 2.5 Dual-rate traffic flush & reset-token sync (stat()-gated; 1.8s when viewer active, 30s in background)
         let resetMod = TrafficStatsStore.shared.resetTokenModDate()
         var resetTokenChanged = false
         var newResetToken: String?
@@ -1376,10 +1347,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         if resetTokenChanged {
             syncTrafficResetToken(newResetToken)
         } else if statsViewerActive {
-            let now = ProcessInfo.processInfo.systemUptime
             if now - lastTrafficFlushUptime >= 1.8 {
-                _ = currentTrafficStats(persist: true)
+                _ = currentTrafficStats(persist: true, preloadedSnapshot: mStats.traffic)
                 lastTrafficFlushUptime = now
+            }
+        } else if now - lastTrafficFlushUptime >= 30.0 {
+            lastTrafficFlushUptime = now
+            if mStats.traffic.rxBytes != lastFlushedSessionRx
+                || mStats.traffic.txBytes != lastFlushedSessionTx
+                || hasUnpersistedTrafficBytes {
+                _ = currentTrafficStats(persist: true, preloadedSnapshot: mStats.traffic)
             }
         }
 
@@ -1392,10 +1369,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         // do NOT periodically re-apply setTunnelNetworkSettings (which tears down utun and flushes mDNSResponder every 60s).
 
         // 4. In-extension blackhole watchdog (TX rising + 0 RX for >= 15s pure-TX / 10s transport error / 7s post-wake / 2s fast transport fail -> auto-failover)
-        let health = nativeL3.healthSnapshot()
-        let errStats = nativeL3.errorStats()
+        let health = mStats.health
+        let errStats = mStats.errStats
+        let uiViewerActive = logViewerActive || statsViewerActive
+        let telemetryDue = (!lastTelemetrySavedHadProxyRx && health.proxyRxPackets > 0)
+            || (now - lastTelemetrySaveUptime) >= (uiViewerActive ? 5.0 : 15.0)
         let cachedAnyTLSOutbounds: [AnyTLSOutboundMetrics]? = {
             guard activeGLaDOSNode != nil,
+                  preferences.autoFailover || uiViewerActive || telemetryDue,
                   let raw = nativeL3.anytlsMetricsJSON(),
                   let data = raw.data(using: .utf8) else { return nil }
             return try? JSONDecoder().decode([AnyTLSOutboundMetrics].self, from: data)
@@ -1403,9 +1384,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         checkBlackholeWatchdog(health: health, errStats: errStats, anytlsOutbounds: cachedAnyTLSOutbounds)
         recordPeriodicHealthIfNeeded(
             nativeL3: nativeL3,
-            uiViewerActive: logViewerActive || statsViewerActive,
+            uiViewerActive: uiViewerActive,
             health: health,
             errStats: errStats,
+            trafficSnapshot: mStats.traffic,
             cachedAnyTLSOutbounds: cachedAnyTLSOutbounds
         )
 
@@ -1642,6 +1624,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         uiViewerActive: Bool,
         health: RustV4Tunnel.HealthSnapshot? = nil,
         errStats preloadedErrStats: RustV4Tunnel.EngineErrorStats? = nil,
+        trafficSnapshot preloadedTraffic: RustV4Tunnel.TrafficSnapshot? = nil,
         cachedAnyTLSOutbounds: [AnyTLSOutboundMetrics]? = nil
     ) {
         let now = ProcessInfo.processInfo.systemUptime
@@ -1688,7 +1671,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 }
                 return decoded
             }()
-            let liveTraffic = currentTrafficStats(persist: false)
+            let liveTraffic = currentTrafficStats(persist: false, preloadedSnapshot: preloadedTraffic)
             TunnelTelemetryStore.shared.save(
                 TunnelRuntimeTelemetry(
                     updatedAt: Date(),
@@ -1710,7 +1693,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         if (now - lastHealthSnapshotSaveUptime) >= 60.0 {
             lastHealthSnapshotSaveUptime = now
-            let snap = nativeL3.snapshot()
+            let snap = preloadedTraffic ?? nativeL3.snapshot()
             let ep = activeGLaDOSNode.map { "glados:\($0.tag)" } ?? runtimeState?.effectiveEndpointID ?? "-"
             Diagnostics.saveLastTunnelSnapshot("endpoint=\(ep) in=\(snap.packetsFromSystem) out=\(snap.packetsToSystem) tx=\(snap.txBytes)B rx=\(snap.rxBytes)B rss=\(rssMB)MiB \(errStats.telemetryString) errors=\(errStats.summaryString)")
         }
@@ -2022,6 +2005,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                 self.watchdogStage1RebuiltForStall = false
                                 self.watchdogFailedEndpoints.clear(targetNode.id); self.degradationTracker.recordHandoverOrWake(bootNow: Self.monotonicBootSeconds()); self.watchdogConsecutiveZeroRxFailovers = 0; self.watchdogLastZeroRxFailoverBootTime = 0
                                 self.finishApplyingSettingsOrSwitching()
+                                self.lastTelemetrySaveUptime = 0
+                                self.lastHealthSnapshotSaveUptime = 0
+                                if let nativeL3 = self.nativeL3 {
+                                    self.recordPeriodicHealthIfNeeded(nativeL3: nativeL3, uiViewerActive: false)
+                                }
                                 Diagnostics.record("control switch_anytls seq=\(seq) node=glados:\(targetNode.tag) ips=\(resolvedIPs.count)", process: "tunnel")
                                 self.writeControlAckIfCurrent(seq: seq, success: true, error: nil)
                             } else {
@@ -3087,7 +3075,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     @discardableResult
-    private func currentTrafficStats(persist: Bool) -> TrafficStats {
+    private func currentTrafficStats(persist: Bool, preloadedSnapshot: RustV4Tunnel.TrafficSnapshot? = nil) -> TrafficStats {
         let resetMod = TrafficStatsStore.shared.resetTokenModDate()
         if resetMod != lastTrafficResetTokenModDate {
             lastTrafficResetTokenModDate = resetMod
@@ -3096,7 +3084,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 syncTrafficResetToken(currentResetToken)
             }
         }
-        let s = nativeL3?.snapshot()
+        let s = preloadedSnapshot ?? nativeL3?.snapshot()
         let sessionRx = s?.rxBytes ?? 0
         let sessionTx = s?.txBytes ?? 0
         let rxDelta = sessionRx >= lastFlushedSessionRx ? sessionRx - lastFlushedSessionRx : 0
@@ -3328,8 +3316,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         lastTelemetrySavedHadProxyRx = false
         lastRSSAlertUptime = 0
         lastRSSCriticalAlertUptime = 0
-        trafficFlushTimer?.cancel()
-        trafficFlushTimer = nil
         maintenanceTimer?.cancel()
         maintenanceTimer = nil
         _ = currentTrafficStats(persist: true)
@@ -3541,6 +3527,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         self.watchdogFailedEndpoints.markFailed(syncedFailed, now: now, excluding: target.id)
                     }
                     let failedSuffix = syncedFailed.isEmpty ? "" : " syncedFailed=\(syncedFailed.count)"
+                    self.lastTelemetrySaveUptime = 0
+                    self.lastHealthSnapshotSaveUptime = 0
+                    if let nativeL3 = self.nativeL3 {
+                        self.recordPeriodicHealthIfNeeded(nativeL3: nativeL3, uiViewerActive: false)
+                    }
                     Diagnostics.record("hot switch session=\(next.sessionID) revision=\(next.revision) endpoint=\(target.id) engine=rust-v4\(failedSuffix)", process: "tunnel")
                     completion(.success(next))
                 case .failure(let error):
@@ -3761,8 +3752,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             pathDebounceItem = nil
             unsatisfiedDebounceItem?.cancel()
             unsatisfiedDebounceItem = nil
-            trafficFlushTimer?.cancel()
-            trafficFlushTimer = nil
             maintenanceTimer?.cancel()
             maintenanceTimer = nil
             _ = currentTrafficStats(persist: true)
@@ -3844,7 +3833,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                         engine.reconnectForWake(reason: "wake-no-sleep", isExpensive: wakePhys.isExpensive)
                     }
                 }
-                startTrafficFlushTimer()
                 startMaintenanceTimer(intervalMs: 2_000)
             } else {
                 Diagnostics.record("device wake (unsatisfied)", process: "tunnel")

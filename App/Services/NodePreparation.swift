@@ -69,17 +69,25 @@ actor MihomoOptimizer: NodeOptimizing {
         guard !measured.isEmpty, let previous, previous.schema == 5,
               previous.isValid(for: account, now: Date(), family: config.addressFamily, settings: config) else { return measured }
         let state = await journal.snapshot()
-        var seen = Set(state.candidates.prefix(state.cursor).map(\.id))
+        let screened = (state.didResetCursorForSupplement ?? false)
+            ? state.candidates[...]
+            : state.candidates.prefix(state.cursor)
+        var seen = Set(screened.map(\.id))
         seen.formUnion(measured.map(\.endpoint.id))
         let history = previous.results.filter {
             !seen.contains($0.endpoint.id) && $0.qualifies(settings: config)
                 && NodeCache.isRecentHistory($0, now: Date())
                 && (config.cacheNeverExpires || Date() < config.cacheExpiry(from: $0.testedAt))
         }
+        let combined = measured + history
+        let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(config.excludedPoPCodes))
+        let filtered = excludedSet.isEmpty ? combined : combined.filter { !$0.isExcluded(by: excludedSet) }
+        let effective = filtered.isEmpty ? combined : filtered
         return ProbeResult.selectDiverseTop(
-            measured + history,
+            effective,
             limit: config.strength.cacheSize,
             preference: config.popPreference,
+            preferredPoPs: config.preferredPoPCodes,
             excludedPoPs: config.excludedPoPCodes
         )
 

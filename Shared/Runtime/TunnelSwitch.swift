@@ -11,12 +11,13 @@ struct CachedNodeChoice: Equatable, Sendable {
         stored: String?,
         measurements: [String: NodeMeasurement] = [:],
         preference: UserSettings.PoPPreference = .asia,
+        preferredPoPs: [String] = [],
         excludedPoPs: [String] = []
     ) -> Self? {
         if let stored, stored != "auto", let endpoint = cache.results.first(where: { $0.endpoint.id == stored })?.endpoint {
             return Self(endpoint: endpoint, automatic: false)
         }
-        return rankedEndpoints(in: cache, measurements: measurements, preference: preference, excludedPoPs: excludedPoPs)
+        return rankedEndpoints(in: cache, measurements: measurements, preference: preference, preferredPoPs: preferredPoPs, excludedPoPs: excludedPoPs)
             .first.map { Self(endpoint: $0, automatic: true) }
     }
 
@@ -24,19 +25,22 @@ struct CachedNodeChoice: Equatable, Sendable {
         in cache: NodeCache,
         measurements: [String: NodeMeasurement],
         preference: UserSettings.PoPPreference = .asia,
+        preferredPoPs: [String] = [],
         excludedPoPs: [String] = []
     ) -> [WARPEndpoint] {
+        let preferredSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredPoPs))
         let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
         let indexed = Array(cache.results.enumerated())
-        var healthy: [(idx: Int, ep: WARPEndpoint, excluded: Bool, effMs: Int)] = []
+        var healthy: [(idx: Int, ep: WARPEndpoint, excluded: Bool, preferred: Bool, effMs: Int)] = []
         var failed: [WARPEndpoint] = []
         for (idx, res) in indexed {
             let ep = res.endpoint
             let liveColo = measurements[ep.id]?.exitColo?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             let effectiveColo = (liveColo?.isEmpty == false ? liveColo : res.normalizedColo)
             let isExcluded = effectiveColo.map { excludedSet.contains($0) } ?? false
+            let isPreferred = !preferredSet.isEmpty && (effectiveColo.map { preferredSet.contains($0) } ?? false)
             let geoAdj: Int = {
-                guard let c = effectiveColo else { return 0 }
+                guard preferredSet.isEmpty, let c = effectiveColo else { return 0 }
                 switch preference {
                 case .asia:
                     if ProbeResult.asianPreferredPoPs.contains(c) { return -15 }
@@ -54,24 +58,29 @@ struct CachedNodeChoice: Equatable, Sendable {
                     return 0
                 }
             }()
+            func adjustedMs(_ base: Int) -> Int {
+                guard base != Int.max else { return Int.max }
+                let (sum, overflow) = base.addingReportingOverflow(geoAdj)
+                if overflow { return geoAdj >= 0 ? Int.max : 1 }
+                return max(1, sum)
+            }
             if let live = measurements[ep.id]?.latencyMS {
                 if live < 0 {
                     failed.append(ep)
                 } else if live > 0 {
-                    healthy.append((idx, ep, isExcluded, max(1, live + geoAdj)))
+                    healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(live)))
                 } else {
                     let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                    let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
-                    healthy.append((idx, ep, isExcluded, eff))
+                    healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(med)))
                 }
             } else {
                 let med = res.median.flatMap { $0 > 0 ? Int($0) : nil } ?? Int.max
-                let eff = med == Int.max ? Int.max : max(1, med + geoAdj)
-                healthy.append((idx, ep, isExcluded, eff))
+                healthy.append((idx, ep, isExcluded, isPreferred, adjustedMs(med)))
             }
         }
         healthy.sort { lhs, rhs in
             if lhs.excluded != rhs.excluded { return !lhs.excluded }
+            if lhs.preferred != rhs.preferred { return lhs.preferred }
             if lhs.effMs != rhs.effMs { return lhs.effMs < rhs.effMs }
             return lhs.idx < rhs.idx
         }

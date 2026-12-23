@@ -189,6 +189,40 @@ final class WARPRegistrationTests: XCTestCase {
         }
     }
 
+    func testTransientTLSHandshakeErrorRetriesPostAndSucceeds() async throws {
+        WARPRegistration.resetRateLimitCooldownForTesting()
+        let store = MemoryAccounts()
+        var postCalls = 0
+        RegistrationURLProtocol.handler = { [self] request in
+            if request.httpMethod == "POST" {
+                postCalls += 1
+                if postCalls == 1 { throw URLError(.secureConnectionFailed) }
+                return (200, try response(kind: .wg))
+            }
+            return (200, try response(kind: .wg, identity: false))
+        }
+        let account = try await registrar(maxRetries: 2).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+        XCTAssertTrue(account.isRegistered)
+        XCTAssertEqual(postCalls, 2)
+    }
+
+    func testCertificateValidationErrorNeverRetries() async throws {
+        WARPRegistration.resetRateLimitCooldownForTesting()
+        let store = MemoryAccounts()
+        var postCalls = 0
+        RegistrationURLProtocol.handler = { _ in
+            postCalls += 1
+            throw URLError(.serverCertificateUntrusted)
+        }
+        do {
+            _ = try await registrar(maxRetries: 2).ensureRegistered(kind: .wg, existing: nil) { try store.save($0) }
+            XCTFail("Expected certificate validation failure")
+        } catch let err as URLError {
+            XCTAssertEqual(err.code, .serverCertificateUntrusted)
+        }
+        XCTAssertEqual(postCalls, 1)
+    }
+
 }
 
 private actor ProgressRecorder {

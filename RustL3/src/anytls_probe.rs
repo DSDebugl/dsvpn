@@ -105,7 +105,7 @@ mod tests {
         );
         assert_eq!(
             std::mem::size_of::<crate::v4_engine::DSVPNV4Stats>(),
-            21 * std::mem::size_of::<u64>()
+            22 * std::mem::size_of::<u64>()
         );
     }
 }

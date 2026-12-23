@@ -51,8 +51,8 @@ struct PendingProxyDns {
     sent_at: Instant,
     retries: u8,
 }
-const INGEST_CHANNEL_CAP: usize = 1024;
-const MAX_INGEST_QUEUED_BYTES: usize = 2 * 1024 * 1024;
+const INGEST_CHANNEL_CAP: usize = 2048;
+const MAX_INGEST_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 const INTERNAL_DNS_SPORT_BASE: u16 = 61000;
 const INTERNAL_DNS_SPORT_SPAN: u16 = 4096;
 
@@ -83,6 +83,7 @@ pub struct DSVPNV4Stats {
     pub dns_proxy_queries: u64,
     pub uptime_ms: u64,
     pub wg_decrypt_errors: u64,
+    pub ingest_drops: u64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -433,6 +434,7 @@ pub struct DSVPNV4Engine {
     ingest_tx: mpsc::Sender<Vec<u8>>,
     ingest_queued_bytes: Arc<AtomicUsize>,
     cmd_tx: mpsc::Sender<EngineCmd>,
+    trim_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     stats: Arc<AtomicStats>,
     logs: Arc<Mutex<VecDeque<RoutingLogEntry>>>,
@@ -3157,7 +3159,7 @@ fn spawn_wg_handshake_retry(sock: &Arc<UdpSocket>, pkt: &[u8], stats: Option<&Ar
     if pkt.is_empty() || pkt.len() > 256 {
         return;
     }
-    let acquired = ACTIVE_WG_HS_RETRIES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+    let acquired = ACTIVE_WG_HS_RETRIES.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
         if cur < 4 {
             Some(cur + 1)
         } else {
@@ -3305,6 +3307,7 @@ async fn run_engine_loop(
     mut ingest_rx: mpsc::Receiver<Vec<u8>>,
     ingest_queued_bytes: Arc<AtomicUsize>,
     mut cmd_rx: mpsc::Receiver<EngineCmd>,
+    trim_requested: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
     tx: Arc<TxSender>,
     stats: Arc<AtomicStats>,
@@ -3894,6 +3897,9 @@ async fn run_engine_loop(
     let mut wg_enc_buf = vec![0u8; 4096];
     let mut wg_tick = tokio::time::interval(Duration::from_millis(250));
     wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wg_tick_slow = false;
+    let mut wg_last_pkt_count: u64 = 0;
+    let mut wg_last_activity = Instant::now();
     let mut dns_retry_tick = tokio::time::interval(Duration::from_millis(350));
     dns_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut doh_poll_tick = tokio::time::interval(Duration::from_millis(25));
@@ -3905,12 +3911,141 @@ async fn run_engine_loop(
     let mut pending_tx_pkt: Option<Vec<u8>> = None;
 
     while alive.load(Ordering::Acquire) {
+        let cur_tun_pkts = stats
+            .packets_from_system
+            .load(Ordering::Relaxed)
+            .wrapping_add(stats.packets_to_system.load(Ordering::Relaxed));
+        if cur_tun_pkts != wg_last_pkt_count {
+            wg_last_pkt_count = cur_tun_pkts;
+            wg_last_activity = Instant::now();
+            if wg_tick_slow {
+                let fast = Duration::from_millis(250);
+                wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + fast, fast);
+                wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                wg_tick_slow = false;
+            }
+        }
+        if trim_requested.swap(false, Ordering::AcqRel) {
+            uot_mgr.evict_expired();
+            { let next_trim = tcp_trim_tx.borrow().wrapping_add(1); let _ = tcp_trim_tx.send(next_trim); }
+            while let Ok(p) = ingest_rx.try_recv() {
+                let plen = p.len();
+                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+            }
+            pending_tx_pkt = None;
+            prefer_tx_next = false;
+            if let Ok(pool) = outbound_pool.lock() {
+                pool.trim_idle_anytls(Duration::from_secs(0));
+            }
+            let (evicted_v4, evicted_v6) = fake_pool.trim_to(MAX_DNAT_ENTRIES / 4);
+            if !evicted_v4.is_empty() {
+                let mut dg_opt = fake_domain_shared.lock().ok();
+                let mut dg6_opt = fake_domain_v6_shared.lock().ok();
+                let mut fr_opt = fake_real_shared.lock().ok();
+                for ev in &evicted_v4 {
+                    let ev_key = u32::from(*ev);
+                    if let Some(ref mut dg) = dg_opt {
+                        dg.remove(&ev_key);
+                    }
+                    if let Some(ref mut dg6) = dg6_opt {
+                        let mut ev_oct = [0u8; 16];
+                        ev_oct[0] = 0xfd;
+                        ev_oct[1] = 0x00;
+                        ev_oct[2] = 0x01;
+                        ev_oct[3] = 0x98;
+                        ev_oct[4] = 0x00;
+                        ev_oct[5] = 0x18;
+                        ev_oct[12..16].copy_from_slice(&ev_key.to_be_bytes());
+                        dg6.remove(&ev_oct);
+                    }
+                    if let Some(ref mut fr) = fr_opt {
+                        fr.remove(&ev_key);
+                    }
+                    if let Some(old_real) = fake_to_real_v4.remove(&ev_key) {
+                        let old_real_key = u32::from(old_real);
+                        if dnat_v4.get(&old_real_key) == Some(ev) {
+                            dnat_v4.remove(&old_real_key);
+                        }
+                    }
+                    if let Some(queued) = pending_fake_pkts.remove(&ev_key) {
+                        pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(queued.len());
+                    }
+                    pending_proxy_dns.retain(|_, p| p.fake_ip != *ev);
+                }
+            }
+            if !evicted_v6.is_empty() {
+                if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
+                    for ev6 in &evicted_v6 {
+                        dg6.remove(&ev6.octets());
+                    }
+                }
+            }
+            dnat_port_v4.trim_to(MAX_DNAT_ENTRIES / 2);
+            let trim_now = Instant::now();
+            pending_proxy_dns.retain(|_, v| trim_now.duration_since(v.sent_at) < Duration::from_secs(3));
+            doh_client.retain_queries(|k| pending_proxy_dns.contains_key(&k));
+            pending_fake_pkts.retain(|fkey, q| {
+                let keep = pending_proxy_dns.values().any(|p| u32::from(p.fake_ip) == *fkey);
+                if !keep {
+                    pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(q.len());
+                }
+                keep
+            });
+            if udp_nat.len() > MAX_UDP_NAT_SESSIONS / 4 {
+                let now_ms = start_instant.elapsed().as_millis() as u64;
+                udp_nat.retain(|_, v| {
+                    !v.abort_handle.is_finished()
+                        && now_ms.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) < 30_000
+                });
+            }
+            if let Ok(mut g) = socks5_flow_set.lock() {
+                g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
+            }
+            if let Ok(mut g) = anytls_flow_map.lock() {
+                g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
+            }
+            if let Ok(mut g) = direct_flow_set.lock() {
+                g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
+            }
+            if let Ok(mut g) = direct_dns_cache.lock() {
+                g.trim_to(MAX_DIRECT_DNS_CACHE / 4);
+            }
+            if let Ok(mut g) = direct_ips.lock() {
+                g.trim_to(256);
+            }
+            if let Ok(mut g) = direct_ips_v6.lock() {
+                g.trim_to(256);
+            }
+            let dnat_target = MAX_DNAT_ENTRIES / 4;
+            while dnat_order.len() > dnat_target {
+                if let Some((old_real, old_fake)) = dnat_order.pop_front() {
+                    if dnat_v4.get(&old_real) == Some(&old_fake) {
+                        dnat_v4.remove(&old_real);
+                        let fake_u32 = u32::from(old_fake);
+                        fake_to_real_v4.remove(&fake_u32);
+                    }
+                }
+            }
+            if fake_to_real_v4.len() > MAX_DNAT_ENTRIES / 2 {
+                fake_to_real_v4.retain(|_, real_ip| dnat_v4.contains_key(&u32::from(*real_ip)));
+            }
+            if let Ok(mut g) = fake_real_shared.lock() {
+                g.retain(|k, _| fake_to_real_v4.contains_key(k));
+                g.shrink_to(MAX_DNAT_ENTRIES / 2);
+            }
+            udp_nat.shrink_to(32);
+            dnat_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
+            dnat_order.shrink_to(MAX_DNAT_ENTRIES / 2);
+            fake_to_real_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
+            pending_fake_pkts.shrink_to(32);
+            pending_proxy_dns.shrink_to(64);
+        }
         if prefer_tx_next {
             prefer_tx_next = false;
             if pending_tx_pkt.is_none() {
                 if let Ok(p) = ingest_rx.try_recv() {
                     let plen = p.len();
-                    let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                    let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                     pending_tx_pkt = Some(p);
                 }
             }
@@ -4101,7 +4236,7 @@ async fn run_engine_loop(
                             { let next_gen = dns_net_gen_tx.borrow().wrapping_add(1); let _ = dns_net_gen_tx.send(next_gen); }
                             while let Ok(p) = ingest_rx.try_recv() {
                                 let plen = p.len();
-                                let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                             }
                             pending_tx_pkt = None;
                             prefer_tx_next = false;
@@ -4120,119 +4255,7 @@ async fn run_engine_loop(
                         }
                     }
                     EngineCmd::TrimMemory => {
-                        uot_mgr.evict_expired();
-                        { let next_trim = tcp_trim_tx.borrow().wrapping_add(1); let _ = tcp_trim_tx.send(next_trim); }
-                        while let Ok(p) = ingest_rx.try_recv() {
-                            let plen = p.len();
-                            let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
-                        }
-                        pending_tx_pkt = None;
-                        prefer_tx_next = false;
-                        if let Ok(pool) = outbound_pool.lock() {
-                            pool.trim_idle_anytls(Duration::from_secs(0));
-                        }
-                        let (evicted_v4, evicted_v6) = fake_pool.trim_to(MAX_DNAT_ENTRIES / 4);
-                        if !evicted_v4.is_empty() {
-                            let mut dg_opt = fake_domain_shared.lock().ok();
-                            let mut dg6_opt = fake_domain_v6_shared.lock().ok();
-                            let mut fr_opt = fake_real_shared.lock().ok();
-                            for ev in &evicted_v4 {
-                                let ev_key = u32::from(*ev);
-                                if let Some(ref mut dg) = dg_opt {
-                                    dg.remove(&ev_key);
-                                }
-                                if let Some(ref mut dg6) = dg6_opt {
-                                    let mut ev_oct = [0u8; 16];
-                                    ev_oct[0] = 0xfd;
-                                    ev_oct[1] = 0x00;
-                                    ev_oct[2] = 0x01;
-                                    ev_oct[3] = 0x98;
-                                    ev_oct[4] = 0x00;
-                                    ev_oct[5] = 0x18;
-                                    ev_oct[12..16].copy_from_slice(&ev_key.to_be_bytes());
-                                    dg6.remove(&ev_oct);
-                                }
-                                if let Some(ref mut fr) = fr_opt {
-                                    fr.remove(&ev_key);
-                                }
-                                if let Some(old_real) = fake_to_real_v4.remove(&ev_key) {
-                                    let old_real_key = u32::from(old_real);
-                                    if dnat_v4.get(&old_real_key) == Some(ev) {
-                                        dnat_v4.remove(&old_real_key);
-                                    }
-                                }
-                                if let Some(queued) = pending_fake_pkts.remove(&ev_key) {
-                                    pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(queued.len());
-                                }
-                                pending_proxy_dns.retain(|_, p| p.fake_ip != *ev);
-                            }
-                        }
-                        if !evicted_v6.is_empty() {
-                            if let Ok(mut dg6) = fake_domain_v6_shared.lock() {
-                                for ev6 in &evicted_v6 {
-                                    dg6.remove(&ev6.octets());
-                                }
-                            }
-                        }
-                        dnat_port_v4.trim_to(MAX_DNAT_ENTRIES / 2);
-                        let trim_now = Instant::now();
-                        pending_proxy_dns.retain(|_, v| trim_now.duration_since(v.sent_at) < Duration::from_secs(3));
-                        doh_client.retain_queries(|k| pending_proxy_dns.contains_key(&k));
-                        pending_fake_pkts.retain(|fkey, q| {
-                            let keep = pending_proxy_dns.values().any(|p| u32::from(p.fake_ip) == *fkey);
-                            if !keep {
-                                pending_fake_pkt_total = pending_fake_pkt_total.saturating_sub(q.len());
-                            }
-                            keep
-                        });
-                        if udp_nat.len() > MAX_UDP_NAT_SESSIONS / 4 {
-                            let now_ms = start_instant.elapsed().as_millis() as u64;
-                            udp_nat.retain(|_, v| {
-                                !v.abort_handle.is_finished()
-                                    && now_ms.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) < 30_000
-                            });
-                        }
-                        if let Ok(mut g) = socks5_flow_set.lock() {
-                            g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
-                        }
-                        if let Ok(mut g) = anytls_flow_map.lock() {
-                            g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
-                        }
-                        if let Ok(mut g) = direct_flow_set.lock() {
-                            g.trim_to(MAX_DIRECT_TCP_CONNS / 2);
-                        }
-                        if let Ok(mut g) = direct_dns_cache.lock() {
-                            g.trim_to(MAX_DIRECT_DNS_CACHE / 4);
-                        }
-                        if let Ok(mut g) = direct_ips.lock() {
-                            g.trim_to(256);
-                        }
-                        if let Ok(mut g) = direct_ips_v6.lock() {
-                            g.trim_to(256);
-                        }
-                        let dnat_target = MAX_DNAT_ENTRIES / 4;
-                        while dnat_order.len() > dnat_target {
-                            if let Some((old_real, old_fake)) = dnat_order.pop_front() {
-                                if dnat_v4.get(&old_real) == Some(&old_fake) {
-                                    dnat_v4.remove(&old_real);
-                                    let fake_u32 = u32::from(old_fake);
-                                    fake_to_real_v4.remove(&fake_u32);
-                                }
-                            }
-                        }
-                        if fake_to_real_v4.len() > MAX_DNAT_ENTRIES / 2 {
-                            fake_to_real_v4.retain(|_, real_ip| dnat_v4.contains_key(&u32::from(*real_ip)));
-                        }
-                        if let Ok(mut g) = fake_real_shared.lock() {
-                            g.retain(|k, _| fake_to_real_v4.contains_key(k));
-                            g.shrink_to(MAX_DNAT_ENTRIES / 2);
-                        }
-                        udp_nat.shrink_to(32);
-                        dnat_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
-                        dnat_order.shrink_to(MAX_DNAT_ENTRIES / 2);
-                        fake_to_real_v4.shrink_to(MAX_DNAT_ENTRIES / 2);
-                        pending_fake_pkts.shrink_to(32);
-                        pending_proxy_dns.shrink_to(64);
+                        // Pure wakeup hint: dsvpn_v4_trim_memory already set trim_requested before try_send.
                     }
                     EngineCmd::ReconnectUdp { if_index: new_if } => {
                         let prev_if = if_index;
@@ -4763,6 +4786,23 @@ async fn run_engine_loop(
                             spawn_async_tunnel_rebind(rebind_tx.clone(), rebind_seq, addr, retry_if, cfg.clone(), "timer/expiry", None);
                         }
                     }
+                    let should_slow = !is_primary_anytls
+                        && warp_udp.is_some()
+                        && post_rebind_verify_deadline.is_none()
+                        && !rebind_in_flight
+                        && !trigger_auto_rebind
+                        && wg_last_activity.elapsed() >= Duration::from_secs(30);
+                    if should_slow && !wg_tick_slow {
+                        let slow = Duration::from_millis(1000);
+                        wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + slow, slow);
+                        wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        wg_tick_slow = true;
+                    } else if !should_slow && wg_tick_slow {
+                        let fast = Duration::from_millis(250);
+                        wg_tick = tokio::time::interval_at(tokio::time::Instant::now() + fast, fast);
+                        wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        wg_tick_slow = false;
+                    }
                 }
             }
 
@@ -5145,7 +5185,7 @@ async fn run_engine_loop(
             } => {
                 if !already_accounted {
                     let first_len = first_pkt.len();
-                    let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(first_len)));
+                    let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(first_len)));
                 }
                 let mut next_pkt = Some(first_pkt);
                 for _ in 0..32 {
@@ -5154,7 +5194,7 @@ async fn run_engine_loop(
                         None => match ingest_rx.try_recv() {
                             Ok(p) => {
                                 let plen = p.len();
-                                let _ = ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
+                                let _ = ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(plen)));
                                 p
                             }
                             Err(_) => break,
@@ -6848,6 +6888,8 @@ pub unsafe extern "C" fn dsvpn_v4_start(
     let ingest_queued_bytes = Arc::new(AtomicUsize::new(0));
     let ingest_queued_bytes_c = Arc::clone(&ingest_queued_bytes);
     let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>(CMD_CHANNEL_CAP);
+    let trim_requested = Arc::new(AtomicBool::new(false));
+    let trim_requested_c = Arc::clone(&trim_requested);
     let shutdown_notify = Arc::new(Notify::new());
     let stats = Arc::new(AtomicStats::new());
     let logs = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ROUTING_LOGS)));
@@ -6906,7 +6948,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
             {
                 let local = LocalSet::new();
                 rt.block_on(local.run_until(run_engine_loop(
-                    cfg, ingest_rx, ingest_queued_bytes_c, cmd_rx, shutdown_notify_c, tx_sender_c, stats_c, logs_c, error_logs_c, direct_c, outbound_pool_c, udp_telemetry_c, mtu_atomic_c, alive_c, start_instant,
+                    cfg, ingest_rx, ingest_queued_bytes_c, cmd_rx, trim_requested_c, shutdown_notify_c, tx_sender_c, stats_c, logs_c, error_logs_c, direct_c, outbound_pool_c, udp_telemetry_c, mtu_atomic_c, alive_c, start_instant,
                 )));
             }
         })
@@ -6925,6 +6967,7 @@ pub unsafe extern "C" fn dsvpn_v4_start(
         ingest_tx,
         ingest_queued_bytes,
         cmd_tx,
+        trim_requested,
         shutdown_notify,
         stats,
         logs,
@@ -6986,7 +7029,7 @@ pub unsafe extern "C" fn dsvpn_v4_ingest_packet(
     eng.stats.packets_from_system.fetch_add(1, Ordering::Relaxed);
     if eng
         .ingest_queued_bytes
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+        .try_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
             let next = cur.saturating_add(len);
             if next <= MAX_INGEST_QUEUED_BYTES {
                 Some(next)
@@ -7003,7 +7046,7 @@ pub unsafe extern "C" fn dsvpn_v4_ingest_packet(
     match eng.ingest_tx.try_send(slice.to_vec()) {
         Ok(()) => 0,
         Err(_) => {
-            let _ = eng.ingest_queued_bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len)));
+            let _ = eng.ingest_queued_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(len)));
             eng.stats.ingest_drops.fetch_add(1, Ordering::Relaxed);
             -2
         }
@@ -7175,6 +7218,7 @@ pub unsafe extern "C" fn dsvpn_v4_trim_memory(engine: *mut DSVPNV4Engine) {
         return;
     }
     let eng = &*engine;
+    eng.trim_requested.store(true, Ordering::Release);
     let _ = eng.cmd_tx.try_send(EngineCmd::TrimMemory);
 }
 
@@ -7209,6 +7253,7 @@ pub unsafe extern "C" fn dsvpn_v4_get_stats(
         dns_proxy_queries: eng.stats.dns_proxy_queries.load(Ordering::Relaxed),
         uptime_ms: eng.start_instant.elapsed().as_millis() as u64,
         wg_decrypt_errors: eng.stats.wg_decrypt_errors.load(Ordering::Relaxed),
+        ingest_drops: eng.stats.ingest_drops.load(Ordering::Relaxed),
     };
 }
 

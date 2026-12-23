@@ -338,7 +338,7 @@ extension VPNModel {
             guard !Task.isCancelled, systemConnected, isPhysicalNetworkSatisfied, settings.autoFailover,
                   !switching, !measuring, !userInitiatedDisconnect, !stoppingConnection else { return }
         }
-        let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, excludedPoPs: settings.excludedPoPCodes)
+        let alternatives = CachedNodeChoice.rankedEndpoints(in: cache, measurements: measurements, preference: settings.popPreference, preferredPoPs: settings.preferredPoPCodes, excludedPoPs: settings.excludedPoPCodes)
             .filter { $0 != selected }
         guard !alternatives.isEmpty else { return }
         Diagnostics.record("watchdog initiating seamless failover from \(selected.id)", process: "app")

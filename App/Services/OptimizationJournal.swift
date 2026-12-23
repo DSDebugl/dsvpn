@@ -42,18 +42,35 @@ actor OptimizationJournal {
         value.didResetCursorForSupplement = true
         try save()
     }
-    func finish(_ result: ProbeResult?, endpoint: WARPEndpoint? = nil, maxCompleted: Int? = nil) throws {
+    func finish(
+        _ result: ProbeResult?,
+        endpoint: WARPEndpoint? = nil,
+        maxCompleted: Int? = nil,
+        preference: UserSettings.PoPPreference = .asia,
+        preferredPoPs: [String] = [],
+        excludedPoPs: [String] = []
+    ) throws {
         if let result {
+            let preferredSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(preferredPoPs))
+            let excludedSet = Set(UserSettings.PoPCatalog.sanitizeExcludedPoPs(excludedPoPs))
+            let isBetter: (ProbeResult, ProbeResult) -> Bool = { lhs, rhs in
+                ProbeResult.isBetter(lhs, rhs, preference: preference, preferredPoPs: preferredSet, excludedPoPs: excludedSet)
+            }
             if let existingIdx = value.completed.firstIndex(where: { $0.endpoint.id == result.endpoint.id }) {
-                if ProbeResult.isBetter(result, value.completed[existingIdx]) {
+                if isBetter(result, value.completed[existingIdx]) {
                     value.completed[existingIdx] = result
                 }
             } else {
                 value.completed.append(result)
             }
             if let limit = maxCompleted, limit > 0, value.completed.count > limit {
-                value.completed.sort(by: ProbeResult.isBetter)
-                value.completed = Array(value.completed.prefix(limit))
+                value.completed = ProbeResult.selectDiverseTop(
+                    value.completed,
+                    limit: limit,
+                    preference: preference,
+                    preferredPoPs: preferredPoPs,
+                    excludedPoPs: excludedPoPs
+                )
             }
         }
         if let target = endpoint ?? result?.endpoint {

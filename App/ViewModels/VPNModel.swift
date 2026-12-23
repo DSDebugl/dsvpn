@@ -47,6 +47,7 @@ final class VPNModel {
     var switching = false
     var disconnectingForOptimization = false
     var measuring = false
+    @ObservationIgnored var discoveringPoPs = false
     var testingNodeIDs = Set<String>()
     var verifiedRuntime: ActiveTunnelState?
     var isConnectionTaskActive = false
@@ -1125,13 +1126,17 @@ final class VPNModel {
                    let totalNum = obj["total"] as? NSNumber {
                     guard !Task.isCancelled, self.foreground, self.connected else { break }
                     if self.trafficStatsGeneration == pollGen {
-                        self.todayTrafficBytes = todayNum.uint64Value
-                        self.totalTrafficBytes = totalNum.uint64Value
+                        let newToday = todayNum.uint64Value
+                        if self.todayTrafficBytes != newToday { self.todayTrafficBytes = newToday }
+                        let newTotal = totalNum.uint64Value
+                        if self.totalTrafficBytes != newTotal { self.totalTrafficBytes = newTotal }
                         if let todayRxNum = obj["todayRx"] as? NSNumber {
-                            self.todayRxBytes = todayRxNum.uint64Value
+                            let newRx = todayRxNum.uint64Value
+                            if self.todayRxBytes != newRx { self.todayRxBytes = newRx }
                         }
                         if let todayTxNum = obj["todayTx"] as? NSNumber {
-                            self.todayTxBytes = todayTxNum.uint64Value
+                            let newTx = todayTxNum.uint64Value
+                            if self.todayTxBytes != newTx { self.todayTxBytes = newTx }
                         }
                     }
                 } else {
@@ -1146,11 +1151,12 @@ final class VPNModel {
                             if Calendar.current.isDateInToday(tel.updatedAt),
                                let telToday = tel.todayTrafficBytes,
                                telToday >= self.todayTrafficBytes {
-                                self.todayTrafficBytes = telToday
-                                if let telRx = tel.todayRxBytes { self.todayRxBytes = telRx }
-                                if let telTx = tel.todayTxBytes { self.todayTxBytes = telTx }
+                                if self.todayTrafficBytes != telToday { self.todayTrafficBytes = telToday }
+                                if let telRx = tel.todayRxBytes, self.todayRxBytes != telRx { self.todayRxBytes = telRx }
+                                if let telTx = tel.todayTxBytes, self.todayTxBytes != telTx { self.todayTxBytes = telTx }
                             }
-                            if let telTotal = tel.totalTrafficBytes, telTotal >= self.totalTrafficBytes {
+                            if let telTotal = tel.totalTrafficBytes, telTotal >= self.totalTrafficBytes,
+                               self.totalTrafficBytes != telTotal {
                                 self.totalTrafficBytes = telTotal
                             }
                         }
